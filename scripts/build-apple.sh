@@ -171,6 +171,7 @@ Cflags: -I\${includedir}
 Libs: -F\${prefix}/frameworks -framework MoltenVK
 PC
   log_info "MoltenVK: Vulkan headers ${vk_version}"
+  _dep_export_env
   pkg-config --modversion vulkan >/dev/null || die "generated vulkan.pc is not usable"
 }
 
