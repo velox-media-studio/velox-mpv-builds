@@ -121,8 +121,8 @@ validate_sources_lock() {
           ok = 0
         }
       }
-      if ($1 !~ /^[A-Za-z0-9._+-]+$/ || $2 ~ /[[:space:]]/ || $4 ~ /[[:space:]]/) {
-        printf "sources.lock:%d: invalid name, or version/url contains whitespace\n", NR > "/dev/stderr"
+      if ($1 !~ /^[A-Za-z0-9][A-Za-z0-9._+-]*$/ || $2 ~ /[[:space:]]/ || $4 ~ /[[:space:]]/) {
+        printf "sources.lock:%d: name must start with a letter or digit; version/url must not contain whitespace\n", NR > "/dev/stderr"
         ok = 0
       }
       if ($3 != "tarball" && $3 != "git") {

@@ -3,25 +3,14 @@
 # confirmed against mpv v0.42.0 meson.options.
 
 [common]
+auto_features=disabled
 gpl=false
 libmpv=true
 cplayer=false
 build-date=false
 tests=false
 lua=disabled
-javascript=disabled
-libarchive=disabled
-libbluray=disabled
-lcms2=disabled
-jpeg=disabled
-zimg=disabled
-rubberband=disabled
-uchardet=disabled
-vapoursynth=disabled
-libavdevice=disabled
-libcurl=disabled
-subrandr=disabled
-manpage-build=disabled
+gl=disabled
 
 [apple]
 # Confirmed options in mpv v0.42.0 meson.options for Apple slices:

@@ -157,3 +157,91 @@ ffmpeg_check_configure_output() {
   fi
   return 0
 }
+
+_ffmpeg_component_suffix() {
+  case "$1" in
+    protocol) printf 'PROTOCOL' ;;
+    muxer) printf 'MUXER' ;;
+    encoder) printf 'ENCODER' ;;
+    demuxer) printf 'DEMUXER' ;;
+    decoder) printf 'DECODER' ;;
+    parser) printf 'PARSER' ;;
+    bsf) printf 'BSF' ;;
+    filter) printf 'FILTER' ;;
+    hwaccel) printf 'HWACCEL' ;;
+    *) die "unknown component category: $1" ;;
+  esac
+}
+
+# Verify every component required by config/ffmpeg-components.txt is enabled in
+# <build_dir>/config_components.h. Categories using "all" are skipped.
+# Prints every missing/disabled component and returns non-zero on failure.
+ffmpeg_verify_components() {
+  local build_dir="${1:-}"
+  local platform="${2:-}"
+  local header="${build_dir}/config_components.h"
+  local -a sections
+  sections=(common)
+  case "$platform" in
+    apple|android)
+      sections+=("$platform")
+      ;;
+    all)
+      sections+=(apple android)
+      ;;
+    *)
+      die "ffmpeg_verify_components: platform must be apple, android or all"
+      ;;
+  esac
+  if [ ! -f "$header" ]; then
+    log_error "config_components.h not found: ${header}"
+    return 1
+  fi
+
+  local failures=0
+  local line key rest tok suffix upper macro define_line value
+  while IFS= read -r line; do
+    key="${line%%[[:space:]]*}"
+    case "$line" in
+      *[[:space:]]*) rest="${line#"$key"}" ;;
+      *) rest="" ;;
+    esac
+    suffix="$(_ffmpeg_component_suffix "$key")"
+    # Word splitting is intentional: values come from our own config file.
+    # shellcheck disable=SC2086
+    set -- $rest
+    if [ "$#" -eq 0 ]; then
+      continue
+    fi
+    local has_all=0
+    for tok in "$@"; do
+      if [ "$tok" = "all" ]; then
+        has_all=1
+      fi
+    done
+    if [ "$has_all" -eq 1 ]; then
+      continue
+    fi
+    for tok in "$@"; do
+      upper="$(printf '%s' "$tok" | tr '[:lower:]' '[:upper:]')"
+      macro="CONFIG_${upper}_${suffix}"
+      define_line="$(grep -E "^#define[[:space:]]+${macro}[[:space:]]+" "$header" | head -n 1 || true)"
+      if [ -z "$define_line" ]; then
+        log_error "missing component: ${key} ${tok} (${macro} not found in ${header})"
+        failures=$((failures + 1))
+        continue
+      fi
+      value="$(printf '%s\n' "$define_line" | awk '{ print $3 }')"
+      if [ "$value" != "1" ]; then
+        log_error "disabled component: ${key} ${tok} (${macro}=${value})"
+        failures=$((failures + 1))
+      fi
+    done
+  done < <(config_section_lines "$FFMPEG_COMPONENTS_FILE" "${sections[@]}")
+
+  if [ "$failures" -gt 0 ]; then
+    log_error "FFmpeg component verification failed: ${failures} missing or disabled component(s)"
+    return 1
+  fi
+  return 0
+}

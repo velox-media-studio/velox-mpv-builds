@@ -8,11 +8,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Install shellcheck if needed
         run: |
           if ! command -v shellcheck >/dev/null 2>&1; then
@@ -29,3 +36,5 @@ jobs:
         run: scripts/fetch-sources.sh --verify-only --platform all
       - name: Check license gate cases
         run: tests/check-license.sh
+      - name: Check FFmpeg component verification cases
+        run: tests/ffmpeg-components.sh

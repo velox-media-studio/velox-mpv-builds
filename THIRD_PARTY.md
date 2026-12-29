@@ -9,7 +9,7 @@ Generated from `sources.lock` by `scripts/gen-third-party.sh`; do not edit by ha
 | libplacebo | 7.387.0 | LGPL-2.1-or-later | all | https://github.com/haasn/libplacebo.git |
 | libass | 0.17.5 | ISC | all | https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz |
 | freetype | 2.14.3 | FTL | all | https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz |
-| harfbuzz | 15.2.0 | MIT | all | https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz |
+| harfbuzz | 15.2.0 | MIT-Modern-Variant | all | https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz |
 | fribidi | 1.0.18 | LGPL-2.1-or-later | all | https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz |
 | libunibreak | 8.0 | Zlib | all | https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz |
 | dav1d | 1.5.5 | BSD-2-Clause | all | https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz |
@@ -17,5 +17,5 @@ Generated from `sources.lock` by `scripts/gen-third-party.sh`; do not edit by ha
 | moltenvk-ios | 1.4.2 | Apache-2.0 | apple | https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar |
 | moltenvk-macos | 1.4.2 | Apache-2.0 | apple | https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar |
 | vulkan-headers | 1.4.370.0 | Apache-2.0 | android | https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz |
-| fontconfig | 2.18.3 | MIT | android | https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.3/fontconfig-2.18.3.tar.xz |
+| fontconfig | 2.18.3 | HPND-sell-variant | android | https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.3/fontconfig-2.18.3.tar.xz |
 | expat | 2.11.0 | MIT | android | https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz |

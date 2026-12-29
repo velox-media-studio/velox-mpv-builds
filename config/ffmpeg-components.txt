@@ -17,7 +17,6 @@ filter aformat anull aresample atempo acompressor alimiter dynaudnorm equalizer 
 
 [apple]
 hwaccel h264_videotoolbox hevc_videotoolbox vp9_videotoolbox av1_videotoolbox mpeg2_videotoolbox mpeg4_videotoolbox prores_videotoolbox
-filter bwdif_videotoolbox yadif_videotoolbox
 
 [android]
 decoder h264_mediacodec hevc_mediacodec vp8_mediacodec vp9_mediacodec av1_mediacodec mpeg2_mediacodec mpeg4_mediacodec

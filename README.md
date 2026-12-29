@@ -14,7 +14,7 @@ under MPL-2.0 (`LICENSE`); the bundled dependencies are listed in
 
 The repository currently contains the lock file, shared scripts, FFmpeg
 component/flags config and license gate. The Apple and Android build scripts are
-added by follow-up tasks and consume these interfaces.
+not included here yet; they consume these interfaces.
 
 ```sh
 scripts/fetch-sources.sh --platform all        # or apple / android
@@ -33,6 +33,7 @@ scripts/check-sources-lock.sh
 scripts/gen-third-party.sh --check
 scripts/fetch-sources.sh --verify-only --platform all
 tests/check-license.sh
+tests/ffmpeg-components.sh
 ```
 
 ## Upgrading dependencies
@@ -52,24 +53,28 @@ tests/check-license.sh
 The final `libmpv` dynamic library (and its bundled LGPL dependencies) can be
 replaced inside the Velox app bundle/framework by rebuilding it from the
 matching `sources.lock` entries and swapping the dynamic library file(s). The
-app does not need to be rebuilt. Keep `LICENSE` and `THIRD_PARTY.md` with the
-redistributed binaries.
+app does not need to be rebuilt. On iOS and macOS, re-sign the app/framework
+after replacing the dynamic libraries. Keep `LICENSE` and `THIRD_PARTY.md` with
+the redistributed binaries.
 
 ## Interfaces for build scripts
 
 - Environment: `VELOX_BUILD_DIR` overrides the working directory
   (default: `build/`). Layout: `build/src/<name>` for extracted sources,
-  `build/tmp/` for temporary files.
+  `build/tmp/` for temporary files. A successful fetch writes
+  `build/src/<name>/.velox-source`; matching version/type/revision marks it as
+  up to date and skips it on the next non-verify fetch.
 - `scripts/lib/common.sh`: logging (`log_info`, `log_warn`, `log_error`, `die`),
   `require_cmd`, `require_free_space`, `sha256_file`, `load_versions`,
   `validate_sources_lock`, `lock_entries`, `sources_for_platform`,
   `config_section_lines`.
 - `scripts/lib/ffmpeg.sh`: `ffmpeg_component_flags <apple|android|all>`,
   `ffmpeg_flag_args <apple|android|all>`, `ffmpeg_configure_args <platform>`,
-  `ffmpeg_check_configure_output <logfile|stdin>`.
+  `ffmpeg_check_configure_output <logfile|stdin>`,
+  `ffmpeg_verify_components <build-dir> <apple|android|all>`.
 - `config/ffmpeg-components.txt` and `config/ffmpeg-flags.txt`: sections
   `[common]`, `[apple]`, `[android]`; `config/mpv-options.txt`: `key=value`
   meson options per section.
 - `scripts/check-license.sh`: accepts repeated `--lib`, optional
-  `--ffmpeg-build`, `--mpv-build`, `--sources-lock`; omitted inputs print
-  `未检查` and are skipped.
+  `--ffmpeg-build`, `--mpv-build`, `--sources-lock`; omitted inputs are
+  reported as skipped, while provided paths that do not exist fail.

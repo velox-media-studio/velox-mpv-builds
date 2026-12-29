@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # License gate for FFmpeg build config, mpv build options, final dynamic
-# libraries and sources.lock. Missing optional inputs are skipped as 未检查.
+# libraries and sources.lock. Omitted optional inputs are reported as skipped.
 # Compatible with macOS bash 3.2 and modern bash on Linux.
 
 set -euo pipefail
@@ -17,6 +17,8 @@ LGPL-2.1-or-later
 ISC
 FTL
 MIT
+MIT-Modern-Variant
+HPND-sell-variant
 Zlib
 BSD-2-Clause
 Apache-2.0
@@ -36,7 +38,7 @@ Usage: scripts/check-license.sh [options]
   --sources-lock FILE  sources.lock to validate (default: repo sources.lock)
   -h, --help           show this help
 
-Omitted or missing inputs are reported as 未检查 and skipped.
+Omitted inputs are reported as skipped; provided but missing paths fail.
 EOF
 }
 
@@ -114,6 +116,10 @@ check_ffmpeg_build() {
   local build_dir="$1"
   local config="${build_dir}/config.h"
   local macro line value license
+  if [ ! -d "$build_dir" ]; then
+    fail "FFmpeg build directory not found: ${build_dir}"
+    return 0
+  fi
   if [ ! -f "$config" ]; then
     fail "FFmpeg config.h not found: ${config}"
     return 0
@@ -140,6 +146,10 @@ check_mpv_build() {
   local build_dir="$1"
   local opts_json="${build_dir}/meson-info/intro-buildoptions.json"
   local state
+  if [ ! -d "$build_dir" ]; then
+    fail "mpv build directory not found: ${build_dir}"
+    return 0
+  fi
   if [ ! -f "$opts_json" ]; then
     fail "mpv meson build options not found: ${opts_json}"
     return 0
@@ -187,7 +197,10 @@ check_library() {
     fail "final dynamic library not found: ${lib}"
     return 0
   fi
-  strings_out="$(strings "$lib" 2>/dev/null || true)"
+  if ! strings_out="$(strings "$lib" 2>/dev/null)"; then
+    fail "failed to run strings on ${lib}"
+    return 0
+  fi
   bad_flags="$(printf '%s\n' "$strings_out" | grep -E 'enable-gpl|enable-nonfree|enable-version3' | sort -u || true)"
   if [ -n "$bad_flags" ]; then
     fail "forbidden configure string in ${lib}:"
@@ -198,6 +211,9 @@ check_library() {
   if [ -n "$bad_gpl" ]; then
     fail "forbidden GPL version string in ${lib}:"
     printf '%s\n' "$bad_gpl" >&2
+  fi
+  if ! printf '%s\n' "$strings_out" | grep -q 'LGPL version'; then
+    log_warn "note: no 'LGPL version' string found in ${lib}; binary check cannot confirm the license, so the conclusion depends only on FFmpeg config.h"
   fi
   return 0
 }
@@ -250,31 +266,23 @@ check_sources_lock_impl() {
 }
 
 if [ -z "$FFMPEG_BUILD" ]; then
-  log_info "未检查: FFmpeg build directory not provided"
-elif [ ! -d "$FFMPEG_BUILD" ]; then
-  log_info "未检查: FFmpeg build directory not found: ${FFMPEG_BUILD}"
+  log_info "skipped: FFmpeg build directory not provided"
 else
   check_ffmpeg_build "$FFMPEG_BUILD"
 fi
 
 if [ -z "$MPV_BUILD" ]; then
-  log_info "未检查: mpv build directory not provided"
-elif [ ! -d "$MPV_BUILD" ]; then
-  log_info "未检查: mpv build directory not found: ${MPV_BUILD}"
+  log_info "skipped: mpv build directory not provided"
 else
   check_mpv_build "$MPV_BUILD"
 fi
 
 if [ -z "$LIBS" ]; then
-  log_info "未检查: final dynamic library not provided"
+  log_info "skipped: final dynamic library not provided"
 else
   while IFS= read -r lib; do
     [ -n "$lib" ] || continue
-    if [ ! -f "$lib" ]; then
-      log_info "未检查: final dynamic library not found: ${lib}"
-    else
-      check_library "$lib"
-    fi
+    check_library "$lib"
   done <<< "$LIBS"
 fi
 

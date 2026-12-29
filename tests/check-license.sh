@@ -132,13 +132,55 @@ write_lib "LGPL version 2.1 or later"
 expect_pass "library containing LGPL version is accepted"
 
 reset_fixture
+expect_fail "provided but missing FFmpeg build directory" --ffmpeg-build "${FIX}/missing-ffmpeg"
+
+reset_fixture
+expect_fail "provided but missing mpv build directory" --mpv-build "${FIX}/missing-mpv"
+
+reset_fixture
+expect_fail "provided but missing final dynamic library" --lib "${FIX}/lib/missing.dylib"
+
+reset_fixture
+mkdir -p "${TMP_ROOT}/fake-bin"
+printf '#!/bin/sh\nexit 1\n' > "${TMP_ROOT}/fake-bin/strings"
+chmod +x "${TMP_ROOT}/fake-bin/strings"
+if output="$(PATH="${TMP_ROOT}/fake-bin:${PATH}" "$CHECK" \
+  --ffmpeg-build "${FIX}/ffmpeg" \
+  --mpv-build "${FIX}/mpv" \
+  --lib "${FIX}/lib/libmpv.dylib" 2>&1)"; then
+  printf 'FAIL (expected rejection): strings command failure\n%s\n' "$output"
+  exit 1
+fi
+if printf '%s\n' "$output" | grep -q 'failed to run strings'; then
+  printf 'PASS (rejected): strings command failure\n'
+else
+  printf 'FAIL: strings failure was not reported\n%s\n' "$output"
+  exit 1
+fi
+
+reset_fixture
+write_lib "opaque dynamic library without license banner"
+if output="$(run_check 2>&1)"; then
+  if printf '%s\n' "$output" | grep -q "no 'LGPL version' string found" \
+    && printf '%s\n' "$output" | grep -q "depends only on FFmpeg config.h"; then
+    printf 'PASS (note printed): missing LGPL version string\n'
+  else
+    printf 'FAIL: missing LGPL version note was not clear\n%s\n' "$output"
+    exit 1
+  fi
+else
+  printf 'FAIL: library without LGPL string should pass with a note\n%s\n' "$output"
+  exit 1
+fi
+
+reset_fixture
 expect_fail "sources.lock with disallowed license" --sources-lock "${TMP_ROOT}/bad-license.lock"
 
 if output="$("$CHECK" 2>&1)"; then
-  if printf '%s\n' "$output" | grep -q '未检查'; then
-    printf 'PASS (skipped inputs report 未检查)\n'
+  if printf '%s\n' "$output" | grep -q 'skipped'; then
+    printf 'PASS (skipped inputs are reported)\n'
   else
-    printf 'FAIL: missing inputs did not print 未检查\n%s\n' "$output"
+    printf 'FAIL: missing inputs did not report skipped\n%s\n' "$output"
     exit 1
   fi
 else

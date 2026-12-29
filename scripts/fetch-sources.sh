@@ -24,6 +24,8 @@ EOF
 
 PLATFORM="all"
 VERIFY_ONLY=0
+CHILD_PID=""
+export GIT_TERMINAL_PROMPT=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -64,14 +66,64 @@ cleanup() {
   fi
   rmdir "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+
+on_signal() {
+  local sig="$1"
+  trap - EXIT INT TERM
+  if [ -n "${CHILD_PID:-}" ]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    kill -KILL "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  cleanup
+  case "$sig" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+  esac
+}
+
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
+# Run an external command in the background and wait so traps fire promptly
+# when INT/TERM arrives, then the handler can terminate the child and exit.
+run_interruptible() {
+  local status=0
+  "$@" &
+  CHILD_PID=$!
+  wait "$CHILD_PID" || status=$?
+  CHILD_PID=""
+  return "$status"
+}
+
+write_marker() {
+  local dir="$1"
+  local version="$2"
+  local type="$3"
+  local revision="$4"
+  printf '%s\t%s\t%s\n' "$version" "$type" "$revision" > "${dir}/.velox-source"
+}
+
+source_is_current() {
+  local name="$1"
+  local version="$2"
+  local type="$3"
+  local revision="$4"
+  local marker="${SRC_DIR}/${name}/.velox-source"
+  local expected actual
+  [ -d "${SRC_DIR}/${name}" ] && [ -f "$marker" ] || return 1
+  expected="$(printf '%s\t%s\t%s' "$version" "$type" "$revision")"
+  actual="$(cat "$marker" 2>/dev/null || true)"
+  [ "$actual" = "$expected" ]
+}
 
 download_archive() {
   local name="$1"
   local url="$2"
   local dest="$3"
   log_info "downloading ${name}"
-  curl -fsSL \
+  run_interruptible curl -fsSL \
     --retry 5 \
     --retry-all-errors \
     --retry-delay 2 \
@@ -103,7 +155,7 @@ fetch_tarball() {
 
   stage="${WORK_TMP}/${name}.extract"
   mkdir -p "$stage"
-  tar -xf "$archive" -C "$stage"
+  run_interruptible tar -xf "$archive" -C "$stage"
   entry_count="$(find "$stage" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
   if [ "$entry_count" != "1" ]; then
     die "unexpected archive layout for ${name}: expected one top-level entry, got ${entry_count}"
@@ -116,6 +168,7 @@ fetch_tarball() {
   mkdir -p "$SRC_DIR"
   rm -rf "${SRC_DIR:?}/${name}"
   mv "$top" "${SRC_DIR}/${name}"
+  write_marker "${SRC_DIR}/${name}" "$version" "tarball" "$actual_sha"
   rm -rf "$stage" "$archive"
   log_info "extracted ${name} -> ${SRC_DIR}/${name}"
 }
@@ -126,23 +179,24 @@ fetch_git() {
   local url="$3"
   local commit="$4"
   local repo="${WORK_TMP}/${name}.git"
-  local actual_commit
+  local actual_commit submodule_status
 
   log_info "fetching ${name} ${version} (${commit})"
-  git init -q "$repo"
-  git -C "$repo" remote add origin "$url"
-  GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --quiet --depth 1 --no-tags origin "$commit" \
+  run_interruptible git init -q "$repo"
+  run_interruptible git -C "$repo" remote add origin "$url"
+  run_interruptible git -C "$repo" fetch --quiet --depth 1 --no-tags origin "$commit" \
     || die "failed to fetch locked commit for ${name}: ${commit}"
-  GIT_TERMINAL_PROMPT=0 git -C "$repo" checkout --quiet --detach FETCH_HEAD
-  actual_commit="$(git -C "$repo" rev-parse HEAD)"
+  run_interruptible git -C "$repo" checkout --quiet --detach FETCH_HEAD
+  actual_commit="$(run_interruptible git -C "$repo" rev-parse HEAD)"
   if [ "$actual_commit" != "$commit" ]; then
     die "commit mismatch for ${name}: expected ${commit}, got ${actual_commit}"
   fi
   log_info "verified ${name} ${version} (commit ${actual_commit})"
 
-  GIT_TERMINAL_PROMPT=0 git -C "$repo" submodule update --quiet --init --recursive --depth 1 \
+  run_interruptible git -C "$repo" submodule update --quiet --init --recursive --depth 1 \
     || die "failed to fetch shallow submodules for ${name}"
-  if git -C "$repo" submodule status --recursive | grep -q '^-'; then
+  submodule_status="$(run_interruptible git -C "$repo" submodule status --recursive)"
+  if printf '%s\n' "$submodule_status" | grep -q '^-'; then
     die "submodule checkout is incomplete for ${name}"
   fi
 
@@ -154,13 +208,20 @@ fetch_git() {
   mkdir -p "$SRC_DIR"
   rm -rf "${SRC_DIR:?}/${name}"
   mv "$repo" "${SRC_DIR}/${name}"
+  write_marker "${SRC_DIR}/${name}" "$version" "git" "$actual_commit"
   log_info "checked out ${name} -> ${SRC_DIR}/${name}"
 }
 
 count=0
+skipped=0
 # shellcheck disable=SC2034
 while IFS=$'\t' read -r name version type url revision license platform; do
   count=$((count + 1))
+  if [ "$VERIFY_ONLY" -eq 0 ] && source_is_current "$name" "$version" "$type" "$revision"; then
+    skipped=$((skipped + 1))
+    log_info "skipping ${name} ${version}: already fetched and verified"
+    continue
+  fi
   case "$type" in
     tarball)
       fetch_tarball "$name" "$version" "$url" "$revision"
@@ -180,5 +241,5 @@ done < <(sources_for_platform "$PLATFORM")
 if [ "$VERIFY_ONLY" -eq 1 ]; then
   log_info "verify-only OK: ${count} source(s) for platform ${PLATFORM}"
 else
-  log_info "fetched ${count} source(s) into ${SRC_DIR}"
+  log_info "sources ready in ${SRC_DIR}: ${count} entry(ies), ${skipped} skipped as up to date"
 fi
