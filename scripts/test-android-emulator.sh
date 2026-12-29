@@ -112,17 +112,23 @@ SERVER_PID=""
 REMOTE="/data/local/tmp/mpvtest"
 
 cleanup() {
+  trap - EXIT INT TERM
   if [ -n "${SERVER_PID:-}" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
+  fi
+  if [ -n "${EMU_PID:-}" ]; then
+    timeout 10 "$ADB" emu kill >/dev/null 2>&1 || true
+    kill -TERM "$EMU_PID" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$EMU_PID" 2>/dev/null || true
+  fi
+  if [ -n "${SERVER_PID:-}" ]; then
     wait "$SERVER_PID" 2>/dev/null || true
   fi
   if [ -n "${EMU_PID:-}" ]; then
-    "$ADB" emu kill >/dev/null 2>&1 || true
-    kill "$EMU_PID" 2>/dev/null || true
     wait "$EMU_PID" 2>/dev/null || true
   fi
-  "$ADB" kill-server >/dev/null 2>&1 || true
-  "$AVDMANAGER" delete avd --name "$AVD_NAME" >/dev/null 2>&1 || true
+  timeout 10 "$ADB" kill-server >/dev/null 2>&1 || true
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT INT TERM
@@ -197,11 +203,13 @@ boot_emulator() {
     fi
     log_warn "${LABEL}: emulator did not boot on attempt ${attempt}; emulator log tail:"
     tail -n 40 "$log_file" >&2 || true
-    "$ADB" emu kill >/dev/null 2>&1 || true
-    kill "$EMU_PID" 2>/dev/null || true
+    timeout 10 "$ADB" emu kill >/dev/null 2>&1 || true
+    kill -TERM "$EMU_PID" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$EMU_PID" 2>/dev/null || true
     wait "$EMU_PID" 2>/dev/null || true
     EMU_PID=""
-    "$ADB" kill-server >/dev/null 2>&1 || true
+    timeout 10 "$ADB" kill-server >/dev/null 2>&1 || true
     sleep 3
     attempt=$((attempt + 1))
   done
