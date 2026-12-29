@@ -325,16 +325,14 @@ _link_args() {
   local -a args
   args=(
     "-L${DEP_PREFIX}/lib"
-    -Xlinker --no-undefined
-    -Xlinker --exclude-libs=ALL
-    "-Xlinker"
-    "--version-script=${CONFIG_DIR}/libmpv-android.map"
-    -Xlinker --undefined=av_jni_set_java_vm
-    -Xlinker --build-id=sha1
-    -Xlinker -soname=libmpv.so
+    "-Wl,--no-undefined"
+    "-Wl,--exclude-libs=ALL"
+    "-Wl,--version-script=${CONFIG_DIR}/libmpv-android.map"
+    "-Wl,--undefined=av_jni_set_java_vm"
+    "-Wl,--build-id=sha1"
   )
   if [ -n "$MAX_PAGE_SIZE" ]; then
-    args+=(-Xlinker -z -Xlinker "max-page-size=${MAX_PAGE_SIZE}")
+    args+=("-Wl,-z,max-page-size=${MAX_PAGE_SIZE}")
   fi
   args+=(
     -lplacebo
