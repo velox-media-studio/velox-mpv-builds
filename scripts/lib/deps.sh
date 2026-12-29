@@ -19,6 +19,7 @@
 # Optional inputs:
 #   DEP_PC_DIR              extra directory with platform-generated .pc files
 #   DEP_PLACEBO_OPENGL      enabled or disabled (default: disabled)
+#   DEP_LIBASS_ASM          enabled or disabled (default: enabled)
 #   DEP_MPV_LINK_ARGS       array of extra link arguments for libmpv
 #   DEP_MPV_OBJC_LINK_ARGS  array of extra Objective-C linker arguments for
 #                           libmpv (macOS targets containing Objective-C code)
@@ -438,7 +439,8 @@ build_libass() {
   _dep_require_toolchain
   _dep_export_env
   local -a opts
-  opts=(-Dasm=enabled -Dlibunibreak=enabled -Dtest=disabled -Dcompare=disabled
+  local libass_asm="${DEP_LIBASS_ASM:-enabled}"
+  opts=("-Dasm=${libass_asm}" -Dlibunibreak=enabled -Dtest=disabled -Dcompare=disabled
         -Dprofile=disabled -Dfuzz=disabled -Dcheckasm=disabled)
   case "${DEP_FONT_BACKEND:-}" in
     coretext)

@@ -10,11 +10,11 @@ cplayer=false
 build-date=false
 tests=false
 lua=disabled
-gl=disabled
 zlib=enabled
 vulkan=enabled
 
 [apple]
+gl=disabled
 moltenvk=enabled
 videotoolbox-pl=enabled
 avfoundation=enabled
@@ -26,8 +26,14 @@ coreaudio=enabled
 audiounit=enabled
 
 [android]
-# Confirmed options in mpv v0.42.0 meson.options for Android:
-#   audio output: audiotrack, aaudio, opensles
-#   video: egl-android
-#   hwaccel/API: android-media-ndk
-# TODO(android-build): set explicit enable/disable values.
+# Android uses EGL (provided by the NDK system library) instead of desktop GL.
+gl=enabled
+egl-android=enabled
+audiotrack=enabled
+aaudio=enabled
+android-media-ndk=enabled
+opensles=disabled
+iconv=disabled
+# mpv's Vulkan video output calls Vulkan 1.1 entry points that are not in the
+# API 26 loader stub; libplacebo still builds with Vulkan support.
+vulkan=disabled
