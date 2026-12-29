@@ -92,7 +92,13 @@ import sys
 wrapper, real_cxx, libdir = sys.argv[1], sys.argv[2], sys.argv[3]
 text = f"""#!/bin/sh
 set -eu
-if [ "${{1:-}}" = "--print-search-dirs" ] || [ "${{1:-}}" = "-print-search-dirs" ]; then
+search=0
+for arg in "$@"; do
+  case "$arg" in
+    --print-search-dirs|-print-search-dirs) search=1 ;;
+  esac
+done
+if [ "$search" -eq 1 ]; then
   out=$({shlex.quote(real_cxx)} "$@")
   printf '%s\\n' "$out" | awk -v extra={shlex.quote(libdir)} '/^libraries:/ {{ print $0 ":" extra; next }} {{ print }}'
   exit 0
