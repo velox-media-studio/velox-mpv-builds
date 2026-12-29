@@ -104,6 +104,9 @@ CC="${TOOLCHAIN}/bin/x86_64-linux-android${ANDROID_MIN_API}-clang"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/velox-android-emulator.XXXXXX")"
 AVD_NAME="velox_android_test"
+export ANDROID_USER_HOME="${TMP_ROOT}/android-user"
+export ANDROID_AVD_HOME="${TMP_ROOT}/avd"
+mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
 EMU_PID=""
 SERVER_PID=""
 REMOTE="/data/local/tmp/mpvtest"
@@ -150,7 +153,14 @@ log_info "${LABEL}: building x86_64 smoke tests"
 log_info "${LABEL}: creating AVD for ${SYSTEM_IMAGE}"
 "$ADB" start-server >/dev/null 2>&1 || true
 "$AVDMANAGER" delete avd --name "$AVD_NAME" >/dev/null 2>&1 || true
-printf 'no\n' | "$AVDMANAGER" create avd --force --name "$AVD_NAME" --package "$SYSTEM_IMAGE" >/dev/null
+if ! printf 'no\n' | "$AVDMANAGER" create avd --force --name "$AVD_NAME" --package "$SYSTEM_IMAGE"; then
+  die "${LABEL}: avdmanager failed to create ${AVD_NAME}"
+fi
+if [ ! -f "${ANDROID_AVD_HOME}/${AVD_NAME}.ini" ]; then
+  log_error "${LABEL}: AVD definition was not created in ${ANDROID_AVD_HOME}:"
+  find "$ANDROID_AVD_HOME" -maxdepth 3 -print >&2 || true
+  die "${LABEL}: missing AVD definition for ${AVD_NAME}"
+fi
 
 boot_emulator() {
   local attempt=1
