@@ -305,6 +305,7 @@ static void wait_for_shot_pattern(mpv_handle *ctx, const char *label,
 
 int main(int argc, char **argv)
 {
+    setbuf(stdout, NULL);
     if (argc != 3) {
         fprintf(stderr, "usage: %s <quadrants.png> <portrait.png>\n", argv[0]);
         return 2;
