@@ -253,7 +253,7 @@ check_exports() {
       _mpv_*) ;;
       *) bad="${bad}${sym}"$'\n' ;;
     esac
-  done < <(nm -gU "$lib" | awk '{ print $NF }')
+  done < <(xcrun dyld_info -exports "$lib" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print $2 }')
   if [ "$count" -eq 0 ]; then
     log_error "no exported symbols found in ${lib}"
     return 1
@@ -272,6 +272,9 @@ check_dependencies() {
   local dep
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
+    if [ "$dep" = "@rpath/Libmpv.framework/Versions/A/Libmpv" ]; then
+      continue
+    fi
     case "$dep" in
       /System/Library/*|/usr/lib/*|@rpath/MoltenVK.framework/*) ;;
       *) bad="${bad}${dep}"$'\n' ;;
@@ -366,6 +369,15 @@ package_libmpv
 
 LIBMPV_BIN="${DIST_DIR}/Libmpv.framework/Versions/A/Libmpv"
 log_info "verifying ${LIBMPV_BIN}"
+if [ -f "${DEP_BUILD_ROOT}/mpv/build.ninja" ]; then
+  python3 - "${DEP_BUILD_ROOT}/mpv/meson-info/intro-buildoptions.json" <<'PY' >&2 || true
+import json, sys
+for item in json.load(open(sys.argv[1])):
+    if item.get('name') in ('c_link_args', 'c_args'):
+        print('buildoption', item.get('name'), repr(item.get('value')))
+PY
+  grep -n "exported_symbols_list" "${DEP_BUILD_ROOT}/mpv/build.ninja" | head -n 5 >&2 || true
+fi
 failures=0
 for check in check_exports check_dependencies check_arch_and_minos check_no_build_paths check_license; do
   if ! "$check" "$LIBMPV_BIN"; then
