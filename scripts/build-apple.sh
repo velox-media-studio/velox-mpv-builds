@@ -9,6 +9,18 @@ _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${_script_dir}/lib/common.sh"
 unset _script_dir
 
+# Homebrew lives in different prefixes on Intel and Apple Silicon hosts.
+for _brew_bin in /opt/homebrew/bin /usr/local/bin; do
+  if [ -d "$_brew_bin" ]; then
+    case ":${PATH}:" in
+      *":${_brew_bin}:"*) ;;
+      *) PATH="${PATH}:${_brew_bin}" ;;
+    esac
+  fi
+done
+unset _brew_bin
+export PATH
+
 usage() {
   cat <<'USAGE'
 Usage: scripts/build-apple.sh --slice SLICE
@@ -102,7 +114,7 @@ DEP_CMAKE_ARGS=(
 )
 DEP_FFMPEG_ARGS=(--target-os=darwin --arch=arm64)
 DEP_MPV_SECTIONS=(common apple apple-macos)
-DEP_MPV_LINK_ARGS=(-Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
 DEP_MPV_OBJC_LINK_ARGS=("${DEP_MPV_LINK_ARGS[@]}")
 DEP_PLACEBO_OPENGL="disabled"
 

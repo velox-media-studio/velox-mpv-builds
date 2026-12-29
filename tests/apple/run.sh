@@ -9,11 +9,16 @@ REPO_ROOT="$(cd "${_test_dir}/../.." && pwd)"
 unset _test_dir
 
 FRAMEWORK_DIR=""
+LLDB_ON_FAIL=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --framework-dir)
       FRAMEWORK_DIR="$2"
       shift 2
+      ;;
+    --lldb-on-fail)
+      LLDB_ON_FAIL=1
+      shift
       ;;
     *)
       if [ -z "$FRAMEWORK_DIR" ] && [ -d "$1/Libmpv.framework" ]; then
@@ -48,4 +53,11 @@ SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
   -framework Foundation -framework QuartzCore -framework Metal \
   -Wl,-rpath,"$FRAMEWORK_DIR" -o "$BIN"
 
-"$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png"
+status=0
+"$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png" || status=$?
+if [ "$status" -ne 0 ] && [ "$LLDB_ON_FAIL" -eq 1 ]; then
+  echo "render test failed (exit ${status}); rerunning under lldb for a backtrace" >&2
+  lldb -b -o run -k "thread backtrace all" -k quit -- \
+    "$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png" || true
+fi
+exit "$status"

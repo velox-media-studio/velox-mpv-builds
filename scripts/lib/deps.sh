@@ -42,7 +42,11 @@ _dep_sha256_stdin() {
 
 _dep_jobs() {
   local jobs
-  jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  if [ -n "${VELOX_JOBS:-}" ]; then
+    jobs="$VELOX_JOBS"
+  else
+    jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  fi
   case "$jobs" in
     ''|*[!0-9]*) jobs=4 ;;
   esac

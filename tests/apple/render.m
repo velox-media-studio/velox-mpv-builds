@@ -92,9 +92,12 @@ static void load_file(mpv_handle *ctx, const char *path)
             return;
         if (event->event_id == MPV_EVENT_END_FILE) {
             mpv_event_end_file *ef = event->data;
-            fprintf(stderr, "FAIL: %s ended before loading (reason %d, %s)\n",
-                    path, (int)ef->reason, mpv_error_string(ef->error));
-            exit(1);
+            /* Replacing a playing file emits STOP for the previous entry. */
+            if (ef->reason == MPV_END_FILE_REASON_ERROR) {
+                fprintf(stderr, "FAIL: %s ended before loading (reason %d, %s)\n",
+                        path, (int)ef->reason, mpv_error_string(ef->error));
+                exit(1);
+            }
         }
     }
 }
