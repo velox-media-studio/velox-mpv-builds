@@ -21,6 +21,8 @@
 #   DEP_PLACEBO_OPENGL      enabled or disabled (default: disabled)
 #   DEP_LIBASS_ASM          enabled or disabled (default: enabled)
 #   DEP_MPV_LINK_ARGS       array of extra link arguments for libmpv
+#   DEP_MPV_OBJC_LINK_ARGS  array of extra Objective-C linker arguments for
+#                           libmpv (macOS targets containing Objective-C code)
 
 set -euo pipefail
 
@@ -41,7 +43,11 @@ _dep_sha256_stdin() {
 
 _dep_jobs() {
   local jobs
-  jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  if [ -n "${VELOX_JOBS:-}" ]; then
+    jobs="$VELOX_JOBS"
+  else
+    jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  fi
   case "$jobs" in
     ''|*[!0-9]*) jobs=4 ;;
   esac
@@ -632,8 +638,10 @@ build_mpv() {
   done < <(config_section_lines "${CONFIG_DIR}/mpv-options.txt" "${sections[@]}")
   local -a mpv_link_args
   mpv_link_args=(${DEP_MPV_LINK_ARGS[@]+"${DEP_MPV_LINK_ARGS[@]}"})
+  local -a mpv_objc_link_args
+  mpv_objc_link_args=(${DEP_MPV_OBJC_LINK_ARGS[@]+"${DEP_MPV_OBJC_LINK_ARGS[@]}"})
   local extra
-  extra="$(_dep_join_args "${opts[@]}" "${sections[*]}" "$(sha256_file "${CONFIG_DIR}/mpv-options.txt")" "$(_dep_join_args "${mpv_link_args[@]+"${mpv_link_args[@]}"}")")"
+  extra="$(_dep_join_args "${opts[@]}" "${sections[*]}" "$(sha256_file "${CONFIG_DIR}/mpv-options.txt")" "$(_dep_join_args "${mpv_link_args[@]+"${mpv_link_args[@]}"}")" "$(_dep_join_args "${mpv_objc_link_args[@]+"${mpv_objc_link_args[@]}"}")")"
   local key
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
@@ -660,8 +668,13 @@ build_mpv() {
   args+=("${opts[@]}")
   if [ "${#mpv_link_args[@]}" -gt 0 ]; then
     local joined_ld
-    joined_ld="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${mpv_link_args[@]}")"
+    joined_ld="$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${mpv_link_args[@]}")"
     args+=("-Dc_link_args=${joined_ld}")
+  fi
+  if [ "${#mpv_objc_link_args[@]}" -gt 0 ]; then
+    local joined_objc_ld
+    joined_objc_ld="$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${mpv_objc_link_args[@]}")"
+    args+=("-Dobjc_link_args=${joined_objc_ld}")
   fi
   _dep_reset_build_dir "$build"
   _dep_run "$log" "$DEP_BUILD_ROOT" meson "${args[@]}" || return 1

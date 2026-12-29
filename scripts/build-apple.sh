@@ -9,6 +9,18 @@ _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${_script_dir}/lib/common.sh"
 unset _script_dir
 
+# Homebrew lives in different prefixes on Intel and Apple Silicon hosts.
+for _brew_bin in /opt/homebrew/bin /usr/local/bin; do
+  if [ -d "$_brew_bin" ]; then
+    case ":${PATH}:" in
+      *":${_brew_bin}:"*) ;;
+      *) PATH="${PATH}:${_brew_bin}" ;;
+    esac
+  fi
+done
+unset _brew_bin
+export PATH
+
 usage() {
   cat <<'USAGE'
 Usage: scripts/build-apple.sh --slice SLICE
@@ -72,7 +84,7 @@ require_free_space "$BUILD_DIR"
 SLICE_BUILD_DIR="${BUILD_DIR}/apple/${SLICE}"
 DEP_PREFIX="${SLICE_BUILD_DIR}/prefix"
 DEP_BUILD_ROOT="${SLICE_BUILD_DIR}/deps"
-DIST_ROOT="${REPO_ROOT}/dist"
+DIST_ROOT="${VELOX_DIST_ROOT:-${REPO_ROOT}/dist}"
 DIST_DIR="${DIST_ROOT}/${SLICE}"
 
 [ -d "${SRC_DIR}/mpv" ] || die "source tree missing: ${SRC_DIR}/mpv (run scripts/fetch-sources.sh --platform apple first)"
@@ -102,7 +114,8 @@ DEP_CMAKE_ARGS=(
 )
 DEP_FFMPEG_ARGS=(--target-os=darwin --arch=arm64)
 DEP_MPV_SECTIONS=(common apple apple-macos)
-DEP_MPV_LINK_ARGS=(-Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+DEP_MPV_OBJC_LINK_ARGS=("${DEP_MPV_LINK_ARGS[@]}")
 DEP_PLACEBO_OPENGL="disabled"
 
 # shellcheck source=scripts/lib/deps.sh
@@ -238,6 +251,7 @@ PLIST
   codesign --force --sign - "$fw"
 
   cp -RP "${DEP_PREFIX}/frameworks/MoltenVK.framework" "${DIST_DIR}/MoltenVK.framework"
+  codesign --force --sign - "${DIST_DIR}/MoltenVK.framework"
   log_info "packaged ${fw}"
 }
 
@@ -362,6 +376,9 @@ build_glslang
 build_libplacebo
 build_ffmpeg
 build_mpv
+if ! awk '/^build libmpv[^ ]*\.dylib:/{inblock=1} inblock{print} inblock && /^$/{exit}' "${DEP_BUILD_ROOT}/mpv/build.ninja" | grep -Fq -- "-exported_symbols_list"; then
+  die "mpv build.ninja libmpv link rule does not include exported_symbols_list"
+fi
 
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
@@ -369,15 +386,6 @@ package_libmpv
 
 LIBMPV_BIN="${DIST_DIR}/Libmpv.framework/Versions/A/Libmpv"
 log_info "verifying ${LIBMPV_BIN}"
-if [ -f "${DEP_BUILD_ROOT}/mpv/build.ninja" ]; then
-  python3 - "${DEP_BUILD_ROOT}/mpv/meson-info/intro-buildoptions.json" <<'PY' >&2 || true
-import json, sys
-for item in json.load(open(sys.argv[1])):
-    if item.get('name') in ('c_link_args', 'c_args'):
-        print('buildoption', item.get('name'), repr(item.get('value')))
-PY
-  grep -n "exported_symbols_list" "${DEP_BUILD_ROOT}/mpv/build.ninja" | head -n 5 >&2 || true
-fi
 failures=0
 for check in check_exports check_dependencies check_arch_and_minos check_no_build_paths check_license; do
   if ! "$check" "$LIBMPV_BIN"; then

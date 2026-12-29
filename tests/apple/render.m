@@ -92,9 +92,12 @@ static void load_file(mpv_handle *ctx, const char *path)
             return;
         if (event->event_id == MPV_EVENT_END_FILE) {
             mpv_event_end_file *ef = event->data;
-            fprintf(stderr, "FAIL: %s ended before loading (reason %d, %s)\n",
-                    path, (int)ef->reason, mpv_error_string(ef->error));
-            exit(1);
+            /* Replacing a playing file emits STOP for the previous entry. */
+            if (ef->reason == MPV_END_FILE_REASON_ERROR) {
+                fprintf(stderr, "FAIL: %s ended before loading (reason %d, %s)\n",
+                        path, (int)ef->reason, mpv_error_string(ef->error));
+                exit(1);
+            }
         }
     }
 }
@@ -305,6 +308,7 @@ static void wait_for_shot_pattern(mpv_handle *ctx, const char *label,
 
 int main(int argc, char **argv)
 {
+    setbuf(stdout, NULL);
     if (argc != 3) {
         fprintf(stderr, "usage: %s <quadrants.png> <portrait.png>\n", argv[0]);
         return 2;
@@ -315,6 +319,14 @@ int main(int argc, char **argv)
         if (!device) {
             fprintf(stderr,
                     "skipped: no Metal device available (MTLCreateSystemDefaultDevice returned nil)\n");
+            return 77;
+        }
+        if ([device.name rangeOfString:@"Apple Paravirtual"].location != NSNotFound) {
+            fprintf(stderr,
+                    "skipped: Metal device is '%s' (Apple Paravirtual device). "
+                    "MoltenVK cannot create images on this virtual GPU; "
+                    "the render test requires a real Metal GPU.\n",
+                    [device.name UTF8String]);
             return 77;
         }
 
@@ -329,7 +341,6 @@ int main(int argc, char **argv)
         if (!ctx)
             fail("mpv_create returned NULL");
         set_option_string(ctx, "config", "no");
-        set_option_string(ctx, "load-scripts", "no");
         set_option_string(ctx, "terminal", "no");
         set_option_string(ctx, "idle", "yes");
         set_option_string(ctx, "vo", "gpu");
