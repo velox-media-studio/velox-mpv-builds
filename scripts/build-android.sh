@@ -147,35 +147,12 @@ DEP_PC_DIR="${ABI_BUILD_DIR}/pc"
 ABI_DIST_DIR="${REPO_ROOT}/dist/android/${ABI}"
 mkdir -p "$DEP_PREFIX" "$DEP_BUILD_ROOT" "$DEP_PC_DIR"
 
-DEP_PLATFORM="android"
-DEP_FONT_BACKEND="fontconfig"
-DEP_MESON_CROSS="${ABI_BUILD_DIR}/meson-cross.ini"
-DEP_HOST="$CLANG_TRIPLE"
-DEP_CFLAGS="-O2 -fPIC -DXML_STATIC"
-DEP_LDFLAGS="-O2 -fPIC"
-DEP_CMAKE_ARGS=(
-  "-DCMAKE_TOOLCHAIN_FILE=${NDK_ROOT}/build/cmake/android.toolchain.cmake"
-  "-DANDROID_ABI=${ABI}"
-  "-DANDROID_PLATFORM=android-${ANDROID_MIN_API}"
-  "-DANDROID_STL=c++_static"
-)
-DEP_FFMPEG_ARGS=(
-  --enable-cross-compile
-  --target-os=android
-  "--arch=${FFMPEG_ARCH}"
-  "--cc=${CLANG_TRIPLE}${ANDROID_MIN_API}-clang"
-  "--cxx=${CLANG_TRIPLE}${ANDROID_MIN_API}-clang++"
-  "--ar=llvm-ar"
-  "--ranlib=llvm-ranlib"
-  "--nm=llvm-nm"
-  "--strip=llvm-strip"
-)
-DEP_MPV_SECTIONS=(common android)
-DEP_PLACEBO_OPENGL="enabled"
-
 _android_map_flags() {
   local pair path token
   for pair in \
+    "${NDK_ROOT}=ndk" \
+    "${ANDROID_HOME:-}=android-sdk" \
+    "${ANDROID_SDK_ROOT:-}=android-sdk" \
     "${SRC_DIR}=src" \
     "${DEP_BUILD_ROOT}=obj" \
     "${DEP_PREFIX}=/usr/local" \
@@ -190,6 +167,46 @@ _android_map_flags() {
     fi
   done
 }
+
+_map_cflags=""
+while IFS= read -r _map_flag; do
+  [ -n "$_map_flag" ] || continue
+  _map_cflags="${_map_cflags} ${_map_flag}"
+done < <(_android_map_flags)
+unset _map_flag
+
+DEP_PLATFORM="android"
+DEP_FONT_BACKEND="fontconfig"
+DEP_MESON_CROSS="${ABI_BUILD_DIR}/meson-cross.ini"
+DEP_HOST="$CLANG_TRIPLE"
+DEP_CFLAGS="-O2 -fPIC -DXML_STATIC${_map_cflags}"
+DEP_LDFLAGS="-O2 -fPIC"
+DEP_CMAKE_ARGS=(
+  "-DCMAKE_TOOLCHAIN_FILE=${NDK_ROOT}/build/cmake/android.toolchain.cmake"
+  "-DANDROID_ABI=${ABI}"
+  "-DANDROID_PLATFORM=android-${ANDROID_MIN_API}"
+  "-DANDROID_STL=c++_static"
+  "-DCMAKE_C_FLAGS=${DEP_CFLAGS}"
+  "-DCMAKE_CXX_FLAGS=${DEP_CFLAGS}"
+)
+DEP_FFMPEG_ARGS=(
+  --enable-cross-compile
+  --target-os=android
+  "--arch=${FFMPEG_ARCH}"
+  "--cc=${CLANG_TRIPLE}${ANDROID_MIN_API}-clang"
+  "--cxx=${CLANG_TRIPLE}${ANDROID_MIN_API}-clang++"
+  "--ar=llvm-ar"
+  "--ranlib=llvm-ranlib"
+  "--nm=llvm-nm"
+  "--strip=llvm-strip"
+)
+DEP_MPV_SECTIONS=(common android)
+DEP_PLACEBO_OPENGL="enabled"
+if [ "$ABI" = "armeabi-v7a" ]; then
+  DEP_LIBASS_ASM="disabled"
+else
+  DEP_LIBASS_ASM="enabled"
+fi
 
 _write_meson_arg_list() {
   local sep=""
@@ -489,14 +506,11 @@ check_page_alignment() {
     log_info "check 16 KB page alignment: not required for ${ABI}"
     return 0
   fi
-  local out line align value found=0 failures=0
+  local out aligns align value found=0 failures=0
   out="$("$READELF" -l --wide "$lib")"
-  while IFS= read -r line; do
-    case "$line" in
-      LOAD*) ;;
-      *) continue ;;
-    esac
-    align="$(printf '%s\n' "$line" | awk '{ print $NF }')"
+  aligns="$(printf '%s\n' "$out" | awk '$1 == "LOAD" { print $NF }')"
+  while IFS= read -r align; do
+    [ -n "$align" ] || continue
     case "$align" in
       0x*|[0-9]*) ;;
       *)
@@ -511,7 +525,7 @@ check_page_alignment() {
       log_error "LOAD segment alignment ${align} is not a multiple of ${MAX_PAGE_SIZE} in ${lib}"
       failures=$((failures + 1))
     fi
-  done <<< "$out"
+  done <<< "$aligns"
   if [ "$found" -eq 0 ]; then
     log_error "no LOAD segments found in ${lib}"
     return 1
