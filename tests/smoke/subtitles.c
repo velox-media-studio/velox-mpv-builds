@@ -281,7 +281,6 @@ int main(int argc, char **argv)
     set_option_ok(ctx, "ao", "null");
     set_option_ok(ctx, "idle", "yes");
     set_option_ok(ctx, "config", "no");
-    set_option_ok(ctx, "load-scripts", "no");
     set_option_ok(ctx, "terminal", "no");
     set_option_ok(ctx, "image-display-duration", "inf");
     set_option_ok(ctx, "sub-font-provider", "fontconfig");
