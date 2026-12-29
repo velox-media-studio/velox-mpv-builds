@@ -369,6 +369,10 @@ package_libmpv
 
 LIBMPV_BIN="${DIST_DIR}/Libmpv.framework/Versions/A/Libmpv"
 log_info "verifying ${LIBMPV_BIN}"
+if [ -f "${DEP_BUILD_ROOT}/mpv/build.ninja" ]; then
+  grep -n "exported_symbols_list" "${DEP_BUILD_ROOT}/mpv/build.ninja" | head -n 5 >&2 || true
+  grep -n "^build libmpv" "${DEP_BUILD_ROOT}/mpv/build.ninja" | head -n 3 | cut -c1-3000 >&2 || true
+fi
 failures=0
 for check in check_exports check_dependencies check_arch_and_minos check_no_build_paths check_license; do
   if ! "$check" "$LIBMPV_BIN"; then
