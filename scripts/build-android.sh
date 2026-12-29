@@ -203,7 +203,7 @@ _write_meson_arg_list() {
 
 _generate_meson_cross_file() {
   local -a args
-  args=(-O2 -fPIC -DXML_STATIC)
+  args=(-O2 -fPIC -DXML_STATIC "-I${DEP_PREFIX}/include")
   local flag
   while IFS= read -r flag; do
     [ -n "$flag" ] || continue
@@ -231,6 +231,7 @@ cpu = '${MESON_CPU}'
 endian = 'little'
 
 [built-in options]
+prefer_static = true
 c_args = [${arg_list}]
 cpp_args = [${arg_list}]
 EOF
