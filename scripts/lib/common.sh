@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034
+# Shared logging, paths, versions.env and sources.lock helpers.
+# Compatible with macOS bash 3.2 and modern bash on Linux.
+
+set -euo pipefail
+
+_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${_common_dir}/../.." && pwd)"
+unset _common_dir
+
+CONFIG_DIR="${REPO_ROOT}/config"
+VERSIONS_FILE="${REPO_ROOT}/versions.env"
+SOURCES_LOCK="${REPO_ROOT}/sources.lock"
+
+# Working root for downloads, extracted sources and build trees.
+# Override with VELOX_BUILD_DIR (absolute, or relative to the caller's cwd).
+BUILD_DIR="${VELOX_BUILD_DIR:-${REPO_ROOT}/build}"
+SRC_DIR="${BUILD_DIR}/src"
+DL_DIR="${BUILD_DIR}/downloads"
+TMP_DIR="${BUILD_DIR}/tmp"
+
+# Refuse downloads when less than 2 GiB is free (in KiB).
+VELOX_MIN_FREE_KB="${VELOX_MIN_FREE_KB:-2097152}"
+
+log_info() {
+  printf '[info] %s\n' "$*" >&2
+}
+
+log_warn() {
+  printf '[warn] %s\n' "$*" >&2
+}
+
+log_error() {
+  printf '[error] %s\n' "$*" >&2
+}
+
+die() {
+  log_error "$*"
+  exit 1
+}
+
+require_cmd() {
+  local cmd
+  for cmd in "$@"; do
+    command -v "$cmd" >/dev/null 2>&1 || die "required command not found: ${cmd}"
+  done
+}
+
+require_free_space() {
+  local path="${1:-$BUILD_DIR}"
+  local avail
+  while [ ! -e "$path" ] && [ "$path" != "/" ]; do
+    path="$(dirname "$path")"
+  done
+  avail="$(df -Pk "$path" | awk 'NR == 2 { print $4 }')"
+  [ -n "$avail" ] || die "cannot determine free disk space for ${path}"
+  if [ "$avail" -lt "$VELOX_MIN_FREE_KB" ]; then
+    die "less than 2 GB free at ${path} (${avail} KiB available); stopping"
+  fi
+}
+
+sha256_file() {
+  local file="$1"
+  [ -f "$file" ] || die "file not found: ${file}"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{ print $1 }'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{ print $1 }'
+  else
+    die "neither shasum nor sha256sum is available"
+  fi
+}
+
+# Load versions.env (strict KEY=VALUE lines) and export every value.
+load_versions() {
+  local file="$VERSIONS_FILE"
+  local line key value
+  [ -f "$file" ] || die "versions file not found: ${file}"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    case "$line" in
+      *=*) ;;
+      *) die "invalid line in versions.env: ${line}" ;;
+    esac
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      ''|*[!A-Za-z0-9_]*) die "invalid key in versions.env: ${key}" ;;
+    esac
+    [ -n "$value" ] || die "empty value in versions.env for ${key}"
+    export "${key}=${value}"
+  done < "$file"
+}
+
+validate_platform() {
+  case "${1:-}" in
+    all|apple|android) ;;
+    *) die "invalid platform: ${1:-<empty>} (expected all, apple or android)" ;;
+  esac
+}
+
+validate_sources_lock() {
+  local lock="${1:-$SOURCES_LOCK}"
+  [ -f "$lock" ] || die "sources lock not found: ${lock}"
+  awk -F '\t' '
+    BEGIN { ok = 1 }
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*#/ { next }
+    {
+      if (NF != 7) {
+        printf "sources.lock:%d: expected 7 tab-separated fields, got %d\n", NR, NF > "/dev/stderr"
+        ok = 0
+        next
+      }
+      for (i = 1; i <= 7; i++) {
+        if ($i == "") {
+          printf "sources.lock:%d: field %d is empty\n", NR, i > "/dev/stderr"
+          ok = 0
+        }
+      }
+      if ($1 !~ /^[A-Za-z0-9._+-]+$/ || $2 ~ /[[:space:]]/ || $4 ~ /[[:space:]]/) {
+        printf "sources.lock:%d: invalid name, or version/url contains whitespace\n", NR > "/dev/stderr"
+        ok = 0
+      }
+      if ($3 != "tarball" && $3 != "git") {
+        printf "sources.lock:%d: type must be tarball or git\n", NR > "/dev/stderr"
+        ok = 0
+      } else if ($3 == "tarball") {
+        if (length($5) != 64 || $5 !~ /^[0-9a-f]+$/) {
+          printf "sources.lock:%d: tarball revision must be a 64-char lowercase SHA256\n", NR > "/dev/stderr"
+          ok = 0
+        }
+      } else {
+        if (length($5) != 40 || $5 !~ /^[0-9a-f]+$/) {
+          printf "sources.lock:%d: git revision must be a 40-char lowercase commit SHA\n", NR > "/dev/stderr"
+          ok = 0
+        }
+      }
+      if ($7 != "all" && $7 != "apple" && $7 != "android") {
+        printf "sources.lock:%d: platform must be all, apple or android\n", NR > "/dev/stderr"
+        ok = 0
+      }
+      if ($1 in seen) {
+        printf "sources.lock:%d: duplicate name %s\n", NR, $1 > "/dev/stderr"
+        ok = 0
+      } else {
+        seen[$1] = 1
+      }
+    }
+    END { if (!ok) exit 1 }
+  ' "$lock" || die "invalid sources.lock: ${lock}"
+}
+
+lock_entries() {
+  local lock="${1:-$SOURCES_LOCK}"
+  awk -F '\t' '
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*#/ { next }
+    { print $0 }
+  ' "$lock"
+}
+
+# Print lock entries for a platform. "all" prints every entry; apple/android
+# print entries marked "all" plus entries for that platform.
+sources_for_platform() {
+  local target="${1:-all}"
+  local name version type url revision license platform
+  validate_platform "$target"
+  validate_sources_lock
+  while IFS=$'\t' read -r name version type url revision license platform; do
+    if [ "$target" = "all" ] || [ "$platform" = "all" ] || [ "$platform" = "$target" ]; then
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$name" "$version" "$type" "$url" "$revision" "$license" "$platform"
+    fi
+  done < <(lock_entries)
+}
+
+# Print trimmed, non-comment lines from the selected [section] blocks of a
+# config file. Usage: config_section_lines <file> <section>...
+config_section_lines() {
+  local file="$1"
+  shift
+  local wanted=" $* "
+  [ -f "$file" ] || die "config file not found: ${file}"
+  awk -v wanted="$wanted" '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/#.*/, "", line)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "") next
+      if (line ~ /^\[.*\]$/) {
+        section = substr(line, 2, length(line) - 2)
+        active = index(wanted, " " section " ") > 0
+        next
+      }
+      if (active) print line
+    }
+  ' "$file"
+}
+
+load_versions

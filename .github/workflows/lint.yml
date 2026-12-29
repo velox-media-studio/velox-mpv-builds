@@ -1,0 +1,31 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install shellcheck if needed
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh
+      - name: Check sources.lock and versions.env
+        run: scripts/check-sources-lock.sh
+      - name: Check THIRD_PARTY.md is current
+        run: scripts/gen-third-party.sh --check
+      - name: Verify source downloads
+        run: scripts/fetch-sources.sh --verify-only --platform all
+      - name: Check license gate cases
+        run: tests/check-license.sh
