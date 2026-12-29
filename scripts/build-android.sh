@@ -337,7 +337,6 @@ _link_args() {
     args+=(-Xlinker -z -Xlinker "max-page-size=${MAX_PAGE_SIZE}")
   fi
   args+=(
-    -Xlinker --start-group
     -lplacebo
     -lglslang-default-resource-limits
     -lSPIRV
@@ -361,7 +360,6 @@ _link_args() {
     -ldav1d
     -lz
     -lvulkan
-    -Xlinker --end-group
     -lc++_static
     -lc++abi
     -landroid
