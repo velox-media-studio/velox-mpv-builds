@@ -79,6 +79,33 @@ _dep_prefix_map_flags() {
   printf '%s\n' "$flags"
 }
 
+_dep_write_cxx_wrapper() {
+  local real_cxx="$1"
+  local wrapper_dir="${DEP_BUILD_ROOT}/toolchain"
+  local wrapper="${wrapper_dir}/cxx"
+  mkdir -p "$wrapper_dir"
+  python3 - "$wrapper" "$real_cxx" "${DEP_PREFIX}/lib" <<'PY'
+import os
+import shlex
+import sys
+
+wrapper, real_cxx, libdir = sys.argv[1], sys.argv[2], sys.argv[3]
+text = f"""#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--print-search-dirs" ] || [ "${{1:-}}" = "-print-search-dirs" ]; then
+  out=$({shlex.quote(real_cxx)} "$@")
+  printf '%s\\n' "$out" | awk -v extra={shlex.quote(libdir)} '/^libraries:/ {{ print $0 ":" extra; next }} {{ print }}'
+  exit 0
+fi
+exec {shlex.quote(real_cxx)} "$@"
+"""
+with open(wrapper, "w", encoding="utf-8") as handle:
+    handle.write(text)
+os.chmod(wrapper, 0o755)
+PY
+  printf '%s\n' "$wrapper"
+}
+
 _dep_export_env() {
   local pcdirs
   pcdirs="${DEP_PREFIX}/lib/pkgconfig:${DEP_PREFIX}/share/pkgconfig"
@@ -87,6 +114,10 @@ _dep_export_env() {
   fi
   export PKG_CONFIG_LIBDIR="$pcdirs"
   unset PKG_CONFIG_PATH || true
+  if [ -z "${_DEP_REAL_CXX:-}" ]; then
+    _DEP_REAL_CXX="$CXX"
+  fi
+  CXX="$(_dep_write_cxx_wrapper "$_DEP_REAL_CXX")"
   export CC CXX AR RANLIB NM STRIP
   if [ -z "${_DEP_ENV_READY:-}" ]; then
     _DEP_MAP_CFLAGS=""
