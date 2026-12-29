@@ -326,7 +326,6 @@ _link_args() {
   args=(
     "-L${DEP_PREFIX}/lib"
     "-Wl,--no-undefined"
-    "-Wl,--exclude-libs=ALL"
     "-Wl,--version-script=${CONFIG_DIR}/libmpv-android.map"
     "-Wl,--undefined=av_jni_set_java_vm"
     "-Wl,--build-id=sha1"
