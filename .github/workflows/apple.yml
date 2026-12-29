@@ -1,0 +1,89 @@
+name: apple
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'config/**'
+      - 'tests/**'
+      - 'sources.lock'
+      - 'versions.env'
+      - '.github/workflows/apple.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slice: macos-arm64
+            artifact: libmpv-macos-arm64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compute cache key
+        id: cache-key
+        run: |
+          set -euo pipefail
+          hash="$({
+            shasum -a 256 sources.lock versions.env scripts/lib/deps.sh scripts/build-apple.sh
+            find config -type f -print | LC_ALL=C sort | while IFS= read -r file; do
+              shasum -a 256 "$file"
+            done
+          } | shasum -a 256 | awk '{ print $1 }')"
+          echo "hash=${hash}" >> "$GITHUB_OUTPUT"
+      - name: Cache sources and dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/src
+            build/apple/${{ matrix.slice }}
+          key: deps-${{ matrix.slice }}-${{ steps.cache-key.outputs.hash }}
+          restore-keys: |
+            deps-${{ matrix.slice }}-
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          missing=0
+          for tool in meson ninja pkg-config cmake python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
+              brew install meson ninja pkg-config cmake
+          fi
+      - name: Fetch sources
+        run: scripts/fetch-sources.sh --platform apple
+      - name: Build frameworks
+        run: scripts/build-apple.sh --slice "${{ matrix.slice }}"
+      - name: Smoke test
+        run: tests/smoke/run.sh --framework-dir "dist/${{ matrix.slice }}"
+      - name: Apple render test
+        run: tests/apple/run.sh --framework-dir "dist/${{ matrix.slice }}"
+      - name: Archive frameworks
+        run: |
+          tar -czf "dist/libmpv-${{ matrix.slice }}.tar.gz" -C dist "${{ matrix.slice }}"
+      - name: Upload frameworks
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.slice }}
+            dist/libmpv-${{ matrix.slice }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14

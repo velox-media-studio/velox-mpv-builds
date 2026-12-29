@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Build and run the Apple moltenvk CAMetalLayer render test.
+# Compatible with macOS bash 3.2.
+
+set -euo pipefail
+
+_test_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${_test_dir}/../.." && pwd)"
+unset _test_dir
+
+FRAMEWORK_DIR=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --framework-dir)
+      FRAMEWORK_DIR="$2"
+      shift 2
+      ;;
+    *)
+      if [ -z "$FRAMEWORK_DIR" ] && [ -d "$1/Libmpv.framework" ]; then
+        FRAMEWORK_DIR="$1"
+        shift
+      else
+        echo "unknown argument: $1" >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+[ -n "$FRAMEWORK_DIR" ] || { echo "usage: run.sh [--framework-dir DIR]" >&2; exit 2; }
+FRAMEWORK_DIR="$(cd "$FRAMEWORK_DIR" && pwd)"
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/velox-render.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT INT TERM
+
+ASSETS="${TMP_ROOT}/assets"
+python3 "${REPO_ROOT}/tests/apple/gen_assets.py" "$ASSETS"
+
+BIN="${TMP_ROOT}/render-test"
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+"$(xcrun --find clang)" -Wall -Wextra -Werror -fobjc-arc \
+  -isysroot "$SDKROOT" -mmacosx-version-min="$(sed -n 's/^MACOS_MIN_VERSION=//p' "${REPO_ROOT}/versions.env")" \
+  -I "${FRAMEWORK_DIR}/Libmpv.framework/Headers" \
+  "${REPO_ROOT}/tests/apple/render.m" \
+  -F "$FRAMEWORK_DIR" -framework Libmpv \
+  -framework Foundation -framework QuartzCore -framework Metal \
+  -Wl,-rpath,"$FRAMEWORK_DIR" -o "$BIN"
+
+"$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png"

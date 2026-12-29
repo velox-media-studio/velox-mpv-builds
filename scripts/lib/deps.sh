@@ -535,6 +535,7 @@ build_ffmpeg() {
   : > "$log"
   _dep_reset_build_dir "$build"
   _dep_run "$log" "$build" "$src/configure" "${opts[@]}" || return 1
+  _dep_sanitize_config_h "${build}/config.h" || return 1
   ffmpeg_check_configure_output "$log" || return 1
   ffmpeg_verify_components "$build" "$DEP_PLATFORM" || return 1
   local jobs
@@ -545,7 +546,7 @@ build_ffmpeg() {
   log_info "${name}: built in $((SECONDS - start))s"
 }
 
-_dep_sanitize_mpv_config() {
+_dep_sanitize_config_h() {
   local config_h="$1"
   python3 - "$config_h" "$SRC_DIR" "$DEP_BUILD_ROOT" "$DEP_PREFIX" "$BUILD_DIR" "$REPO_ROOT" "$HOME" <<'PY'
 import sys
@@ -616,7 +617,7 @@ build_mpv() {
   fi
   _dep_reset_build_dir "$build"
   _dep_run "$log" "$DEP_BUILD_ROOT" meson "${args[@]}" || return 1
-  _dep_sanitize_mpv_config "${build}/config.h" || return 1
+  _dep_sanitize_config_h "${build}/config.h" || return 1
   local jobs
   jobs="$(_dep_jobs)"
   _dep_run "$log" "$DEP_BUILD_ROOT" meson compile -C "$build" -j "$jobs" || return 1

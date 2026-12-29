@@ -11,16 +11,19 @@ build-date=false
 tests=false
 lua=disabled
 gl=disabled
+zlib=enabled
+vulkan=enabled
 
 [apple]
-# Confirmed options in mpv v0.42.0 meson.options for Apple slices:
-#   audio output: audiounit (iOS), coreaudio (macOS), avfoundation
-#   video/GL: cocoa (macOS), gl-cocoa (macOS), ios-gl (iOS),
-#             videotoolbox-gl, videotoolbox-pl
-#   macOS: macos-cocoa-cb, macos-media-player, macos-touchbar, swift-build,
-#          macos-10-15-4-features, macos-11-features,
-#          macos-11-3-features, macos-12-features
-# TODO(apple-build): set explicit enable/disable values per iOS/macOS slice.
+moltenvk=enabled
+videotoolbox-pl=enabled
+avfoundation=enabled
+
+[apple-macos]
+coreaudio=enabled
+
+[apple-ios]
+audiounit=enabled
 
 [android]
 # Confirmed options in mpv v0.42.0 meson.options for Android:
