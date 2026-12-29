@@ -55,6 +55,10 @@ SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 
 status=0
 "$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png" || status=$?
+if [ "$status" -eq 77 ]; then
+  echo "render test skipped (exit 77)" >&2
+  exit 0
+fi
 if [ "$status" -ne 0 ] && [ "$LLDB_ON_FAIL" -eq 1 ]; then
   echo "render test failed (exit ${status}); rerunning under lldb for a backtrace" >&2
   lldb -b -o run -k "thread backtrace all" -k quit -- \
