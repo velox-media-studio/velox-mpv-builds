@@ -26,6 +26,13 @@ PLATFORM="all"
 VERIFY_ONLY=0
 CHILD_PID=""
 export GIT_TERMINAL_PROMPT=0
+# Keep temporary fetches from starting background auto-gc/maintenance that
+# could race with removing the temporary repository afterwards.
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=gc.auto
+export GIT_CONFIG_VALUE_0=0
+export GIT_CONFIG_KEY_1=maintenance.auto
+export GIT_CONFIG_VALUE_1=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
