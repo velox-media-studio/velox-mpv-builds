@@ -253,7 +253,7 @@ check_exports() {
       _mpv_*) ;;
       *) bad="${bad}${sym}"$'\n' ;;
     esac
-  done < <(nm -gU "$lib" | awk '{ print $NF }')
+  done < <(xcrun dyld_info -exports "$lib" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print $2 }')
   if [ "$count" -eq 0 ]; then
     log_error "no exported symbols found in ${lib}"
     return 1
@@ -272,6 +272,9 @@ check_dependencies() {
   local dep
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
+    if [ "$dep" = "@rpath/Libmpv.framework/Versions/A/Libmpv" ]; then
+      continue
+    fi
     case "$dep" in
       /System/Library/*|/usr/lib/*|@rpath/MoltenVK.framework/*) ;;
       *) bad="${bad}${dep}"$'\n' ;;
