@@ -12,10 +12,6 @@ under MPL-2.0 (`LICENSE`); the bundled dependencies are listed in
 
 ## Build
 
-The repository currently contains the lock file, shared scripts, FFmpeg
-component/flags config and license gate. The Apple and Android build scripts are
-not included here yet; they consume these interfaces.
-
 ```sh
 scripts/fetch-sources.sh --platform all        # or apple / android
 # Apple/Android build scripts then configure and build from build/src/<name>
@@ -24,6 +20,48 @@ scripts/check-license.sh \
   --mpv-build <mpv-build-dir> \
   --lib <path-to-final-dynamic-library>
 ```
+
+### Android
+
+`scripts/build-android.sh --abi ABI` builds one of `arm64-v8a`, `armeabi-v7a`
+or `x86_64` with the NDK version and minimum API from `versions.env`. It
+requires `ANDROID_NDK_HOME` (or `ANDROID_HOME/ndk/<version>`) and a Linux
+host. The script runs the license and component gates, checks exported symbols
+and SONAME, verifies that only NDK system libraries are needed, checks 16 KB
+LOAD alignment for 64-bit ABIs, rejects TEXTREL, and rejects embedded build
+paths before staging the result under `dist/android/<abi>`.
+
+`scripts/package-android.sh --input <staged-dir> --out dist` combines the three
+ABI stages into:
+
+- `dist/libmpv-android.zip`: `jniLibs/<abi>/libmpv.so` (stripped),
+  `include/mpv/*.h`, `fonts.conf`, `VERSION.txt` and license texts.
+- `dist/libmpv-android-symbols.zip`: the matching unstripped libraries for
+  crash symbolication; each stripped/unstripped pair has the same GNU build ID.
+
+The shared library exports only `mpv_*` functions plus
+`av_jni_set_java_vm` (controlled by `config/libmpv-android.map`). The JNI hook
+is required because mpv obtains the Java VM through FFmpeg; the app must call
+`av_jni_set_java_vm` after loading `libmpv.so` and before using AudioTrack or
+MediaCodec.
+
+Fontconfig uses Android's system fonts. Before loading `libmpv.so`, set
+`FONTCONFIG_FILE` to the packaged `fonts.conf` and `XDG_CACHE_HOME` to a
+writable cache directory:
+
+```sh
+FONTCONFIG_FILE=/path/to/fonts.conf XDG_CACHE_HOME=/path/to/cache
+```
+
+`fonts.conf` reads `/system/fonts` and `/product/fonts`; fontconfig resolves
+its `prefix="xdg"` cache entry through `XDG_CACHE_HOME`. Do not rely on mpv
+finding its own configuration: libmpv defaults to `config=no`, so it will not
+look for an mpv config file on its own.
+
+The emulator smoke tests compare `screenshot-raw video` and
+`screenshot-raw subtitles` for a Chinese SRT rendered with the system fonts;
+`scripts/test-android-emulator.sh` runs `tests/smoke/decode.c` and
+`tests/smoke/subtitles.c` on an API 26 image and on a 16 KB page-size image.
 
 Toolchain and target versions live in `versions.env`. Dependency versions and
 hashes live only in `sources.lock`. Local CI checks:

@@ -10,21 +10,30 @@ cplayer=false
 build-date=false
 tests=false
 lua=disabled
-gl=disabled
+zlib=enabled
+vulkan=enabled
 
 [apple]
-# Confirmed options in mpv v0.42.0 meson.options for Apple slices:
-#   audio output: audiounit (iOS), coreaudio (macOS), avfoundation
-#   video/GL: cocoa (macOS), gl-cocoa (macOS), ios-gl (iOS),
-#             videotoolbox-gl, videotoolbox-pl
-#   macOS: macos-cocoa-cb, macos-media-player, macos-touchbar, swift-build,
-#          macos-10-15-4-features, macos-11-features,
-#          macos-11-3-features, macos-12-features
-# TODO(apple-build): set explicit enable/disable values per iOS/macOS slice.
+gl=disabled
+moltenvk=enabled
+videotoolbox-pl=enabled
+avfoundation=enabled
+
+[apple-macos]
+coreaudio=enabled
+
+[apple-ios]
+audiounit=enabled
 
 [android]
-# Confirmed options in mpv v0.42.0 meson.options for Android:
-#   audio output: audiotrack, aaudio, opensles
-#   video: egl-android
-#   hwaccel/API: android-media-ndk
-# TODO(android-build): set explicit enable/disable values.
+# Android uses EGL (provided by the NDK system library) instead of desktop GL.
+gl=enabled
+egl-android=enabled
+audiotrack=enabled
+aaudio=enabled
+android-media-ndk=enabled
+opensles=disabled
+iconv=disabled
+# mpv's Vulkan video output calls Vulkan 1.1 entry points that are not in the
+# API 26 loader stub; libplacebo still builds with Vulkan support.
+vulkan=disabled
