@@ -89,11 +89,11 @@ build_fontconfig() {
     -Diconv=disabled
     -Dfontations=disabled
     -Dxml-backend=expat
-    -Dbaseconfig-dir=/etc/fonts
-    -Dconfig-dir=/etc/fonts/conf.d
-    -Dcache-dir=/var/cache/fontconfig
-    -Dtemplate-dir=/usr/share/fontconfig/conf.avail
-    -Dxml-dir=/usr/share/xml/fontconfig
+    -Dbaseconfig-dir=etc/fonts
+    -Dconfig-dir=etc/fonts/conf.d
+    -Dcache-dir=var/cache/fontconfig
+    -Dtemplate-dir=share/fontconfig/conf.avail
+    -Dxml-dir=share/xml/fontconfig
   )
   local extra
   extra="$(_dep_join_args "${opts[@]}" "$(_deps_fontconfig_script_sha)")"
