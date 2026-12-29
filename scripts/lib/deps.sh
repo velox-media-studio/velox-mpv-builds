@@ -100,6 +100,8 @@ _dep_export_env() {
   export OBJCFLAGS="${DEP_CFLAGS:-} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS}"
   export LDFLAGS="${DEP_LDFLAGS:-} -L${DEP_PREFIX}/lib"
   export CPPFLAGS=""
+  export CPATH="${DEP_PREFIX}/include"
+  export LIBRARY_PATH="${DEP_PREFIX}/lib"
   export CMAKE_PREFIX_PATH="$DEP_PREFIX"
   export MESON_FORCE_BACKTRACE=1
 }
@@ -465,6 +467,14 @@ build_glslang() {
   jobs="$(_dep_jobs)"
   _dep_run "$log" "$DEP_BUILD_ROOT" cmake --build "$build" --parallel "$jobs" || return 1
   _dep_run "$log" "$DEP_BUILD_ROOT" cmake --install "$build" || return 1
+  local expected
+  for expected in "${DEP_PREFIX}/lib/libSPIRV.a" "${DEP_PREFIX}/lib/libglslang.a" "${DEP_PREFIX}/include/glslang/build_info.h"; do
+    if [ ! -f "$expected" ]; then
+      log_error "glslang install did not produce ${expected}"
+      find "$DEP_PREFIX" -maxdepth 3 -type f >&2 || true
+      return 1
+    fi
+  done
   _dep_mark "$name" "$key"
   log_info "${name}: built in $((SECONDS - start))s"
 }
