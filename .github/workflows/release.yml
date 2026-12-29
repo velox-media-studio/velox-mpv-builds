@@ -56,6 +56,9 @@ jobs:
           echo "tag=${expected}" >> "$GITHUB_OUTPUT"
           echo "version=${expected#v}" >> "$GITHUB_OUTPUT"
 
+  # Each Apple slice and Android ABI is a separate matrix job, so a single
+  # slice can be rerun (gh run rerun --job ID) while earlier successful slice
+  # artifacts are reused.
   apple:
     needs: validate
     uses: ./.github/workflows/apple.yml

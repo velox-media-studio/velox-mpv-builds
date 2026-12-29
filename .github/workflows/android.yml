@@ -103,6 +103,7 @@ jobs:
           name: libmpv-android-${{ matrix.abi }}
           path: dist/android
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   package:
@@ -134,6 +135,7 @@ jobs:
             dist/libmpv-android.zip
             dist/libmpv-android-symbols.zip
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   emulator:
