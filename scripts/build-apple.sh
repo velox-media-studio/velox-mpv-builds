@@ -103,6 +103,7 @@ DEP_CMAKE_ARGS=(
 DEP_FFMPEG_ARGS=(--target-os=darwin --arch=arm64)
 DEP_MPV_SECTIONS=(common apple apple-macos)
 DEP_MPV_LINK_ARGS=(-Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+DEP_MPV_OBJC_LINK_ARGS=("${DEP_MPV_LINK_ARGS[@]}")
 DEP_PLACEBO_OPENGL="disabled"
 
 # shellcheck source=scripts/lib/deps.sh
@@ -362,6 +363,9 @@ build_glslang
 build_libplacebo
 build_ffmpeg
 build_mpv
+if ! awk '/^build libmpv[^ ]*\.dylib:/{inblock=1} inblock{print} inblock && /^$/{exit}' "${DEP_BUILD_ROOT}/mpv/build.ninja" | grep -Fq -- "-exported_symbols_list"; then
+  die "mpv build.ninja libmpv link rule does not include exported_symbols_list"
+fi
 
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
@@ -369,15 +373,6 @@ package_libmpv
 
 LIBMPV_BIN="${DIST_DIR}/Libmpv.framework/Versions/A/Libmpv"
 log_info "verifying ${LIBMPV_BIN}"
-if [ -f "${DEP_BUILD_ROOT}/mpv/build.ninja" ]; then
-  python3 - "${DEP_BUILD_ROOT}/mpv/meson-info/intro-buildoptions.json" <<'PY' >&2 || true
-import json, sys
-for item in json.load(open(sys.argv[1])):
-    if item.get('name') in ('c_link_args', 'c_args'):
-        print('buildoption', item.get('name'), repr(item.get('value')))
-PY
-  grep -n "exported_symbols_list" "${DEP_BUILD_ROOT}/mpv/build.ninja" | head -n 5 >&2 || true
-fi
 failures=0
 for check in check_exports check_dependencies check_arch_and_minos check_no_build_paths check_license; do
   if ! "$check" "$LIBMPV_BIN"; then
