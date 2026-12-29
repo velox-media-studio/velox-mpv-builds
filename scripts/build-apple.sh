@@ -239,6 +239,7 @@ PLIST
   codesign --force --sign - "$fw"
 
   cp -RP "${DEP_PREFIX}/frameworks/MoltenVK.framework" "${DIST_DIR}/MoltenVK.framework"
+  codesign --force --sign - "${DIST_DIR}/MoltenVK.framework"
   log_info "packaged ${fw}"
 }
 
