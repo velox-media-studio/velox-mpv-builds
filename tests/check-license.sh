@@ -151,7 +151,7 @@ if output="$(PATH="${TMP_ROOT}/fake-bin:${PATH}" "$CHECK" \
   printf 'FAIL (expected rejection): strings command failure\n%s\n' "$output"
   exit 1
 fi
-if printf '%s\n' "$output" | grep -q 'failed to run strings'; then
+if grep -q 'failed to run strings' <<< "$output"; then
   printf 'PASS (rejected): strings command failure\n'
 else
   printf 'FAIL: strings failure was not reported\n%s\n' "$output"
@@ -161,8 +161,8 @@ fi
 reset_fixture
 write_lib "opaque dynamic library without license banner"
 if output="$(run_check 2>&1)"; then
-  if printf '%s\n' "$output" | grep -q "no 'LGPL version' string found" \
-    && printf '%s\n' "$output" | grep -q "depends only on FFmpeg config.h"; then
+  if grep -q "no 'LGPL version' string found" <<< "$output" \
+    && grep -q "depends only on FFmpeg config.h" <<< "$output"; then
     printf 'PASS (note printed): missing LGPL version string\n'
   else
     printf 'FAIL: missing LGPL version note was not clear\n%s\n' "$output"
@@ -174,10 +174,27 @@ else
 fi
 
 reset_fixture
+{
+  printf 'LGPL version 2.1 or later\n'
+  dd if=/dev/zero bs=1024 count=1200 2>/dev/null | tr '\0' 'A'
+  printf '\n'
+} > "${FIX}/lib/libmpv.dylib"
+if output="$(run_check 2>&1)"; then
+  if grep -q "no 'LGPL version' string found" <<< "$output"; then
+    printf 'FAIL: large library text after LGPL version triggered missing note\n%s\n' "$output"
+    exit 1
+  fi
+  printf 'PASS (accepted): >1 MB text after LGPL version does not trigger missing note\n'
+else
+  printf 'FAIL: large library with LGPL version was rejected\n%s\n' "$output"
+  exit 1
+fi
+
+reset_fixture
 expect_fail "sources.lock with disallowed license" --sources-lock "${TMP_ROOT}/bad-license.lock"
 
 if output="$("$CHECK" 2>&1)"; then
-  if printf '%s\n' "$output" | grep -q 'skipped'; then
+  if grep -q 'skipped' <<< "$output"; then
     printf 'PASS (skipped inputs are reported)\n'
   else
     printf 'FAIL: missing inputs did not report skipped\n%s\n' "$output"

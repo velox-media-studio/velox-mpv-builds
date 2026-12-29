@@ -70,8 +70,9 @@ the redistributed binaries.
   `config_section_lines`.
 - `scripts/lib/ffmpeg.sh`: `ffmpeg_component_flags <apple|android|all>`,
   `ffmpeg_flag_args <apple|android|all>`, `ffmpeg_configure_args <platform>`,
-  `ffmpeg_check_configure_output <logfile|stdin>`,
-  `ffmpeg_verify_components <build-dir> <apple|android|all>`.
+  `ffmpeg_check_configure_output <logfile|stdin>` (only catches a whole-list
+  `did not match anything`; use `ffmpeg_verify_components` for per-component
+  checks), `ffmpeg_verify_components <build-dir> <apple|android|all>`.
 - `config/ffmpeg-components.txt` and `config/ffmpeg-flags.txt`: sections
   `[common]`, `[apple]`, `[android]`; `config/mpv-options.txt`: `key=value`
   meson options per section.

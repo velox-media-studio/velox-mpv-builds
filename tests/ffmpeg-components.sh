@@ -53,7 +53,7 @@ if output="$(ffmpeg_verify_components "${TMP_ROOT}/build" apple 2>&1)"; then
   printf 'FAIL (expected rejection): missing CONFIG_H264_DECODER\n%s\n' "$output"
   exit 1
 fi
-if printf '%s\n' "$output" | grep -q 'missing component: decoder h264 (CONFIG_H264_DECODER'; then
+if grep -q 'missing component: decoder h264 (CONFIG_H264_DECODER' <<< "$output"; then
   printf 'PASS (rejected): missing CONFIG_H264_DECODER\n'
 else
   printf 'FAIL: missing component was not reported correctly\n%s\n' "$output"
@@ -69,7 +69,7 @@ if output="$(ffmpeg_verify_components "${TMP_ROOT}/build" apple 2>&1)"; then
   printf 'FAIL (expected rejection): CONFIG_FILE_PROTOCOL=0\n%s\n' "$output"
   exit 1
 fi
-if printf '%s\n' "$output" | grep -q 'disabled component: protocol file (CONFIG_FILE_PROTOCOL=0)'; then
+if grep -q 'disabled component: protocol file (CONFIG_FILE_PROTOCOL=0)' <<< "$output"; then
   printf 'PASS (rejected): CONFIG_FILE_PROTOCOL=0\n'
 else
   printf 'FAIL: disabled component was not reported correctly\n%s\n' "$output"

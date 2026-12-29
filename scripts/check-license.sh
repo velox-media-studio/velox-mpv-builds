@@ -212,7 +212,7 @@ check_library() {
     fail "forbidden GPL version string in ${lib}:"
     printf '%s\n' "$bad_gpl" >&2
   fi
-  if ! printf '%s\n' "$strings_out" | grep -q 'LGPL version'; then
+  if ! grep -q 'LGPL version' <<< "$strings_out"; then
     log_warn "note: no 'LGPL version' string found in ${lib}; binary check cannot confirm the license, so the conclusion depends only on FFmpeg config.h"
   fi
   return 0

@@ -139,7 +139,9 @@ ffmpeg_configure_args() {
 }
 
 # Fail if an FFmpeg configure log contains the "did not match anything"
-# warning (FFmpeg only warns for unknown component names).
+# warning. FFmpeg emits that warning only when an entire comma-separated list
+# matches nothing; a single wrong name in a list that also has valid names is
+# not reported. Use ffmpeg_verify_components for per-component verification.
 # Usage: ffmpeg_check_configure_output <logfile>   (or pipe log on stdin)
 ffmpeg_check_configure_output() {
   local log="${1:-}"

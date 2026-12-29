@@ -196,7 +196,7 @@ fetch_git() {
   run_interruptible git -C "$repo" submodule update --quiet --init --recursive --depth 1 \
     || die "failed to fetch shallow submodules for ${name}"
   submodule_status="$(run_interruptible git -C "$repo" submodule status --recursive)"
-  if printf '%s\n' "$submodule_status" | grep -q '^-'; then
+  if grep -q '^-' <<< "$submodule_status"; then
     die "submodule checkout is incomplete for ${name}"
   fi
 
