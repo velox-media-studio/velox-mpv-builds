@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Build the smoke and CAMetalLayer render tests for the iOS Simulator and run
+# them with `xcrun simctl spawn` on each requested iOS runtime.
+# Compatible with macOS bash 3.2.
+
+set -euo pipefail
+
+_test_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${_test_dir}/../.." && pwd)"
+unset _test_dir
+
+FRAMEWORK_DIR=""
+SCREENSHOT_DIR=""
+RUNTIMES="18.5 27.0"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --framework-dir)
+      [ "$#" -ge 2 ] || { echo "--framework-dir requires a value" >&2; exit 2; }
+      FRAMEWORK_DIR="$2"
+      shift 2
+      ;;
+    --screenshots)
+      [ "$#" -ge 2 ] || { echo "--screenshots requires a value" >&2; exit 2; }
+      SCREENSHOT_DIR="$2"
+      shift 2
+      ;;
+    --runtimes)
+      [ "$#" -ge 2 ] || { echo "--runtimes requires a value" >&2; exit 2; }
+      RUNTIMES="$2"
+      shift 2
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+[ -n "$FRAMEWORK_DIR" ] || { echo "usage: $0 --framework-dir DIR [--screenshots DIR] [--runtimes \"18.5 27.0\"]" >&2; exit 2; }
+FRAMEWORK_DIR="$(cd "$FRAMEWORK_DIR" && pwd)"
+[ -d "${FRAMEWORK_DIR}/Libmpv.framework" ] || { echo "missing Libmpv.framework in ${FRAMEWORK_DIR}" >&2; exit 1; }
+[ -d "${FRAMEWORK_DIR}/MoltenVK.framework" ] || { echo "missing MoltenVK.framework in ${FRAMEWORK_DIR}" >&2; exit 1; }
+
+if [ -z "$SCREENSHOT_DIR" ]; then
+  SCREENSHOT_DIR="${REPO_ROOT}/dist/test-results/ios"
+fi
+mkdir -p "$SCREENSHOT_DIR"
+SCREENSHOT_DIR="$(cd "$SCREENSHOT_DIR" && pwd)"
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/velox-ios-test.XXXXXX")"
+SERVER_PID=""
+DEVICE_UDID=""
+cleanup() {
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  if [ -n "$DEVICE_UDID" ]; then
+    xcrun simctl shutdown "$DEVICE_UDID" >/dev/null 2>&1 || true
+    xcrun simctl delete "$DEVICE_UDID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT INT TERM
+
+SMOKE_ASSETS="${TMP_ROOT}/smoke-assets"
+RENDER_ASSETS="${TMP_ROOT}/render-assets"
+python3 "${REPO_ROOT}/tests/smoke/gen_assets.py" "$SMOKE_ASSETS"
+python3 "${REPO_ROOT}/tests/apple/gen_assets.py" "$RENDER_ASSETS"
+
+IOS_MIN_VERSION="$(sed -n 's/^IOS_MIN_VERSION=//p' "${REPO_ROOT}/versions.env")"
+SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+CLANG="$(xcrun --find clang)"
+
+SMOKE_BIN="${TMP_ROOT}/decode"
+RENDER_BIN="${TMP_ROOT}/render-test"
+COMMON_FLAGS=(
+  -target "arm64-apple-ios${IOS_MIN_VERSION}-simulator"
+  -isysroot "$SIM_SDK"
+)
+
+"$CLANG" -Wall -Wextra -Werror "${COMMON_FLAGS[@]}" \
+  -I "${FRAMEWORK_DIR}/Libmpv.framework/Headers" \
+  "${REPO_ROOT}/tests/smoke/decode.c" \
+  -F "$FRAMEWORK_DIR" -framework Libmpv \
+  -Wl,-rpath,"$FRAMEWORK_DIR" -o "$SMOKE_BIN"
+
+"$CLANG" -Wall -Wextra -Werror -fobjc-arc "${COMMON_FLAGS[@]}" \
+  -I "${FRAMEWORK_DIR}/Libmpv.framework/Headers" \
+  "${REPO_ROOT}/tests/apple/render.m" \
+  -F "$FRAMEWORK_DIR" -framework Libmpv \
+  -framework Foundation -framework QuartzCore -framework Metal -lz \
+  -Wl,-rpath,"$FRAMEWORK_DIR" -o "$RENDER_BIN"
+
+codesign --force --sign - "$SMOKE_BIN" >/dev/null
+codesign --force --sign - "$RENDER_BIN" >/dev/null
+
+PORT_FILE="${TMP_ROOT}/port"
+python3 "${REPO_ROOT}/tests/smoke/http_server.py" "$SMOKE_ASSETS" "$PORT_FILE" &
+SERVER_PID=$!
+for _ in $(seq 1 100); do
+  [ -f "$PORT_FILE" ] && break
+  sleep 0.05
+done
+[ -f "$PORT_FILE" ] || { echo "HTTP server did not start" >&2; exit 1; }
+PORT="$(cat "$PORT_FILE")"
+
+for runtime_version in $RUNTIMES; do
+  runtime_id="$(xcrun simctl list runtimes | sed -n "s/^iOS ${runtime_version} .* - //p" | head -n 1)"
+  [ -n "$runtime_id" ] || { echo "iOS ${runtime_version} simulator runtime not installed" >&2; exit 1; }
+
+  DEVICE_TYPE=""
+  for candidate in \
+    com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro \
+    com.apple.CoreSimulator.SimDeviceType.iPhone-16 \
+    com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro \
+    com.apple.CoreSimulator.SimDeviceType.iPhone-17; do
+    if xcrun simctl list devicetypes | grep -Fq "$candidate"; then
+      DEVICE_TYPE="$candidate"
+      break
+    fi
+  done
+  [ -n "$DEVICE_TYPE" ] || { echo "no usable iPhone simulator device type" >&2; exit 1; }
+
+  DEVICE_NAME="velox-ios-test-${runtime_version//./-}-$$"
+  DEVICE_UDID="$(xcrun simctl create "$DEVICE_NAME" "$DEVICE_TYPE" "$runtime_id")"
+  echo "== iOS ${runtime_version} (${DEVICE_UDID}) =="
+  echo "boot: $(date '+%H:%M:%S')"
+  xcrun simctl boot "$DEVICE_UDID"
+  xcrun simctl bootstatus "$DEVICE_UDID" -b
+
+  LOG="${TMP_ROOT}/ios-${runtime_version}.log"
+  echo "smoke: $(date '+%H:%M:%S')"
+  smoke_start=$SECONDS
+  xcrun simctl spawn "$DEVICE_UDID" "$SMOKE_BIN" \
+    "${SMOKE_ASSETS}/tone.wav" "${SMOKE_ASSETS}/test.srt" \
+    "${SMOKE_ASSETS}/test.ass" "http://127.0.0.1:${PORT}/tone.wav" \
+    2>&1 | tee -a "$LOG"
+  echo "smoke elapsed: $((SECONDS - smoke_start))s"
+
+  SHOT_DIR="${SCREENSHOT_DIR}/ios-${runtime_version}"
+  mkdir -p "$SHOT_DIR"
+  echo "render: $(date '+%H:%M:%S')"
+  render_start=$SECONDS
+  xcrun simctl spawn "$DEVICE_UDID" "$RENDER_BIN" \
+    "${RENDER_ASSETS}/quadrants.png" "${RENDER_ASSETS}/portrait.png" \
+    "$SHOT_DIR" 2>&1 | tee -a "$LOG"
+  echo "render elapsed: $((SECONDS - render_start))s"
+
+  ls -l "$SHOT_DIR"/*.png
+
+  xcrun simctl shutdown "$DEVICE_UDID" >/dev/null 2>&1 || true
+  xcrun simctl delete "$DEVICE_UDID" >/dev/null 2>&1 || true
+  DEVICE_UDID=""
+done

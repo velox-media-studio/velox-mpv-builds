@@ -21,6 +21,7 @@
 #   DEP_PLACEBO_OPENGL      enabled or disabled (default: disabled)
 #   DEP_LIBASS_ASM          enabled or disabled (default: enabled)
 #   DEP_MPV_LINK_ARGS       array of extra link arguments for libmpv
+#   DEP_MPV_EXTRA_KEY       extra string included in the mpv build cache key
 #   DEP_MPV_OBJC_LINK_ARGS  array of extra Objective-C linker arguments for
 #                           libmpv (macOS targets containing Objective-C code)
 
@@ -642,6 +643,9 @@ build_mpv() {
   mpv_objc_link_args=(${DEP_MPV_OBJC_LINK_ARGS[@]+"${DEP_MPV_OBJC_LINK_ARGS[@]}"})
   local extra
   extra="$(_dep_join_args "${opts[@]}" "${sections[*]}" "$(sha256_file "${CONFIG_DIR}/mpv-options.txt")" "$(_dep_join_args "${mpv_link_args[@]+"${mpv_link_args[@]}"}")" "$(_dep_join_args "${mpv_objc_link_args[@]+"${mpv_objc_link_args[@]}"}")")"
+  if [ -n "${DEP_MPV_EXTRA_KEY:-}" ]; then
+    extra="${extra}"$'\n'"${DEP_MPV_EXTRA_KEY}"
+  fi
   local key
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \

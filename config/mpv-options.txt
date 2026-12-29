@@ -17,13 +17,20 @@ vulkan=enabled
 gl=disabled
 moltenvk=enabled
 videotoolbox-pl=enabled
-avfoundation=enabled
 
 [apple-macos]
 coreaudio=enabled
+avfoundation=enabled
 
 [apple-ios]
+# No AppKit, CoreAudio HAL, or AVFoundation on iOS; audio uses AudioUnit.
+cocoa=disabled
+coreaudio=disabled
+avfoundation=disabled
+videotoolbox-gl=disabled
+ios-gl=disabled
 audiounit=enabled
+subprocess=disabled
 
 [android]
 # Android uses EGL (provided by the NDK system library) instead of desktop GL.

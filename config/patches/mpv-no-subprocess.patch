@@ -1,0 +1,146 @@
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build	2026-12-30 03:32:52
++++ b/meson.build	2026-12-30 05:31:18
+@@ -272,7 +272,6 @@
+ 
+     ## osdep
+     'osdep/io.c',
+-    'osdep/subprocess.c',
+     'osdep/timer.c',
+ 
+     ## tree_allocator
+@@ -424,6 +423,7 @@
+ 
+ 
+ # osdep
++subprocess_enabled = false
+ if darwin
+     path_source = files('osdep/path-darwin.c')
+     timer_source = files('osdep/timer-darwin.c')
+@@ -443,10 +443,12 @@
+ endif
+ 
+ if posix
+-    if not get_option('fuzzers') and cc.has_function('fork', prefix : '#include <unistd.h>')
+-        sources += files('osdep/subprocess-posix.c')
+-    else
+-        sources += files('osdep/subprocess-dummy.c')
++    subprocess_opt = get_option('subprocess')
++    if subprocess_opt.allowed() and not get_option('fuzzers') and cc.has_function('fork', prefix : '#include <unistd.h>')
++        subprocess_enabled = true
++        sources += files('osdep/subprocess.c', 'osdep/subprocess-posix.c')
++    elif subprocess_opt.enabled()
++        error('subprocess support was requested, but fork was not found')
+     endif
+     sources += files('input/ipc-unix.c',
+                      'osdep/poll_wrapper.c',
+@@ -537,10 +539,12 @@
+                           cc.find_library('version')]
+     dependencies += win32_desktop_libs
+     path_source = files('osdep/path-win.c')
+-    if not get_option('fuzzers')
+-        sources += files('osdep/subprocess-win.c')
+-    else
+-        sources += files('osdep/subprocess-dummy.c')
++    subprocess_opt = get_option('subprocess')
++    if subprocess_opt.allowed() and not get_option('fuzzers')
++        subprocess_enabled = true
++        sources += files('osdep/subprocess.c', 'osdep/subprocess-win.c')
++    elif subprocess_opt.enabled()
++        error('subprocess support was requested, but fuzzers disable it')
+     endif
+     sources += files('input/ipc-win.c',
+                      'player/clipboard/clipboard-win.c',
+@@ -556,9 +560,9 @@
+ 
+ if not posix and not features['win32-desktop']
+     sources += files('input/ipc-dummy.c',
+-                     'osdep/subprocess-dummy.c',
+                      'osdep/terminal-dummy.c')
+ endif
++features += {'subprocess': subprocess_enabled}
+ 
+ # media controls
+ if win32
+diff -ruN a/meson.options b/meson.options
+--- a/meson.options	2026-12-30 03:32:52
++++ b/meson.options	2026-12-30 05:31:18
+@@ -40,6 +40,7 @@
+ option('x11-clipboard', type: 'feature', value: 'auto', description: 'X11 clipboard backend')
+ option('zimg', type: 'feature', value: 'auto', description: 'libzimg support (high quality software scaler)')
+ option('zlib', type: 'feature', value: 'auto', description: 'zlib')
++option('subprocess', type: 'feature', value: 'auto', description: 'subprocess support')
+ 
+ # audio output features
+ option('alsa', type: 'feature', value: 'auto', description: 'ALSA audio output')
+diff -ruN a/player/command.c b/player/command.c
+--- a/player/command.c	2026-12-30 03:32:52
++++ b/player/command.c	2026-12-30 05:31:18
+@@ -6896,6 +6896,7 @@
+     }
+ }
+ 
++#if HAVE_SUBPROCESS
+ static void cmd_run(void *p)
+ {
+     struct mp_cmd_ctx *cmd = p;
+@@ -7055,6 +7056,7 @@
+ 
+     talloc_free(tmp);
+ }
++#endif
+ 
+ static void cmd_enable_input_section(void *p)
+ {
+@@ -7941,6 +7943,7 @@
+             M_RANGE(0, INT_MAX)}, }},
+     { "playlist-move", cmd_playlist_move,  { {"index1", OPT_INT(v.i)},
+                                              {"index2", OPT_INT(v.i)}, }},
++#if HAVE_SUBPROCESS
+     { "run", cmd_run, { {"command", OPT_STRING(v.s)},
+                         {"args", OPT_STRING(v.s)}, },
+         .vararg = true,
+@@ -7961,6 +7964,7 @@
+         .spawn_thread = true,
+         .can_abort = true,
+     },
++#endif
+ 
+     { "set", cmd_set, {{"name", OPT_STRING(v.s)}, {"value", OPT_STRING(v.s)}}},
+     { "del", cmd_del, {{"name", OPT_STRING(v.s)}}},
+diff -ruN a/player/scripting.c b/player/scripting.c
+--- a/player/scripting.c	2026-12-30 03:32:52
++++ b/player/scripting.c	2026-12-30 05:31:18
+@@ -42,7 +42,9 @@
+ extern const struct mp_scripting mp_scripting_lua;
+ extern const struct mp_scripting mp_scripting_cplugin;
+ extern const struct mp_scripting mp_scripting_js;
++#if HAVE_SUBPROCESS
+ extern const struct mp_scripting mp_scripting_run;
++#endif
+ 
+ static const struct mp_scripting *const scripting_backends[] = {
+ #if HAVE_LUA
+@@ -54,7 +56,9 @@
+ #if HAVE_JAVASCRIPT
+     &mp_scripting_js,
+ #endif
++#if HAVE_SUBPROCESS
+     &mp_scripting_run,
++#endif
+     NULL
+ };
+ 
+@@ -415,6 +419,7 @@
+ 
+ #endif
+ 
++#if HAVE_SUBPROCESS
+ static int load_run(struct mp_script_args *args)
+ {
+     // The arg->client object might die and with it args->log, so duplicate it.
+@@ -461,3 +466,4 @@
+     .no_thread = true,
+     .load = load_run,
+ };
++#endif

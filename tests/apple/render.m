@@ -5,15 +5,18 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#include "layer_capture.h"
 
 #include <mpv/client.h>
 
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 struct shot {
     int w;
@@ -136,7 +139,7 @@ static void wait_osd_size(mpv_handle *ctx, int want_w, int want_h,
     }
 }
 
-static mpv_node *map_get(mpv_node *map, const char *key)
+static mpv_node * __attribute__((unused)) map_get(mpv_node *map, const char *key)
 {
     if (map->format != MPV_FORMAT_NODE_MAP)
         return NULL;
@@ -148,7 +151,7 @@ static mpv_node *map_get(mpv_node *map, const char *key)
     return NULL;
 }
 
-static bool take_shot(mpv_handle *ctx, struct shot *out)
+static void __attribute__((unused)) take_shot_mpv(mpv_handle *ctx, struct shot *out)
 {
     memset(out, 0, sizeof(*out));
     mpv_node args[3];
@@ -210,7 +213,33 @@ static bool take_shot(mpv_handle *ctx, struct shot *out)
     }
     memcpy(out->data, data_node->u.ba->data, bytes);
     mpv_free_node_contents(&reply);
-    return true;
+    return;
+}
+
+#if TARGET_OS_IPHONE
+static id<MTLDevice> gShotDevice = nil;
+#endif
+
+static void take_shot(mpv_handle *ctx, struct shot *out)
+{
+#if TARGET_OS_IPHONE
+    (void)ctx;
+    double deadline = wall_time() + 5.0;
+    while (wall_time() < deadline) {
+        struct vlx_capture_shot captured;
+        if (vlx_layer_capture_shot(gShotDevice, &captured)) {
+            out->w = captured.w;
+            out->h = captured.h;
+            out->stride = captured.stride;
+            out->data = captured.data;
+            return;
+        }
+        [NSThread sleepForTimeInterval:0.02];
+    }
+    fail("no presented CAMetalLayer drawable available");
+#else
+    take_shot_mpv(ctx, out);
+#endif
 }
 
 static void free_shot(struct shot *shot)
@@ -267,8 +296,89 @@ static bool check_letterbox(struct shot *shot)
            outer_left && outer_right && far_left && far_right;
 }
 
+static void write_be32(FILE *f, uint32_t value)
+{
+    unsigned char buf[4] = {
+        (unsigned char)(value >> 24),
+        (unsigned char)(value >> 16),
+        (unsigned char)(value >> 8),
+        (unsigned char)value,
+    };
+    fwrite(buf, 1, sizeof(buf), f);
+}
+
+static void write_png_chunk(FILE *f, const char kind[4],
+                            const unsigned char *data, size_t size)
+{
+    write_be32(f, (uint32_t)size);
+    fwrite(kind, 1, 4, f);
+    if (size > 0)
+        fwrite(data, 1, size, f);
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, (const Bytef *)kind, 4);
+    if (size > 0)
+        crc = crc32(crc, (const Bytef *)data, (uInt)size);
+    write_be32(f, (uint32_t)crc);
+}
+
+static void save_png(const char *path, const struct shot *shot)
+{
+    if (!path || !*path)
+        return;
+    int bpp = 4;
+    size_t row_bytes = (size_t)shot->w * (size_t)bpp;
+    size_t raw_size = (size_t)shot->h * (row_bytes + 1);
+    unsigned char *raw = malloc(raw_size);
+    if (!raw)
+        fail("out of memory encoding screenshot");
+    for (int y = 0; y < shot->h; y++) {
+        unsigned char *dst = raw + (size_t)y * (row_bytes + 1);
+        dst[0] = 0;
+        const unsigned char *src = shot->data + (ptrdiff_t)y * shot->stride;
+        memcpy(dst + 1, src, row_bytes);
+    }
+    uLongf compressed_size = compressBound((uLong)raw_size);
+    unsigned char *compressed = malloc((size_t)compressed_size);
+    if (!compressed)
+        fail("out of memory compressing screenshot");
+    if (compress2(compressed, &compressed_size, raw, (uLong)raw_size,
+                  Z_BEST_SPEED) != Z_OK)
+        fail("failed to compress screenshot");
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "FAIL: cannot open screenshot for writing: %s\n", path);
+        exit(1);
+    }
+    static const unsigned char signature[8] = {
+        0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+    };
+    fwrite(signature, 1, sizeof(signature), f);
+    unsigned char ihdr[13];
+    ihdr[0] = (unsigned char)(shot->w >> 24);
+    ihdr[1] = (unsigned char)(shot->w >> 16);
+    ihdr[2] = (unsigned char)(shot->w >> 8);
+    ihdr[3] = (unsigned char)shot->w;
+    ihdr[4] = (unsigned char)(shot->h >> 24);
+    ihdr[5] = (unsigned char)(shot->h >> 16);
+    ihdr[6] = (unsigned char)(shot->h >> 8);
+    ihdr[7] = (unsigned char)shot->h;
+    ihdr[8] = 8;  /* bit depth */
+    ihdr[9] = 6;  /* RGBA */
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    write_png_chunk(f, "IHDR", ihdr, sizeof(ihdr));
+    write_png_chunk(f, "IDAT", compressed, (size_t)compressed_size);
+    write_png_chunk(f, "IEND", NULL, 0);
+    fclose(f);
+    free(compressed);
+    free(raw);
+    printf("render: saved screenshot %s (%dx%d)\n", path, shot->w, shot->h);
+}
+
 static void wait_for_shot_pattern(mpv_handle *ctx, const char *label,
-                                  bool (*predicate)(struct shot *))
+                                  bool (*predicate)(struct shot *),
+                                  const char *save_path)
 {
     double deadline = wall_time() + 8.0;
     struct shot last = {0};
@@ -279,6 +389,7 @@ static void wait_for_shot_pattern(mpv_handle *ctx, const char *label,
         if (predicate(&shot)) {
             printf("render: %s: screenshot %dx%d matched\n",
                    label, shot.w, shot.h);
+            save_png(save_path, &shot);
             free_shot(&shot);
             if (have_last)
                 free_shot(&last);
@@ -294,6 +405,11 @@ static void wait_for_shot_pattern(mpv_handle *ctx, const char *label,
     }
     if (have_last) {
         int r, g, b;
+        if (save_path && *save_path) {
+            char last_path[1100];
+            snprintf(last_path, sizeof(last_path), "%s.last.png", save_path);
+            save_png(last_path, &last);
+        }
         fprintf(stderr, "FAIL: %s: last screenshot %dx%d\n", label,
                 last.w, last.h);
         if (last.w > 0 && last.h > 0) {
@@ -309,9 +425,19 @@ static void wait_for_shot_pattern(mpv_handle *ctx, const char *label,
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s <quadrants.png> <portrait.png>\n", argv[0]);
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr,
+                "usage: %s <quadrants.png> <portrait.png> [save-dir]\n",
+                argv[0]);
         return 2;
+    }
+    char shot_quadrants[1024] = "";
+    char shot_portrait[1024] = "";
+    if (argc == 4) {
+        snprintf(shot_quadrants, sizeof(shot_quadrants),
+                 "%s/quadrants.png", argv[3]);
+        snprintf(shot_portrait, sizeof(shot_portrait),
+                 "%s/portrait.png", argv[3]);
     }
 
     @autoreleasepool {
@@ -330,10 +456,19 @@ int main(int argc, char **argv)
             return 77;
         }
 
+#if TARGET_OS_IPHONE
+        vlx_layer_capture_install();
+        gShotDevice = device;
+#endif
+
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+#if TARGET_OS_IPHONE
+        layer.framebufferOnly = NO;
+#else
         layer.framebufferOnly = YES;
+#endif
         layer.bounds = CGRectMake(0, 0, 640, 360);
         layer.contentsScale = 2.0;
 
@@ -363,13 +498,15 @@ int main(int argc, char **argv)
 
         load_file(ctx, argv[1]);
         wait_osd_size(ctx, 1280, 720, 8.0, "initial 640x360 @2x");
-        wait_for_shot_pattern(ctx, "initial four-color image", check_quadrants);
+        wait_for_shot_pattern(ctx, "initial four-color image", check_quadrants,
+                              shot_quadrants);
 
         layer.bounds = CGRectMake(0, 0, 800, 450);
         wait_osd_size(ctx, 1600, 900, 1.0, "resized 800x450 @2x");
 
         load_file(ctx, argv[2]);
-        wait_for_shot_pattern(ctx, "portrait image aspect fit", check_letterbox);
+        wait_for_shot_pattern(ctx, "portrait image aspect fit", check_letterbox,
+                              shot_portrait);
 
         mpv_terminate_destroy(ctx);
         printf("render: all checks passed\n");
