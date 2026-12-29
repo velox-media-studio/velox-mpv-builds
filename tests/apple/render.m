@@ -321,6 +321,14 @@ int main(int argc, char **argv)
                     "skipped: no Metal device available (MTLCreateSystemDefaultDevice returned nil)\n");
             return 77;
         }
+        if ([device.name rangeOfString:@"Apple Paravirtual"].location != NSNotFound) {
+            fprintf(stderr,
+                    "skipped: Metal device is '%s' (Apple Paravirtual device). "
+                    "MoltenVK cannot create images on this virtual GPU; "
+                    "the render test requires a real Metal GPU.\n",
+                    [device.name UTF8String]);
+            return 77;
+        }
 
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;
