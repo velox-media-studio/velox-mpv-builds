@@ -84,7 +84,7 @@ require_free_space "$BUILD_DIR"
 SLICE_BUILD_DIR="${BUILD_DIR}/apple/${SLICE}"
 DEP_PREFIX="${SLICE_BUILD_DIR}/prefix"
 DEP_BUILD_ROOT="${SLICE_BUILD_DIR}/deps"
-DIST_ROOT="${REPO_ROOT}/dist"
+DIST_ROOT="${VELOX_DIST_ROOT:-${REPO_ROOT}/dist}"
 DIST_DIR="${DIST_ROOT}/${SLICE}"
 
 [ -d "${SRC_DIR}/mpv" ] || die "source tree missing: ${SRC_DIR}/mpv (run scripts/fetch-sources.sh --platform apple first)"
