@@ -263,7 +263,6 @@ int main(int argc, char **argv)
     set_option_ok(ctx, "ao", "null");
     set_option_ok(ctx, "idle", "yes");
     set_option_ok(ctx, "config", "no");
-    set_option_ok(ctx, "load-scripts", "no");
     set_option_ok(ctx, "terminal", "no");
     if (mpv_initialize(ctx) < 0)
         fail("mpv_initialize failed");

@@ -329,7 +329,6 @@ int main(int argc, char **argv)
         if (!ctx)
             fail("mpv_create returned NULL");
         set_option_string(ctx, "config", "no");
-        set_option_string(ctx, "load-scripts", "no");
         set_option_string(ctx, "terminal", "no");
         set_option_string(ctx, "idle", "yes");
         set_option_string(ctx, "vo", "gpu");
