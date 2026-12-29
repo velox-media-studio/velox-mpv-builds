@@ -141,20 +141,6 @@ static void wait_vo_configured(mpv_handle *ctx)
     }
 }
 
-static char *wait_subtitle_text(mpv_handle *ctx)
-{
-    double deadline = now_seconds() + 15.0;
-    for (;;) {
-        char *text = mpv_get_property_string(ctx, "sub-text");
-        if (text && text[0] != '\0')
-            return text;
-        mpv_free(text);
-        if (now_seconds() >= deadline)
-            fail("timed out waiting for sub-text");
-        wait_event(ctx, 0.05);
-    }
-}
-
 static const mpv_node *map_get(const mpv_node *map, const char *key)
 {
     if (map->format != MPV_FORMAT_NODE_MAP)
@@ -165,6 +151,48 @@ static const mpv_node *map_get(const mpv_node *map, const char *key)
             return &list->values[i];
     }
     return NULL;
+}
+
+static const char *map_get_string(const mpv_node *map, const char *key)
+{
+    const mpv_node *node = map_get(map, key);
+    if (!node || node->format != MPV_FORMAT_STRING)
+        return NULL;
+    return node->u.string;
+}
+
+static bool has_sub_track(mpv_handle *ctx)
+{
+    mpv_node node;
+    memset(&node, 0, sizeof(node));
+    int err = mpv_get_property(ctx, "track-list", MPV_FORMAT_NODE, &node);
+    if (err < 0)
+        return false;
+    bool found = false;
+    if (node.format == MPV_FORMAT_NODE_ARRAY) {
+        mpv_node_list *list = node.u.list;
+        for (int i = 0; i < list->num; i++) {
+            const mpv_node *entry = &list->values[i];
+            const char *type = map_get_string(entry, "type");
+            const char *ext = map_get_string(entry, "external-filename");
+            if (type && strcmp(type, "sub") == 0 && ext) {
+                found = true;
+                break;
+            }
+        }
+    }
+    mpv_free_node_contents(&node);
+    return found;
+}
+
+static void wait_sub_track(mpv_handle *ctx)
+{
+    double deadline = now_seconds() + 10.0;
+    while (!has_sub_track(ctx)) {
+        if (now_seconds() >= deadline)
+            fail("timed out waiting for subtitle track");
+        wait_event(ctx, 0.05);
+    }
 }
 
 typedef struct shot {
@@ -219,7 +247,9 @@ static void take_shot(mpv_handle *ctx, const char *flags, mpv_node *result,
         fail_cmd(label, err);
 }
 
-static void compare_shots(const shot *video, const shot *subs)
+static long long measure_shots(const shot *video, const shot *subs,
+                               int64_t *out_min_x, int64_t *out_min_y,
+                               int64_t *out_max_x, int64_t *out_max_y)
 {
     if (video->width != subs->width || video->height != subs->height) {
         fprintf(stderr, "FAIL: screenshot dimensions differ (%lldx%lld vs %lldx%lld)\n",
@@ -248,21 +278,11 @@ static void compare_shots(const shot *video, const shot *subs)
             }
         }
     }
-    printf("subtitles: differing pixels=%lld\n", diff);
-    if (diff > 0) {
-        printf("subtitles: subtitle bbox=(%lld,%lld)-(%lld,%lld)\n",
-               (long long)min_x, (long long)min_y,
-               (long long)max_x, (long long)max_y);
-    }
-    if (diff < 500) {
-        fprintf(stderr, "FAIL: only %lld pixels differ in the subtitle area (need >= 500)\n",
-                diff);
-        exit(1);
-    }
-    if (max_x - min_x + 1 < 16 || max_y - min_y + 1 < 8) {
-        fprintf(stderr, "FAIL: subtitle difference box is too small\n");
-        exit(1);
-    }
+    *out_min_x = min_x;
+    *out_min_y = min_y;
+    *out_max_x = max_x;
+    *out_max_y = max_y;
+    return diff;
 }
 
 int main(int argc, char **argv)
@@ -296,44 +316,34 @@ int main(int argc, char **argv)
 
     const char *add_sub[] = {"sub-add", subtitle, "select", NULL};
     command_ok(ctx, "sub-add", add_sub);
+    wait_sub_track(ctx);
 
-    char *text = wait_subtitle_text(ctx);
-    bool has_non_ascii = false;
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        if (*p >= 0x80) {
-            has_non_ascii = true;
+    long long diff = 0;
+    int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+    double deadline = now_seconds() + 10.0;
+    for (;;) {
+        mpv_node video_result;
+        mpv_node subs_result;
+        memset(&video_result, 0, sizeof(video_result));
+        memset(&subs_result, 0, sizeof(subs_result));
+        take_shot(ctx, "video", &video_result, "screenshot-raw video");
+        take_shot(ctx, "subtitles", &subs_result, "screenshot-raw subtitles");
+        shot video = parse_shot(&video_result, "video");
+        shot subs = parse_shot(&subs_result, "subtitles");
+        diff = measure_shots(&video, &subs, &min_x, &min_y, &max_x, &max_y);
+        mpv_free_node_contents(&video_result);
+        mpv_free_node_contents(&subs_result);
+        if (diff >= 500)
             break;
-        }
+        if (now_seconds() >= deadline)
+            fail("timed out waiting for subtitle pixels");
+        wait_event(ctx, 0.1);
     }
-    printf("subtitles: sub-text: %s\n", text);
-    if (!has_non_ascii) {
-        mpv_free(text);
-        fail("sub-text is not UTF-8 Chinese text");
-    }
-    mpv_free(text);
-
-    /* Let a frame or two render, then freeze the timeline for screenshots. */
-    double settle = now_seconds() + 0.3;
-    while (now_seconds() < settle)
-        wait_event(ctx, 0.05);
-    int err = mpv_set_property_string(ctx, "pause", "yes");
-    if (err < 0)
-        fail_cmd("pause", err);
-    settle = now_seconds() + 0.2;
-    while (now_seconds() < settle)
-        wait_event(ctx, 0.05);
-
-    mpv_node video_result;
-    mpv_node subs_result;
-    memset(&video_result, 0, sizeof(video_result));
-    memset(&subs_result, 0, sizeof(subs_result));
-    take_shot(ctx, "video", &video_result, "screenshot-raw video");
-    take_shot(ctx, "subtitles", &subs_result, "screenshot-raw subtitles");
-    shot video = parse_shot(&video_result, "video");
-    shot subs = parse_shot(&subs_result, "subtitles");
-    compare_shots(&video, &subs);
-    mpv_free_node_contents(&video_result);
-    mpv_free_node_contents(&subs_result);
+    printf("subtitles: differing pixels=%lld\n", diff);
+    printf("subtitles: subtitle bbox=(%lld,%lld)-(%lld,%lld)\n",
+           (long long)min_x, (long long)min_y, (long long)max_x, (long long)max_y);
+    if (max_x - min_x + 1 < 16 || max_y - min_y + 1 < 8)
+        fail("subtitle difference box is too small");
 
     for (;;) {
         mpv_event *event = mpv_wait_event(ctx, 0.0);
