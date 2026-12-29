@@ -95,10 +95,10 @@ _dep_export_env() {
     fi
     _DEP_ENV_READY=1
   fi
-  export CFLAGS="${DEP_CFLAGS:-}${_DEP_MAP_CFLAGS} -fPIC"
-  export CXXFLAGS="${DEP_CFLAGS:-}${_DEP_MAP_CFLAGS} -fPIC"
-  export OBJCFLAGS="${DEP_CFLAGS:-}${_DEP_MAP_CFLAGS}"
-  export LDFLAGS="${DEP_LDFLAGS:-}"
+  export CFLAGS="${DEP_CFLAGS:-} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS} -fPIC"
+  export CXXFLAGS="${DEP_CFLAGS:-} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS} -fPIC"
+  export OBJCFLAGS="${DEP_CFLAGS:-} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS}"
+  export LDFLAGS="${DEP_LDFLAGS:-} -L${DEP_PREFIX}/lib"
   export CPPFLAGS=""
   export CMAKE_PREFIX_PATH="$DEP_PREFIX"
   export MESON_FORCE_BACKTRACE=1
@@ -245,7 +245,7 @@ build_dav1d() {
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libdav1d.a" "${DEP_PREFIX}/lib/pkgconfig/dav1d.pc"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -274,7 +274,7 @@ build_freetype() {
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libfreetype.a" "${DEP_PREFIX}/lib/pkgconfig/freetype2.pc"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -302,7 +302,7 @@ build_fribidi() {
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libfribidi.a" "${DEP_PREFIX}/lib/pkgconfig/fribidi.pc"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -337,7 +337,7 @@ build_harfbuzz() {
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libharfbuzz.a" "${DEP_PREFIX}/lib/pkgconfig/harfbuzz.pc"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -369,7 +369,7 @@ build_libunibreak() {
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libunibreak.a" "${DEP_PREFIX}/lib/pkgconfig/libunibreak.pc"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -413,7 +413,7 @@ build_libass() {
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libass.a" "${DEP_PREFIX}/lib/pkgconfig/libass.pc"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -454,7 +454,7 @@ build_glslang() {
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libSPIRV.a" "${DEP_PREFIX}/lib/libglslang.a" \
     "${DEP_PREFIX}/include/glslang/build_info.h"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -491,7 +491,7 @@ build_libplacebo() {
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
     "${DEP_PREFIX}/lib/libplacebo.a" "${DEP_PREFIX}/lib/pkgconfig/libplacebo.pc"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -528,7 +528,7 @@ build_ffmpeg() {
     "${DEP_PREFIX}/lib/libavformat.a" "${DEP_PREFIX}/lib/libavfilter.a" \
     "${DEP_PREFIX}/lib/libswscale.a" "${DEP_PREFIX}/lib/libswresample.a" \
     "${DEP_PREFIX}/lib/pkgconfig/libavcodec.pc" "${build}/config.h"; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
@@ -593,7 +593,7 @@ build_mpv() {
     "${build}/meson-info/intro-buildoptions.json" \
     && find "${DEP_PREFIX}/lib" -maxdepth 1 -type f \
          \( -name 'libmpv*.dylib' -o -name 'libmpv*.so' \) | grep -q .; then
-    log_info "${name}: up to date"
+    log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
   log_info "${name}: building"
