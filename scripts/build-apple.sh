@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034
 # Build Apple slices of libmpv.
 # Compatible with macOS bash 3.2.
 
@@ -8,6 +9,8 @@ _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/common.sh
 . "${_script_dir}/lib/common.sh"
 unset _script_dir
+
+BUILD_START=$SECONDS
 
 # Homebrew lives in different prefixes on Intel and Apple Silicon hosts.
 for _brew_bin in /opt/homebrew/bin /usr/local/bin; do
@@ -26,9 +29,9 @@ usage() {
 Usage: scripts/build-apple.sh --slice SLICE
 
 Slices:
-  macos-arm64     build Libmpv.framework and MoltenVK.framework
-  ios-arm64       not implemented yet
-  iossim-arm64    not implemented yet
+  macos-arm64          build Libmpv.framework and MoltenVK.framework
+  ios-arm64            iOS device (arm64)
+  ios-arm64-simulator  iOS Simulator (arm64)
 USAGE
 }
 
@@ -56,10 +59,40 @@ done
 
 case "$SLICE" in
   macos-arm64)
+    SLICE_OS="macos"
+    SLICE_SDK_NAME="macosx"
+    SLICE_DEPLOYMENT="$MACOS_MIN_VERSION"
+    SLICE_TARGET_TRIPLE=""
+    SLICE_MOLTENVK_REL="dynamic/MoltenVK.xcframework/macos-arm64_x86_64/MoltenVK.framework"
+    SLICE_MPV_SECTIONS=(common apple apple-macos)
+    SLICE_FFMPEG_ARGS=(--target-os=darwin --arch=arm64)
+    SLICE_PLATFORM_ID=1
+    SLICE_PLATFORM_LABEL="macOS"
+    SLICE_MOLTENVK_VERSIONED=1
     ;;
-  ios-arm64|iossim-arm64)
-    log_error "slice ${SLICE}: not implemented yet"
-    exit 2
+  ios-arm64)
+    SLICE_OS="ios"
+    SLICE_SDK_NAME="iphoneos"
+    SLICE_DEPLOYMENT="$IOS_MIN_VERSION"
+    SLICE_TARGET_TRIPLE="arm64-apple-ios${IOS_MIN_VERSION}"
+    SLICE_MOLTENVK_REL="dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework"
+    SLICE_MPV_SECTIONS=(common apple apple-ios)
+    SLICE_FFMPEG_ARGS=(--enable-cross-compile --target-os=darwin --arch=arm64)
+    SLICE_PLATFORM_ID=2
+    SLICE_PLATFORM_LABEL="iOS"
+    SLICE_MOLTENVK_VERSIONED=0
+    ;;
+  ios-arm64-simulator)
+    SLICE_OS="ios"
+    SLICE_SDK_NAME="iphonesimulator"
+    SLICE_DEPLOYMENT="$IOS_MIN_VERSION"
+    SLICE_TARGET_TRIPLE="arm64-apple-ios${IOS_MIN_VERSION}-simulator"
+    SLICE_MOLTENVK_REL="dynamic/MoltenVK.xcframework/ios-arm64_x86_64-simulator/MoltenVK.framework"
+    SLICE_MPV_SECTIONS=(common apple apple-ios)
+    SLICE_FFMPEG_ARGS=(--enable-cross-compile --target-os=darwin --arch=arm64)
+    SLICE_PLATFORM_ID=7
+    SLICE_PLATFORM_LABEL="iOS Simulator"
+    SLICE_MOLTENVK_VERSIONED=0
     ;;
   '')
     usage >&2
@@ -70,13 +103,13 @@ case "$SLICE" in
     ;;
 esac
 
-log_info "building slice ${SLICE}"
+log_info "building slice ${SLICE} (${SLICE_PLATFORM_LABEL}, minimum ${SLICE_DEPLOYMENT})"
 
 require_cmd awk cp df find grep head lipo ln mkdir nm otool sed strings tail xcrun codesign install_name_tool
 require_cmd meson cmake make pkg-config python3
 
 if [ "$(uname -m)" != "arm64" ]; then
-  die "slice macos-arm64 requires an arm64 build host"
+  die "slice ${SLICE} requires an arm64 build host"
 fi
 
 require_free_space "$BUILD_DIR"
@@ -88,33 +121,110 @@ DIST_ROOT="${VELOX_DIST_ROOT:-${REPO_ROOT}/dist}"
 DIST_DIR="${DIST_ROOT}/${SLICE}"
 
 [ -d "${SRC_DIR}/mpv" ] || die "source tree missing: ${SRC_DIR}/mpv (run scripts/fetch-sources.sh --platform apple first)"
-for name in dav1d freetype fribidi harfbuzz libunibreak libass glslang libplacebo ffmpeg mpv moltenvk-macos; do
+for name in dav1d freetype fribidi harfbuzz libunibreak libass glslang libplacebo ffmpeg mpv moltenvk-all; do
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform apple first)"
 done
 
-SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-CC="$(xcrun --find clang)"
-CXX="$(xcrun --find clang++)"
+SDKROOT="$(xcrun --sdk "${SLICE_SDK_NAME}" --show-sdk-path)"
+REAL_CC="$(xcrun --find clang)"
+REAL_CXX="$(xcrun --find clang++)"
 AR="$(xcrun --find ar)"
 RANLIB="$(xcrun --find ranlib)"
 NM="$(xcrun --find nm)"
 STRIP="$(xcrun --find strip)"
-export SDKROOT CC CXX AR RANLIB NM STRIP
+CC="$REAL_CC"
+CXX="$REAL_CXX"
+
+_write_target_compiler_wrapper() {
+  local out="$1"
+  local real="$2"
+  mkdir -p "$(dirname "$out")"
+  python3 - "$out" "$real" "$SLICE_TARGET_TRIPLE" "$SDKROOT" "${DEP_PREFIX}/lib" <<'PY'
+import os
+import shlex
+import sys
+
+out, real, target, sdk, libdir = sys.argv[1:6]
+text = f"""#!/bin/sh
+set -eu
+search=0
+for arg in "$@"; do
+  case "$arg" in
+    --print-search-dirs|-print-search-dirs) search=1 ;;
+  esac
+done
+if [ "$search" -eq 1 ]; then
+  out=$({shlex.quote(real)} -target {shlex.quote(target)} -isysroot {shlex.quote(sdk)} "$@")
+  printf '%s\\n' "$out" | awk -v extra={shlex.quote(libdir)} '/^libraries:/ {{ print $0 ":" extra; next }} {{ print }}'
+  exit 0
+fi
+exec {shlex.quote(real)} -target {shlex.quote(target)} -isysroot {shlex.quote(sdk)} "$@"
+"""
+with open(out, "w", encoding="utf-8") as handle:
+    handle.write(text)
+os.chmod(out, 0o755)
+PY
+}
+
+if [ "$SLICE_OS" = "ios" ]; then
+  TOOLCHAIN_DIR="${SLICE_BUILD_DIR}/toolchain-target"
+  CC="${TOOLCHAIN_DIR}/cc"
+  CXX="${TOOLCHAIN_DIR}/cxx"
+  _write_target_compiler_wrapper "$CC" "$REAL_CC"
+  _write_target_compiler_wrapper "$CXX" "$REAL_CXX"
+fi
+if [ "$SLICE_OS" = "macos" ]; then
+  export SDKROOT
+fi
+export CC CXX AR RANLIB NM STRIP
 
 DEP_PLATFORM="apple"
 DEP_FONT_BACKEND="coretext"
 DEP_MESON_CROSS=""
 DEP_HOST=""
-DEP_CFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -O2"
-DEP_LDFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -lc++"
-DEP_CMAKE_ARGS=(
-  "-DCMAKE_OSX_ARCHITECTURES=arm64"
-  "-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_MIN_VERSION}"
-  "-DCMAKE_OSX_SYSROOT=${SDKROOT}"
-)
-DEP_FFMPEG_ARGS=(--target-os=darwin --arch=arm64)
-DEP_MPV_SECTIONS=(common apple apple-macos)
+if [ "$SLICE_OS" = "ios" ]; then
+  DEP_HOST="aarch64-apple-darwin"
+fi
+if [ "$SLICE_OS" = "macos" ]; then
+  DEP_CFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -O2 -g"
+  DEP_LDFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -lc++"
+  DEP_CMAKE_ARGS=(
+    "-DCMAKE_OSX_ARCHITECTURES=arm64"
+    "-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_MIN_VERSION}"
+    "-DCMAKE_OSX_SYSROOT=${SDKROOT}"
+  )
+else
+  # Disable the mpv subprocess backend (fork/exec) on iOS. The macro is only
+  # consumed by mpv's cc.has_function('fork') probe and subprocess-posix.c is
+  # not compiled when the probe fails.
+  DEP_CFLAGS="-O2 -g -fPIC -Dfork=velox_fork_unavailable"
+  DEP_LDFLAGS="-lc++"
+  DEP_CMAKE_ARGS=(
+    "-DCMAKE_SYSTEM_NAME=iOS"
+    "-DCMAKE_OSX_ARCHITECTURES=arm64"
+    "-DCMAKE_OSX_DEPLOYMENT_TARGET=${IOS_MIN_VERSION}"
+    "-DCMAKE_OSX_SYSROOT=${SDKROOT}"
+    "-DCMAKE_C_COMPILER=${CC}"
+    "-DCMAKE_CXX_COMPILER=${CXX}"
+  )
+fi
+DEP_FFMPEG_ARGS=("${SLICE_FFMPEG_ARGS[@]}")
+if [ "$SLICE_OS" = "ios" ]; then
+  DEP_FFMPEG_ARGS+=(
+    "--cc=${CC}"
+    "--cxx=${CXX}"
+    "--ar=${AR}"
+    "--ranlib=${RANLIB}"
+    "--nm=${NM}"
+    "--strip=${STRIP}"
+    "--sysroot=${SDKROOT}"
+  )
+fi
+DEP_MPV_SECTIONS=("${SLICE_MPV_SECTIONS[@]}")
 DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+if [ "$SLICE_OS" = "ios" ]; then
+  DEP_MPV_LINK_ARGS+=(-framework AVFoundation)
+fi
 DEP_MPV_OBJC_LINK_ARGS=("${DEP_MPV_LINK_ARGS[@]}")
 DEP_PLACEBO_OPENGL="disabled"
 
@@ -145,13 +255,74 @@ _header_vulkan_version() {
   printf '%s.%s\n' "$majmin" "$patch"
 }
 
+_write_meson_arg_list() {
+  local sep=""
+  local arg quoted
+  for arg in "$@"; do
+    quoted="$(printf '%s' "$arg" | sed "s/'/\\\\'/g")"
+    printf "%s'%s'" "$sep" "$quoted"
+    sep=", "
+  done
+}
+
+_generate_ios_meson_cross_file() {
+  local cross="${SLICE_BUILD_DIR}/meson-cross.ini"
+  local -a args
+  args=(-O2 -g -fPIC -Dfork=velox_fork_unavailable "-I${DEP_PREFIX}/include")
+  local flag
+  for flag in $(_dep_prefix_map_flags); do
+    [ -n "$flag" ] || continue
+    args+=("$flag")
+  done
+  local arg_list
+  arg_list="$(_write_meson_arg_list "${args[@]}")"
+  mkdir -p "$SLICE_BUILD_DIR"
+  cat > "$cross" <<EOF
+[binaries]
+c = '${CC}'
+cpp = '${CXX}'
+objc = '${CC}'
+objcpp = '${CXX}'
+ar = '${AR}'
+strip = '${STRIP}'
+ranlib = '${RANLIB}'
+nm = '${NM}'
+pkgconfig = 'pkg-config'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[built-in options]
+prefer_static = true
+c_args = [${arg_list}]
+cpp_args = [${arg_list}]
+c_link_args = ['-L${DEP_PREFIX}/lib']
+cpp_link_args = ['-L${DEP_PREFIX}/lib']
+EOF
+  DEP_MESON_CROSS="$cross"
+  log_info "generated Meson cross file: ${DEP_MESON_CROSS}"
+}
+
+if [ "$SLICE_OS" = "ios" ]; then
+  _generate_ios_meson_cross_file
+  export MACOS_SDK="$SDKROOT"
+  export MACOS_SDK_VERSION="$IOS_MIN_VERSION"
+fi
+
 setup_moltenvk() {
-  local mvk_root="${SRC_DIR}/moltenvk-macos/MoltenVK"
-  local fw_src="${mvk_root}/dynamic/MoltenVK.xcframework/macos-arm64_x86_64/MoltenVK.framework"
+  local mvk_root="${SRC_DIR}/moltenvk-all/MoltenVK"
+  local fw_src="${mvk_root}/${SLICE_MOLTENVK_REL}"
   local header="${mvk_root}/include/vulkan/vulkan_core.h"
   local include_root="${mvk_root}/include"
   local vk_version
-  [ -f "${fw_src}/Versions/A/MoltenVK" ] || die "MoltenVK dynamic framework not found under ${fw_src}"
+  local mvk_dest="${DEP_PREFIX}/frameworks/MoltenVK.framework"
+  [ -d "$fw_src" ] || die "MoltenVK dynamic framework not found under ${fw_src}"
   [ -f "$header" ] || die "MoltenVK Vulkan headers not found: ${header}"
 
   vk_version="$(_header_vulkan_version "$header")" || die "cannot parse Vulkan header version from ${header}"
@@ -168,10 +339,27 @@ setup_moltenvk() {
       die "vulkan-headers version ${vk_version} is older than 1.4.309"
     fi
   fi
+  if ! _version_ge "$vk_version" "1.4.309"; then
+    die "Vulkan headers version ${vk_version} is older than 1.4.309"
+  fi
 
   mkdir -p "${DEP_PREFIX}/frameworks" "${DEP_PREFIX}/include" "${DEP_PREFIX}/lib/pkgconfig"
-  rm -rf "${DEP_PREFIX}/frameworks/MoltenVK.framework"
-  cp -RP "$fw_src" "${DEP_PREFIX}/frameworks/MoltenVK.framework"
+  rm -rf "$mvk_dest"
+  cp -RP "$fw_src" "$mvk_dest"
+  local mvk_bin
+  if [ "$SLICE_MOLTENVK_VERSIONED" -eq 1 ]; then
+    mvk_bin="${mvk_dest}/Versions/A/MoltenVK"
+  else
+    mvk_bin="${mvk_dest}/MoltenVK"
+  fi
+  [ -f "$mvk_bin" ] || die "MoltenVK binary missing in ${mvk_dest}"
+  local mvk_archs
+  mvk_archs="$(lipo -archs "$mvk_bin")"
+  if [ "$mvk_archs" != "arm64" ]; then
+    lipo -thin arm64 "$mvk_bin" -output "${mvk_bin}.arm64"
+    mv "${mvk_bin}.arm64" "$mvk_bin"
+    chmod 755 "$mvk_bin"
+  fi
   rm -rf "${DEP_PREFIX}/include/vulkan" "${DEP_PREFIX}/include/vk_video" "${DEP_PREFIX}/include/MoltenVK"
   cp -R "${include_root}/." "${DEP_PREFIX}/include/"
   cat > "${DEP_PREFIX}/lib/pkgconfig/vulkan.pc" <<PC
@@ -183,7 +371,7 @@ Version: ${vk_version}
 Cflags: -I\${includedir}
 Libs: -F\${prefix}/frameworks -framework MoltenVK
 PC
-  log_info "MoltenVK: Vulkan headers ${vk_version}"
+  log_info "MoltenVK: Vulkan headers ${vk_version}, slice ${SLICE_MOLTENVK_REL}"
   _dep_export_env
   pkg-config --modversion vulkan >/dev/null || die "generated vulkan.pc is not usable"
 }
@@ -200,12 +388,34 @@ package_libmpv() {
   [ -n "$mpv_lib" ] || die "built libmpv dynamic library not found under ${DEP_BUILD_ROOT}/mpv"
 
   local fw="${DIST_DIR}/Libmpv.framework"
-  mkdir -p "${fw}/Versions/A/Headers/mpv" "${fw}/Versions/A/Modules" "${fw}/Versions/A/Resources"
-  cp "$mpv_lib" "${fw}/Versions/A/Libmpv"
-  chmod 755 "${fw}/Versions/A/Libmpv"
-  cp "${SRC_DIR}/mpv/include/mpv/"*.h "${fw}/Versions/A/Headers/mpv/"
+  local fw_bin
+  local install_id
+  if [ "$SLICE_OS" = "macos" ]; then
+    mkdir -p "${fw}/Versions/A/Headers/mpv" "${fw}/Versions/A/Modules" "${fw}/Versions/A/Resources"
+    fw_bin="${fw}/Versions/A/Libmpv"
+    install_id="@rpath/Libmpv.framework/Versions/A/Libmpv"
+  else
+    # Do not create an empty Resources directory in a shallow iOS framework:
+    # codesign then treats it as a versioned bundle and ignores Info.plist.
+    mkdir -p "${fw}/Headers/mpv" "${fw}/Modules"
+    fw_bin="${fw}/Libmpv"
+    install_id="@rpath/Libmpv.framework/Libmpv"
+  fi
+  cp "$mpv_lib" "$fw_bin"
+  chmod 755 "$fw_bin"
+  if [ "$SLICE_OS" = "macos" ]; then
+    cp "${SRC_DIR}/mpv/include/mpv/"*.h "${fw}/Versions/A/Headers/mpv/"
+  else
+    cp "${SRC_DIR}/mpv/include/mpv/"*.h "${fw}/Headers/mpv/"
+  fi
 
-  cat > "${fw}/Versions/A/Modules/module.modulemap" <<'MODULEMAP'
+  local modulemap
+  if [ "$SLICE_OS" = "macos" ]; then
+    modulemap="${fw}/Versions/A/Modules/module.modulemap"
+  else
+    modulemap="${fw}/Modules/module.modulemap"
+  fi
+  cat > "$modulemap" <<'MODULEMAP'
 framework module Libmpv {
   header "mpv/client.h"
   header "mpv/render.h"
@@ -216,7 +426,27 @@ framework module Libmpv {
 }
 MODULEMAP
 
-  cat > "${fw}/Versions/A/Resources/Info.plist" <<PLIST
+  local plist
+  if [ "$SLICE_OS" = "macos" ]; then
+    plist="${fw}/Versions/A/Resources/Info.plist"
+  else
+    plist="${fw}/Info.plist"
+  fi
+  local platform_plist=""
+  if [ "$SLICE_OS" = "ios" ]; then
+    local supported_platform="iPhoneOS"
+    if [ "$SLICE_SDK_NAME" = "iphonesimulator" ]; then
+      supported_platform="iPhoneSimulator"
+    fi
+    platform_plist="	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>${supported_platform}</string>
+	</array>
+	<key>MinimumOSVersion</key>
+	<string>${IOS_MIN_VERSION}</string>
+"
+  fi
+  cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -237,22 +467,48 @@ MODULEMAP
 	<string>${MPV_VERSION}</string>
 	<key>CFBundleVersion</key>
 	<string>${MPV_VERSION}</string>
-</dict>
+${platform_plist}</dict>
 </plist>
 PLIST
 
-  ln -s A "${fw}/Versions/Current"
-  ln -s Versions/Current/Libmpv "${fw}/Libmpv"
-  ln -s Versions/Current/Headers "${fw}/Headers"
-  ln -s Versions/Current/Modules "${fw}/Modules"
-  ln -s Versions/Current/Resources "${fw}/Resources"
+  if [ "$SLICE_OS" = "macos" ]; then
+    ln -s A "${fw}/Versions/Current"
+    ln -s Versions/Current/Libmpv "${fw}/Libmpv"
+    ln -s Versions/Current/Headers "${fw}/Headers"
+    ln -s Versions/Current/Modules "${fw}/Modules"
+    ln -s Versions/Current/Resources "${fw}/Resources"
+  fi
 
-  install_name_tool -id "@rpath/Libmpv.framework/Versions/A/Libmpv" "${fw}/Versions/A/Libmpv"
+  install_name_tool -id "$install_id" "$fw_bin"
+
+  mkdir -p "${DIST_DIR}/dSYMs"
+  rm -rf "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM"
+  xcrun dsymutil "$fw_bin" -o "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM"
+  [ -d "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM" ] || die "dsymutil did not produce Libmpv dSYM"
+  python3 - "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM" <<'PYDSYM'
+import glob
+import os
+import re
+import sys
+
+root = sys.argv[1]
+for path in glob.glob(os.path.join(root, "Contents", "Resources",
+                                   "Relocations", "*", "*.yml")):
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    text = re.sub(r"(?m)^binary-path:.*$",
+                  "binary-path:     'Libmpv.framework/Libmpv'", text)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+PYDSYM
+  "$STRIP" -S "$fw_bin"
+
   codesign --force --sign - "$fw"
 
+  rm -rf "${DIST_DIR}/MoltenVK.framework"
   cp -RP "${DEP_PREFIX}/frameworks/MoltenVK.framework" "${DIST_DIR}/MoltenVK.framework"
   codesign --force --sign - "${DIST_DIR}/MoltenVK.framework"
-  log_info "packaged ${fw}"
+  log_info "packaged ${fw} and MoltenVK.framework"
 }
 
 check_exports() {
@@ -284,13 +540,26 @@ check_dependencies() {
   local lib="$1"
   local bad=""
   local dep
+  local saw_moltenvk=0
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
-    if [ "$dep" = "@rpath/Libmpv.framework/Versions/A/Libmpv" ]; then
-      continue
-    fi
     case "$dep" in
-      /System/Library/*|/usr/lib/*|@rpath/MoltenVK.framework/*) ;;
+      "@rpath/Libmpv.framework/Versions/A/Libmpv"|"@rpath/Libmpv.framework/Libmpv")
+        continue
+        ;;
+      /System/Library/*|/usr/lib/*|@rpath/MoltenVK.framework/*)
+        if [ "$SLICE_OS" = "ios" ]; then
+          case "$dep" in
+            */AppKit.framework/*|*/CoreAudio.framework/*|*/Cocoa.framework/*)
+              bad="${bad}${dep}"$'\n'
+              continue
+              ;;
+          esac
+        fi
+        case "$dep" in
+          @rpath/MoltenVK.framework/*) saw_moltenvk=1 ;;
+        esac
+        ;;
       *) bad="${bad}${dep}"$'\n' ;;
     esac
   done < <(otool -L "$lib" | awk 'NR > 1 { print $1 }')
@@ -299,39 +568,74 @@ check_dependencies() {
     printf '%s' "$bad" >&2
     return 1
   fi
-  if ! otool -L "$lib" | grep -Fq '@rpath/MoltenVK.framework/'; then
+  if [ "$saw_moltenvk" -ne 1 ]; then
     log_error "${lib} does not link @rpath/MoltenVK.framework"
     return 1
   fi
   log_info "check dynamic dependencies: OK"
 }
 
+check_ios_disabled_features() {
+  local lib="$1"
+  [ "$SLICE_OS" = "ios" ] || return 0
+  local bad="" sym count=0
+  while IFS= read -r sym; do
+    [ -n "$sym" ] || continue
+    case "$sym" in
+      _fork|_vfork|_execve|_execv|_execvp|_posix_spawn|_posix_spawnp|_proc_pidpath|_proc_pidinfo|_proc_listpids|_proc_listchildpids|_proc_name|_NSApplicationMain|_AudioObjectGetPropertyData)
+        bad="${bad}${sym}"$'\n'
+        count=$((count + 1))
+        ;;
+    esac
+  done < <(xcrun dyld_info -imports "$lib" | awk '{ print $NF }')
+  if [ -n "$bad" ]; then
+    log_error "iOS-disabled APIs are referenced by ${lib}:"
+    printf '%s' "$bad" >&2
+    return 1
+  fi
+  log_info "check iOS-disabled APIs: OK (no subprocess/libproc/AppKit/CoreAudio HAL imports)"
+}
+
 check_arch_and_minos() {
   local lib="$1"
-  local archs minos mvk_lib mvk_archs mvk_minos
+  local archs minos platform mvk_lib mvk_archs mvk_minos mvk_platform
   archs="$(lipo -archs "$lib")"
   if [ "$archs" != "arm64" ]; then
     log_error "Libmpv architecture is '${archs}', expected arm64"
     return 1
   fi
+  platform="$(otool -l "$lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*platform /{print $2; exit}')"
   minos="$(otool -l "$lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*minos /{print $2; exit}')"
-  if [ -z "$minos" ] || ! _version_ge "$minos" "$MACOS_MIN_VERSION" || ! _version_ge "$MACOS_MIN_VERSION" "$minos"; then
-    log_error "Libmpv minimum macOS version is '${minos}', expected ${MACOS_MIN_VERSION}"
+  if [ "$platform" != "$SLICE_PLATFORM_ID" ]; then
+    log_error "Libmpv platform is '${platform}', expected ${SLICE_PLATFORM_ID} (${SLICE_PLATFORM_LABEL})"
     return 1
   fi
-  mvk_lib="${DIST_DIR}/MoltenVK.framework/Versions/A/MoltenVK"
+  if [ "$minos" != "$SLICE_DEPLOYMENT" ]; then
+    log_error "Libmpv minimum ${SLICE_PLATFORM_LABEL} version is '${minos}', expected ${SLICE_DEPLOYMENT}"
+    return 1
+  fi
+  if [ "$SLICE_MOLTENVK_VERSIONED" -eq 1 ]; then
+    mvk_lib="${DIST_DIR}/MoltenVK.framework/Versions/A/MoltenVK"
+  else
+    mvk_lib="${DIST_DIR}/MoltenVK.framework/MoltenVK"
+  fi
   [ -f "$mvk_lib" ] || { log_error "MoltenVK binary missing: ${mvk_lib}"; return 1; }
   mvk_archs="$(lipo -archs "$mvk_lib")"
-  case " ${mvk_archs} " in
-    *" arm64 "*) ;;
-    *) log_error "MoltenVK architecture '${mvk_archs}' does not contain arm64"; return 1 ;;
-  esac
-  mvk_minos="$(otool -l "$mvk_lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*minos /{print $2; exit}')"
-  if [ -n "$mvk_minos" ] && ! _version_ge "$MACOS_MIN_VERSION" "$mvk_minos"; then
-    log_error "MoltenVK minimum macOS version ${mvk_minos} is newer than target ${MACOS_MIN_VERSION}"
+  if [ "$mvk_archs" != "arm64" ]; then
+    log_error "MoltenVK architecture '${mvk_archs}' is not arm64"
     return 1
   fi
-  log_info "check arch/min OS: OK (Libmpv arm64, minos ${minos}; MoltenVK ${mvk_archs}, minos ${mvk_minos:-unknown})"
+  mvk_platform="$(otool -l "$mvk_lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*platform /{print $2; exit}')"
+  if [ "$mvk_platform" != "$SLICE_PLATFORM_ID" ]; then
+    log_error "MoltenVK platform is '${mvk_platform}', expected ${SLICE_PLATFORM_ID} (${SLICE_PLATFORM_LABEL})"
+    return 1
+  fi
+  mvk_minos="$(otool -l "$mvk_lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*minos /{print $2; exit}')"
+  if [ -n "$mvk_minos" ] && ! _version_ge "$SLICE_DEPLOYMENT" "$mvk_minos"; then
+    log_error "MoltenVK minimum ${SLICE_PLATFORM_LABEL} version ${mvk_minos} is newer than target ${SLICE_DEPLOYMENT}"
+    return 1
+  fi
+  log_info "check arch/platform/min OS: OK (Libmpv arm64, platform ${platform}, minos ${minos}; MoltenVK arm64, platform ${mvk_platform}, minos ${mvk_minos:-unknown})"
 }
 
 check_no_build_paths() {
@@ -379,15 +683,24 @@ build_mpv
 if ! awk '/^build libmpv[^ ]*\.dylib:/{inblock=1} inblock{print} inblock && /^$/{exit}' "${DEP_BUILD_ROOT}/mpv/build.ninja" | grep -Fq -- "-exported_symbols_list"; then
   die "mpv build.ninja libmpv link rule does not include exported_symbols_list"
 fi
+if [ "$SLICE_OS" = "ios" ] && grep -Fq "subprocess-posix.c" "${DEP_BUILD_ROOT}/mpv/build.ninja"; then
+  die "mpv build still compiles osdep/subprocess-posix.c on iOS"
+fi
+if [ "$SLICE_OS" = "ios" ] && grep -Eq 'audio_out_ao_coreaudio(\.c|_exclusive\.c|_properties\.c)\.o' "${DEP_BUILD_ROOT}/mpv/build.ninja"; then
+  die "mpv build still compiles CoreAudio HAL output on iOS"
+fi
 
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 package_libmpv
 
 LIBMPV_BIN="${DIST_DIR}/Libmpv.framework/Versions/A/Libmpv"
+if [ "$SLICE_OS" = "ios" ]; then
+  LIBMPV_BIN="${DIST_DIR}/Libmpv.framework/Libmpv"
+fi
 log_info "verifying ${LIBMPV_BIN}"
 failures=0
-for check in check_exports check_dependencies check_arch_and_minos check_no_build_paths check_license; do
+for check in check_exports check_dependencies check_ios_disabled_features check_arch_and_minos check_no_build_paths check_license; do
   if ! "$check" "$LIBMPV_BIN"; then
     failures=$((failures + 1))
   fi
@@ -396,4 +709,4 @@ if [ "$failures" -ne 0 ]; then
   die "artifact verification failed with ${failures} failure(s)"
 fi
 
-log_info "slice ${SLICE} ready in ${DIST_DIR}"
+log_info "slice ${SLICE} ready in ${DIST_DIR} in $((SECONDS - BUILD_START))s"
