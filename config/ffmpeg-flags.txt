@@ -1,0 +1,27 @@
+# FFmpeg configure flags, parsed by scripts/lib/ffmpeg.sh.
+# One flag per line; sections without a platform are ignored for that platform.
+# Cross-compilation toolchain flags (--target-os, --arch, --cc, --sysroot, ...)
+# are intentionally left to the platform build scripts.
+
+[common]
+--disable-everything
+--disable-autodetect
+--disable-programs
+--disable-doc
+--disable-avdevice
+--disable-debug
+--disable-iconv
+--enable-pic
+--enable-static
+--disable-shared
+--enable-network
+--enable-zlib
+--enable-libdav1d
+
+[apple]
+--enable-videotoolbox
+--enable-audiotoolbox
+
+[android]
+--enable-jni
+--enable-mediacodec

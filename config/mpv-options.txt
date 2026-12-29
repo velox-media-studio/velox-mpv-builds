@@ -1,0 +1,41 @@
+# mpv meson options as key=value, one per line.
+# Sections: [common] applies to every platform; comments list option names
+# confirmed against mpv v0.42.0 meson.options.
+
+[common]
+gpl=false
+libmpv=true
+cplayer=false
+build-date=false
+tests=false
+lua=disabled
+javascript=disabled
+libarchive=disabled
+libbluray=disabled
+lcms2=disabled
+jpeg=disabled
+zimg=disabled
+rubberband=disabled
+uchardet=disabled
+vapoursynth=disabled
+libavdevice=disabled
+libcurl=disabled
+subrandr=disabled
+manpage-build=disabled
+
+[apple]
+# Confirmed options in mpv v0.42.0 meson.options for Apple slices:
+#   audio output: audiounit (iOS), coreaudio (macOS), avfoundation
+#   video/GL: cocoa (macOS), gl-cocoa (macOS), ios-gl (iOS),
+#             videotoolbox-gl, videotoolbox-pl
+#   macOS: macos-cocoa-cb, macos-media-player, macos-touchbar, swift-build,
+#          macos-10-15-4-features, macos-11-features,
+#          macos-11-3-features, macos-12-features
+# TODO(apple-build): set explicit enable/disable values per iOS/macOS slice.
+
+[android]
+# Confirmed options in mpv v0.42.0 meson.options for Android:
+#   audio output: audiotrack, aaudio, opensles
+#   video: egl-android
+#   hwaccel/API: android-media-ndk
+# TODO(android-build): set explicit enable/disable values.
