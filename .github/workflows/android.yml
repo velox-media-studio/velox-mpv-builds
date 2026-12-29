@@ -1,0 +1,187 @@
+name: android
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'config/**'
+      - 'tests/**'
+      - 'sources.lock'
+      - 'versions.env'
+      - '.github/workflows/android.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compute cache key
+        id: cache-key
+        run: |
+          set -euo pipefail
+          hash="$({
+            sha256sum sources.lock versions.env \
+              scripts/lib/deps.sh scripts/lib/deps-fontconfig.sh scripts/build-android.sh \
+              config/mpv-options.txt config/android-fonts.conf config/libmpv-android.map \
+              config/ffmpeg-components.txt config/ffmpeg-flags.txt
+          } | sha256sum | awk '{ print $1 }')"
+          echo "hash=${hash}" >> "$GITHUB_OUTPUT"
+      - name: Cache sources and dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/src
+            build/android/${{ matrix.abi }}
+          key: android-deps-${{ matrix.abi }}-${{ steps.cache-key.outputs.hash }}
+          restore-keys: |
+            android-deps-${{ matrix.abi }}-
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build gperf patchelf nasm pkg-config zip unzip
+          if ! python3 -m pip install --user --upgrade "meson>=1.11.0"; then
+            python3 -m pip install --user --break-system-packages --upgrade "meson>=1.11.0"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/meson" --version
+      - name: Install Android NDK
+        run: |
+          set -euo pipefail
+          . ./versions.env
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager=""
+          for candidate in "$sdk"/cmdline-tools/*/bin/sdkmanager "$sdk"/tools/bin/sdkmanager; do
+            if [ -x "$candidate" ]; then
+              sdkmanager="$candidate"
+              break
+            fi
+          done
+          if [ -z "$sdkmanager" ]; then
+            sdkmanager="$(command -v sdkmanager || true)"
+          fi
+          [ -n "$sdkmanager" ] || { echo "sdkmanager not found" >&2; exit 1; }
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" --sdk_root="$sdk" --install "ndk;${ANDROID_NDK_VERSION}"
+          ndk="$sdk/ndk/${ANDROID_NDK_VERSION}"
+          actual="$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ndk/source.properties" | tr -d '\r' | head -n 1)"
+          if [ "$actual" != "$ANDROID_NDK_VERSION" ]; then
+            echo "NDK revision mismatch: expected ${ANDROID_NDK_VERSION}, got ${actual:-missing}" >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: Fetch sources
+        run: scripts/fetch-sources.sh --platform android
+      - name: Build libmpv
+        run: scripts/build-android.sh --abi "${{ matrix.abi }}"
+      - name: Upload ABI artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libmpv-android-${{ matrix.abi }}
+          path: dist/android
+          if-no-files-found: error
+          retention-days: 14
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Download ABI artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: libmpv-android-*
+          path: artifacts
+          merge-multiple: true
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zip unzip binutils
+      - name: Package zips
+        run: scripts/package-android.sh --input artifacts --out dist
+      - name: Upload dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libmpv-android-dist
+          path: |
+            dist/libmpv-android.zip
+            dist/libmpv-android-symbols.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  emulator:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: api26
+            system_image: system-images;android-26;default;x86_64
+          - label: api35-ps16k
+            system_image: system-images;android-35;google_apis_ps16k;x86_64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Download dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: libmpv-android-dist
+          path: dist
+      - name: Install emulator tools, system image and NDK
+        run: |
+          set -euo pipefail
+          . ./versions.env
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager=""
+          for candidate in "$sdk"/cmdline-tools/*/bin/sdkmanager "$sdk"/tools/bin/sdkmanager; do
+            if [ -x "$candidate" ]; then
+              sdkmanager="$candidate"
+              break
+            fi
+          done
+          if [ -z "$sdkmanager" ]; then
+            sdkmanager="$(command -v sdkmanager || true)"
+          fi
+          [ -n "$sdkmanager" ] || { echo "sdkmanager not found" >&2; exit 1; }
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" --sdk_root="$sdk" --install \
+            "platform-tools" "emulator" "${{ matrix.system_image }}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          ndk="$sdk/ndk/${ANDROID_NDK_VERSION}"
+          actual="$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ndk/source.properties" | tr -d '\r' | head -n 1)"
+          if [ "$actual" != "$ANDROID_NDK_VERSION" ]; then
+            echo "NDK revision mismatch: expected ${ANDROID_NDK_VERSION}, got ${actual:-missing}" >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          sudo chmod 666 /dev/kvm
+      - name: Run emulator tests
+        run: |
+          scripts/test-android-emulator.sh \
+            --zip dist/libmpv-android.zip \
+            --system-image "${{ matrix.system_image }}" \
+            --label "${{ matrix.label }}"
