@@ -82,7 +82,8 @@ minimums from `versions.env` (`MACOS_MIN_VERSION`, `IOS_MIN_VERSION`). All
 slices use MoltenVK (`gpu-context=moltenvk` with a `CAMetalLayer`), VideoToolbox
 hardware decode and LGPL configuration. iOS uses `audiounit` for audio and
 disables AppKit (`cocoa`), the CoreAudio HAL, AVFoundation audio, the
-`fork`/`exec` subprocess backend and `libproc` process APIs that are
+`fork`/`exec` subprocess feature (the mpv build option removes the subprocess
+code entirely rather than using a stub) and `libproc` process APIs that are
 unavailable or forbidden on iOS. Each slice stages `Libmpv.framework`, `MoltenVK.framework`
 (cropped to the arm64 slice from the official `MoltenVK-all.tar`) and a
 separate `dSYMs/Libmpv.framework.dSYM`, and verifies exported symbols, dynamic

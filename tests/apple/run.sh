@@ -50,7 +50,7 @@ SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
   -I "${FRAMEWORK_DIR}/Libmpv.framework/Headers" \
   "${REPO_ROOT}/tests/apple/render.m" \
   -F "$FRAMEWORK_DIR" -framework Libmpv \
-  -framework Foundation -framework QuartzCore -framework Metal \
+  -framework Foundation -framework QuartzCore -framework Metal -lz \
   -Wl,-rpath,"$FRAMEWORK_DIR" -o "$BIN"
 
 status=0

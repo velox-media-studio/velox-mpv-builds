@@ -30,6 +30,7 @@ avfoundation=disabled
 videotoolbox-gl=disabled
 ios-gl=disabled
 audiounit=enabled
+subprocess=disabled
 
 [android]
 # Android uses EGL (provided by the NDK system library) instead of desktop GL.

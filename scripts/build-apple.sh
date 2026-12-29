@@ -106,7 +106,7 @@ esac
 log_info "building slice ${SLICE} (${SLICE_PLATFORM_LABEL}, minimum ${SLICE_DEPLOYMENT})"
 
 require_cmd awk cp df find grep head lipo ln mkdir nm otool sed strings tail xcrun codesign install_name_tool
-require_cmd meson cmake make pkg-config python3
+require_cmd meson cmake make patch pkg-config python3
 
 if [ "$(uname -m)" != "arm64" ]; then
   die "slice ${SLICE} requires an arm64 build host"
@@ -197,7 +197,7 @@ else
   # Disable the mpv subprocess backend (fork/exec) on iOS. The macro is only
   # consumed by mpv's cc.has_function('fork') probe and subprocess-posix.c is
   # not compiled when the probe fails.
-  DEP_CFLAGS="-O2 -g -fPIC -Dfork=velox_fork_unavailable"
+  DEP_CFLAGS="-O2 -g -fPIC"
   DEP_LDFLAGS="-lc++"
   DEP_CMAKE_ARGS=(
     "-DCMAKE_SYSTEM_NAME=iOS"
@@ -230,6 +230,20 @@ DEP_PLACEBO_OPENGL="disabled"
 
 # shellcheck source=scripts/lib/deps.sh
 . "${REPO_ROOT}/scripts/lib/deps.sh"
+
+apply_mpv_patch() {
+  local dir="${SRC_DIR}/mpv"
+  local patch_file="${CONFIG_DIR}/patches/mpv-no-subprocess.patch"
+  [ -f "$patch_file" ] || die "mpv patch not found: ${patch_file}"
+  if grep -Fq "subprocess_enabled = false" "${dir}/meson.build"; then
+    log_info "mpv patch: already applied"
+  else
+    patch -p1 -d "$dir" < "$patch_file" >/dev/null || die "failed to apply ${patch_file}"
+    log_info "mpv patch: applied no-subprocess Meson option"
+  fi
+  DEP_MPV_EXTRA_KEY="mpv-patch:$(sha256_file "$patch_file")"
+}
+apply_mpv_patch
 
 _version_ge() {
   awk -v a="$1" -v b="$2" 'BEGIN {
@@ -268,7 +282,7 @@ _write_meson_arg_list() {
 _generate_ios_meson_cross_file() {
   local cross="${SLICE_BUILD_DIR}/meson-cross.ini"
   local -a args
-  args=(-O2 -g -fPIC -Dfork=velox_fork_unavailable "-I${DEP_PREFIX}/include")
+  args=(-O2 -g -fPIC "-I${DEP_PREFIX}/include")
   local flag
   for flag in $(_dep_prefix_map_flags); do
     [ -n "$flag" ] || continue
@@ -683,8 +697,13 @@ build_mpv
 if ! awk '/^build libmpv[^ ]*\.dylib:/{inblock=1} inblock{print} inblock && /^$/{exit}' "${DEP_BUILD_ROOT}/mpv/build.ninja" | grep -Fq -- "-exported_symbols_list"; then
   die "mpv build.ninja libmpv link rule does not include exported_symbols_list"
 fi
-if [ "$SLICE_OS" = "ios" ] && grep -Fq "subprocess-posix.c" "${DEP_BUILD_ROOT}/mpv/build.ninja"; then
-  die "mpv build still compiles osdep/subprocess-posix.c on iOS"
+if [ "$SLICE_OS" = "ios" ]; then
+  if grep -Eq 'osdep_subprocess(-posix|-dummy)?\.c\.o' "${DEP_BUILD_ROOT}/mpv/build.ninja"; then
+    die "mpv build still compiles subprocess sources on iOS"
+  fi
+  if ! grep -Eq '^#define HAVE_SUBPROCESS 0' "${DEP_BUILD_ROOT}/mpv/config.h"; then
+    die "mpv config.h does not have HAVE_SUBPROCESS 0 on iOS"
+  fi
 fi
 if [ "$SLICE_OS" = "ios" ] && grep -Eq 'audio_out_ao_coreaudio(\.c|_exclusive\.c|_properties\.c)\.o' "${DEP_BUILD_ROOT}/mpv/build.ninja"; then
   die "mpv build still compiles CoreAudio HAL output on iOS"
