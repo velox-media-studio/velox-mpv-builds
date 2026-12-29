@@ -19,6 +19,8 @@
 # Optional inputs:
 #   DEP_PC_DIR              extra directory with platform-generated .pc files
 #   DEP_PLACEBO_OPENGL      enabled or disabled (default: disabled)
+#   DEP_MPV_LINK_ARGS       array of extra link arguments for libmpv; entries
+#                           must not contain commas (Meson array option syntax)
 
 set -euo pipefail
 
@@ -483,7 +485,6 @@ build_libplacebo() {
         -Dunwind=disabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
         "-Dopengl=${opengl}" -Dxxhash=disabled
         "-Dvulkan-sdk=${DEP_PREFIX}")
-  opts+=(${DEP_CMAKE_ARGS[@]+"${DEP_CMAKE_ARGS[@]}"})
   local extra
   extra="$(_dep_join_args "${opts[@]}")"
   local key
@@ -580,8 +581,10 @@ build_mpv() {
   while IFS= read -r line; do
     [ -n "$line" ] && opts+=("-D${line}")
   done < <(config_section_lines "${CONFIG_DIR}/mpv-options.txt" "${sections[@]}")
+  local -a mpv_link_args
+  mpv_link_args=(${DEP_MPV_LINK_ARGS[@]+"${DEP_MPV_LINK_ARGS[@]}"})
   local extra
-  extra="$(_dep_join_args "${opts[@]}" "${sections[*]}" "$(sha256_file "${CONFIG_DIR}/mpv-options.txt")")"
+  extra="$(_dep_join_args "${opts[@]}" "${sections[*]}" "$(sha256_file "${CONFIG_DIR}/mpv-options.txt")" "$(_dep_join_args "${mpv_link_args[@]+"${mpv_link_args[@]}"}")")"
   local key
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
@@ -606,6 +609,11 @@ build_mpv() {
     args+=(--cross-file "$DEP_MESON_CROSS")
   fi
   args+=("${opts[@]}")
+  if [ "${#mpv_link_args[@]}" -gt 0 ]; then
+    local joined_ld
+    joined_ld="$(IFS=,; printf '%s' "${mpv_link_args[*]}")"
+    args+=("-Dc_link_args=${joined_ld}")
+  fi
   _dep_reset_build_dir "$build"
   _dep_run "$log" "$DEP_BUILD_ROOT" meson "${args[@]}" || return 1
   _dep_sanitize_mpv_config "${build}/config.h" || return 1
