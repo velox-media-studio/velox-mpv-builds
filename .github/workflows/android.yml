@@ -12,12 +12,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      concurrency-suffix:
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.concurrency-suffix }}
   cancel-in-progress: true
 
 jobs:
@@ -97,6 +103,7 @@ jobs:
           name: libmpv-android-${{ matrix.abi }}
           path: dist/android
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   package:
@@ -128,6 +135,7 @@ jobs:
             dist/libmpv-android.zip
             dist/libmpv-android-symbols.zip
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   emulator:

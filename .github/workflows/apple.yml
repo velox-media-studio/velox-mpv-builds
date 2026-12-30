@@ -12,12 +12,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      concurrency-suffix:
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.concurrency-suffix }}
   cancel-in-progress: true
 
 jobs:
@@ -95,6 +101,7 @@ jobs:
           name: render-crash-${{ matrix.slice }}
           path: ~/Library/Logs/DiagnosticReports/*.ips
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 14
       - name: Archive frameworks
         if: always()
@@ -109,6 +116,7 @@ jobs:
             dist/${{ matrix.slice }}
             dist/libmpv-${{ matrix.slice }}.tar.gz
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
       - name: Save sources and dependencies
         if: always() && steps.cache-restore.outputs.cache-hit != 'true'
@@ -145,4 +153,5 @@ jobs:
             dist/dSYMs.zip
             dist/SHA256SUMS
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
