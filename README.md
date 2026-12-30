@@ -1,44 +1,146 @@
 # velox-mpv-builds
 
-Reproducible build recipes for the trimmed, LGPL-only `libmpv` shipped in
-[Velox](https://github.com/velox-media-studio). This repository is licensed
-under MPL-2.0 (`LICENSE`); the bundled dependencies are listed in
-`THIRD_PARTY.md` and `sources.lock`.
+Build recipes for the trimmed, LGPL-only `libmpv` used by
+[Velox](https://github.com/velox-media-studio/velox-app). The Velox app itself
+is in its own repository.
 
-## Artifacts
+This repository is licensed under MPL-2.0 (`LICENSE`). The libmpv binaries are
+LGPL-2.1-or-later. The other bundled components have their own licenses; they
+are listed in `THIRD_PARTY.md` and pinned in `sources.lock`.
 
-- `Libmpv.xcframework`: iOS (arm64), iOS Simulator (arm64), macOS (arm64).
-- `libmpv-android`: `arm64-v8a`, `armeabi-v7a`, `x86_64`.
+## Downloads
 
-## Build
+Prebuilt files are on the [Releases](https://github.com/velox-media-studio/velox-mpv-builds/releases)
+page. Each release is a pre-release. Tags look like `v<mpv version>-velox.<build revision>`,
+for example `v0.42.0-velox.1` (mpv 0.42.0).
+
+| File | What it is | Platform | Minimum OS |
+| --- | --- | --- | --- |
+| `Libmpv.xcframework.zip` | libmpv for macOS arm64, iOS device arm64 and iOS Simulator arm64 | macOS, iOS | macOS 13.0, iOS 16.0 |
+| `MoltenVK.xcframework.zip` | MoltenVK (Vulkan on Metal), cropped to the same three arm64 slices from the official MoltenVK 1.4.2 release | macOS, iOS | same as above |
+| `dSYMs.zip` | Debug symbols for the Apple slices | macOS, iOS | — |
+| `libmpv-android.zip` | `jniLibs/<abi>/libmpv.so` (stripped) for `arm64-v8a`, `armeabi-v7a` and `x86_64`; `include/mpv/*.h`; `fonts.conf`; `VERSION.txt`; license texts | Android | API 26 |
+| `libmpv-android-symbols.zip` | Unstripped `libmpv.so` for the same ABIs, with the same GNU build IDs as the stripped ones, for crash symbolication | Android | API 26 |
+| `velox-mpv-sources-<version>.tar.zst` | Corresponding source: every locked dependency archive (or git tree), the patches, config, scripts, license and lock files | Any | — |
+| `SHA256SUMS` | SHA-256 checksums of the six files above | — | — |
+
+Check the downloads against `SHA256SUMS`, run in the folder that holds them:
 
 ```sh
-scripts/fetch-sources.sh --platform all        # or apple / android
-# Apple/Android build scripts then configure and build from build/src/<name>
-scripts/check-license.sh \
-  --ffmpeg-build <ffmpeg-build-dir> \
-  --mpv-build <mpv-build-dir> \
-  --lib <path-to-final-dynamic-library>
+shasum -a 256 -c SHA256SUMS   # macOS
+sha256sum -c SHA256SUMS       # Linux
 ```
+
+If the release has build provenance attestations, you can also verify one file
+with the GitHub CLI:
+
+```sh
+gh attestation verify Libmpv.xcframework.zip --repo velox-media-studio/velox-mpv-builds
+```
+
+## Build it yourself
+
+Each build needs its sources first. The build scripts stop with a message if
+the source tree is missing.
+
+### Apple
+
+Needs an Apple Silicon Mac with Xcode. `build-apple.sh` refuses to run on any
+other machine type.
+
+```sh
+scripts/fetch-sources.sh --platform apple
+scripts/build-apple.sh --slice macos-arm64   # or ios-arm64, ios-arm64-simulator
+```
+
+Tools the script checks for: `awk cp df find grep head lipo ln mkdir nm otool sed strings tail xcrun codesign install_name_tool meson cmake make patch pkg-config python3`.
+CI installs `meson`, `ninja`, `pkg-config` and `cmake` with Homebrew on its
+`macos-26` runner.
+
+Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
+`IOS_MIN_VERSION`).
+
+Apple builds use MoltenVK (`gpu-context=moltenvk` with a `CAMetalLayer`),
+VideoToolbox hardware decode and the LGPL configuration. The iOS build uses
+`audiounit` for audio. It turns off AppKit (`cocoa`), the CoreAudio HAL,
+AVFoundation audio, the `fork`/`exec` subprocess feature (the mpv build option
+removes the subprocess code entirely rather than using a stub) and the `libproc`
+process APIs, which are unavailable or forbidden on iOS. Each slice stages
+`Libmpv.framework`, `MoltenVK.framework` (cropped to the arm64 slice from the
+official `MoltenVK-all.tar`) and a separate `dSYMs/Libmpv.framework.dSYM`. It
+verifies exported symbols, dynamic dependencies, architecture,
+platform/LoadCommand minimum OS, forbidden iOS imports, build-machine paths and
+the LGPL license gate. The iOS device slice is verified statically only.
+
+After all three slices are built into `dist/<slice>`, package them:
+
+```sh
+scripts/package-apple.sh --input dist --out dist
+```
+
+This merges the slices into:
+
+- `Libmpv.xcframework.zip`: macOS arm64, iOS device arm64 and iOS Simulator
+  arm64 slices.
+- `MoltenVK.xcframework.zip`: the same three arm64 slices cropped from the
+  official precompiled MoltenVK release.
+- `dSYMs.zip`: per-slice `Libmpv.framework.dSYM` bundles whose UUIDs are checked
+  against the shipped binaries.
+- `SHA256SUMS`: SHA-256 checksums of the three zips.
+
+Packaging uses fixed timestamps, sorted entries, normalized permissions and
+preserved symlinks, so re-running the packager on identical slice inputs
+produces identical zip checksums. The prebuilt MoltenVK slice Info.plists still
+report their upstream minimum OS (15.0), which is compatible with the iOS 16.0
+target of `libmpv`.
+
+`tests/apple/run-ios.sh --framework-dir dist/ios-arm64-simulator` compiles the
+smoke test and render test as arm64 simulator executables and runs them with
+`xcrun simctl spawn` on iOS 18.5 and 27.0. The render test checks the same
+four-color and letterbox pixel patterns as macOS and writes
+`quadrants.png`/`portrait.png`. On the simulator it reads back the actually
+presented `CAMetalLayer` drawable because MoltenVK's host-visible buffer path
+(`newBufferWithBytesNoCopy`) aborts inside `MTLSimDevice` on current Xcode
+simulators. CI does not run this script; run it by hand.
+
+`tests/apple/ios-host/run.sh --xcframework-dir DIR` generates a temporary iOS
+host Xcode project (no `.xcodeproj` is committed), embeds both xcframeworks,
+plays a generated 3-second H.264-free PNG/PCM QuickTime clip with a subtitle
+over `audiounit` and MoltenVK, verifies EOF and subtitle/audio/frame state, and
+saves a frame screenshot. Its project file is generated by
+`tests/apple/ios-host/gen_xcodeproj.py`; test clips are generated by
+`tests/apple/ios-host/gen_clip.py`. CI does not run this either.
 
 ### Android
 
-`scripts/build-android.sh --abi ABI` builds one of `arm64-v8a`, `armeabi-v7a`
-or `x86_64` with the NDK version and minimum API from `versions.env`. It
-requires `ANDROID_NDK_HOME` (or `ANDROID_HOME/ndk/<version>`) and a Linux
-host. The script runs the license and component gates, checks exported symbols
-and SONAME, verifies that only NDK system libraries are needed, checks 16 KB
-LOAD alignment for 64-bit ABIs, rejects TEXTREL, and rejects embedded build
-paths before staging the result under `dist/android/<abi>`.
+Needs a Linux host. `build-android.sh` refuses to run on any other OS. The
+NDK comes from `ANDROID_NDK_HOME`, or from `ANDROID_HOME/ndk/<version>`, where
+`<version>` is `ANDROID_NDK_VERSION` in `versions.env`.
 
-`scripts/package-android.sh --input <staged-dir> --out dist` combines the three
-ABI stages into:
+```sh
+scripts/fetch-sources.sh --platform android
+scripts/build-android.sh --abi arm64-v8a     # or armeabi-v7a, x86_64
+```
 
-- `dist/libmpv-android.zip`: `jniLibs/<abi>/libmpv.so` (stripped),
-  `include/mpv/*.h`, `fonts.conf`, `VERSION.txt` and license texts.
-- `dist/libmpv-android-symbols.zip`: the matching unstripped libraries for
-  crash symbolication; each stripped/unstripped pair has the same GNU build ID.
+Tools the script checks for: `awk cmake df find grep head make meson patchelf pkg-config python3 sed strings tee wc`.
+CI on Ubuntu 24.04 also installs `ninja-build`, `gperf`, `nasm`, `zip` and
+`unzip`, and installs `meson>=1.11.0` with pip. The script does not check the
+meson version.
 
+Minimum API comes from `ANDROID_MIN_API` in `versions.env`. The script uses the
+NDK version and minimum API from `versions.env`. It runs the license and
+component gates, checks exported symbols and SONAME, verifies that only NDK
+system libraries are needed, checks 16 KB LOAD alignment for 64-bit ABIs,
+rejects TEXTREL, and rejects embedded build paths before staging the result
+under `dist/android/<abi>`.
+
+After all three ABIs are built, package them:
+
+```sh
+scripts/package-android.sh --input dist/android --out dist
+```
+
+This creates `dist/libmpv-android.zip` and `dist/libmpv-android-symbols.zip`.
 The shared library exports only `mpv_*` functions plus
 `av_jni_set_java_vm` (controlled by `config/libmpv-android.map`). The JNI hook
 is required because mpv obtains the Java VM through FFmpeg; the app must call
@@ -63,10 +165,25 @@ The emulator smoke tests compare `screenshot-raw video` and
 `scripts/test-android-emulator.sh` runs `tests/smoke/decode.c` and
 `tests/smoke/subtitles.c` on an API 26 image and on a 16 KB page-size image.
 
+### Disk space
+
+Both build scripts stop when less than 2 GB is free in the build directory
+(`VELOX_MIN_FREE_KB`, default 2097152 KiB). The scripts do not state a total
+size requirement.
+
+### Versions
+
 Toolchain and target versions live in `versions.env`. Dependency versions and
-hashes live only in `sources.lock`. Local CI checks:
+hashes live only in `sources.lock`.
+
+## Checks
+
+### Local checks
+
+Run these before opening a pull request. They are the same checks CI runs:
 
 ```sh
+shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh
 scripts/check-sources-lock.sh
 scripts/gen-third-party.sh --check
 scripts/fetch-sources.sh --verify-only --platform all
@@ -74,74 +191,54 @@ tests/check-license.sh
 tests/ffmpeg-components.sh
 ```
 
-### Apple
+`fetch-sources.sh --verify-only` downloads each source archive, checks it, and
+deletes it, so it needs network access.
 
-`scripts/build-apple.sh --slice SLICE` builds `macos-arm64`, `ios-arm64`
-(device, static verification only) or `ios-arm64-simulator` with the SDK
-minimums from `versions.env` (`MACOS_MIN_VERSION`, `IOS_MIN_VERSION`). All
-slices use MoltenVK (`gpu-context=moltenvk` with a `CAMetalLayer`), VideoToolbox
-hardware decode and LGPL configuration. iOS uses `audiounit` for audio and
-disables AppKit (`cocoa`), the CoreAudio HAL, AVFoundation audio, the
-`fork`/`exec` subprocess feature (the mpv build option removes the subprocess
-code entirely rather than using a stub) and `libproc` process APIs that are
-unavailable or forbidden on iOS. Each slice stages `Libmpv.framework`, `MoltenVK.framework`
-(cropped to the arm64 slice from the official `MoltenVK-all.tar`) and a
-separate `dSYMs/Libmpv.framework.dSYM`, and verifies exported symbols, dynamic
-dependencies, architecture, platform/LoadCommand minimum OS, forbidden iOS
-imports, build-machine paths and the LGPL license gate.
+### Workflows
 
-`scripts/package-apple.sh [--input dist] [--out dist]` merges the three slice
-stages into:
+The workflows are in `.github/workflows/`:
 
-- `Libmpv.xcframework.zip`: macOS arm64, iOS device arm64 and iOS Simulator
-  arm64 slices.
-- `MoltenVK.xcframework.zip`: the same three arm64 slices cropped from the
-  official precompiled MoltenVK release.
-- `dSYMs.zip`: per-slice `Libmpv.framework.dSYM` bundles whose UUIDs are checked
-  against the shipped binaries.
-- `SHA256SUMS`: SHA-256 checksums of the three zips.
+- `lint.yml`: runs on pushes to `main`, on pull requests, and when `release.yml`
+  calls it. It runs shellcheck on `scripts/`, `scripts/lib/` and `tests/*.sh`,
+  checks `sources.lock` and `versions.env`, checks that `THIRD_PARTY.md` is
+  current, verifies every source download, and runs the license and FFmpeg
+  component test cases.
+- `apple.yml`: runs on pull requests that touch `scripts/`, `config/`, `tests/`,
+  `sources.lock` or `versions.env`, on pushes to `main`, on manual dispatch, and
+  when `release.yml` calls it. It builds the three Apple slices on `macos-26`.
+  The macOS slice also runs `tests/smoke/run.sh` and `tests/apple/run.sh`. The
+  job then packages the xcframeworks.
+- `android.yml`: same triggers as `apple.yml`. It builds the three ABIs on
+  Ubuntu 24.04 and packages the two zips. Then it runs
+  `scripts/test-android-emulator.sh` on an API 26 image and on an API 35 image
+  with 16 KB pages.
+- `release.yml`: runs on `v*` tags and on manual dispatch. It checks that the
+  tag equals `v<MPV_VERSION>-velox.<BUILD_REVISION>` from `versions.env` and that
+  `MPV_VERSION` matches the mpv entry in `sources.lock`. It then runs the apple,
+  android and lint workflows, and publishes the pre-release with the files listed
+  under [Downloads](#downloads).
 
-Packaging uses fixed timestamps, sorted entries, normalized permissions and
-preserved symlinks, so re-running the packager on identical slice inputs
-produces identical zip checksums. The prebuilt MoltenVK slice Info.plists still
-report their upstream minimum OS (15.0), which is compatible with the iOS 16.0
-target of `libmpv`.
+## Supported formats, codecs and protocols
 
-`tests/apple/run-ios.sh --framework-dir dist/ios-arm64-simulator` compiles the
-smoke test and render test as arm64 simulator executables and runs them with
-`xcrun simctl spawn` on iOS 18.5 and 27.0. The render test checks the same
-four-color and letterbox pixel patterns as macOS and writes
-`quadrants.png`/`portrait.png`. On the simulator it reads back the actually
-presented `CAMetalLayer` drawable because MoltenVK's host-visible buffer path
-(`newBufferWithBytesNoCopy`) aborts inside `MTLSimDevice` on current Xcode
-simulators; the iOS device slice is verified statically only.
+The exact lists are in `config/ffmpeg-components.txt` (the FFmpeg allow-list:
+`[common]`, plus `[apple]` and `[android]` sections) and
+`config/ffmpeg-flags.txt`. Anything not in those files is not in the build.
 
-`tests/apple/ios-host/run.sh --xcframework-dir DIR` generates a temporary iOS
-host Xcode project (no `.xcodeproj` is committed), embeds both xcframeworks,
-plays a generated 3-second H.264-free PNG/PCM QuickTime clip with a subtitle
-over `audiounit` and MoltenVK, verifies EOF and subtitle/audio/frame state, and
-saves a frame screenshot. Its project file is generated by
-`tests/apple/ios-host/gen_xcodeproj.py`; test clips are generated by
-`tests/apple/ios-host/gen_clip.py`.
+- **Protocols:** `file`, `http` and `tcp`. No TLS library is enabled, so
+  `https://` is not in the list.
+- **Containers and demuxers:** MP4/MOV, Matroska, AVI, MPEG-TS and program
+  streams, HLS, FLV, RealMedia, ASF, Ogg, WAV, AIFF, CAF, IVF, and the audio
+  formats MP3, AAC, FLAC, APE, WavPack, TAK, TTA, AC-3/E-AC-3, DTS, TrueHD/MLP.
+- **Video decoders:** H.264, HEVC, VVC, AV1 (dav1d), VP8, VP9, MPEG-1/2/4, H.263,
+  VC-1, WMV, RealVideo, Theora, MJPEG, PNG, ProRes and FFV1. Hardware decode
+  uses VideoToolbox on Apple and MediaCodec on Android.
+- **Audio decoders:** AAC, AC-3/E-AC-3, TrueHD/MLP, DTS, FLAC, ALAC, MP1/2/3,
+  Opus, Vorbis, WMA, APE, WavPack, TAK, AMR-NB/WB, ADPCM and PCM.
+- **Subtitles:** ASS/SSA, SRT, WebVTT, PGS, DVD, DVB, XSUB, CEA-608, MicroDVD,
+  SAMI, SubViewer, MPL2 and plain text.
+- **Encoders:** none. **Muxers:** S/PDIF only.
 
-## Releases
-
-`.github/workflows/release.yml` runs on `v*` tags or manual dispatch. The
-release tag must match `v<MPV_VERSION>-velox.<BUILD_REVISION>` from
-`versions.env` (currently `v0.42.0-velox.1`). It reuses the `apple`, `android`
-and `lint` workflows through `workflow_call`; only the final release job has
-`contents: write`, and it creates a pre-release with:
-
-- `Libmpv.xcframework.zip`, `MoltenVK.xcframework.zip`, `dSYMs.zip`
-- `libmpv-android.zip`, `libmpv-android-symbols.zip`
-- `velox-mpv-sources-<version>.tar.zst` (all locked dependency source archives
-  or git trees, plus patches, config, scripts, license and lock files)
-- `SHA256SUMS` covering every attachment
-- build provenance attestations via `actions/attest-build-provenance` when
-  available
-
-`scripts/package-sources.sh` builds the corresponding-source archive and
-`scripts/release-notes.sh` generates the English release notes.
+mpv's own options are in `config/mpv-options.txt`.
 
 ## Upgrading dependencies
 
@@ -151,8 +248,7 @@ and `lint` workflows through `workflow_call`; only the final release job has
 3. For tarballs, verify the upstream checksum/signature where published and
    compute the SHA256.
 4. For glslang, keep the SPDX expression faithful to its `LICENSE.txt`.
-5. Regenerate and check the license table, then run the verification commands
-   above:
+5. Regenerate and check the license table, then run the local checks above:
    `scripts/gen-third-party.sh && scripts/gen-third-party.sh --check`.
 
 ## Replacing the LGPL libraries
@@ -182,7 +278,8 @@ the redistributed binaries.
   checks), `ffmpeg_verify_components <build-dir> <apple|android|all>`.
 - `config/ffmpeg-components.txt` and `config/ffmpeg-flags.txt`: sections
   `[common]`, `[apple]`, `[android]`; `config/mpv-options.txt`: `key=value`
-  meson options per section.
+  meson options per section (`[common]`, `[apple]`, `[apple-macos]`,
+  `[apple-ios]`, `[android]`).
 - `scripts/check-license.sh`: accepts repeated `--lib`, optional
   `--ffmpeg-build`, `--mpv-build`, `--sources-lock`; omitted inputs are
   reported as skipped, while provided paths that do not exist fail.
