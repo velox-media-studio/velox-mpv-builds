@@ -148,6 +148,9 @@ DEP_BUILD_ROOT="${ABI_BUILD_DIR}/deps"
 DEP_PC_DIR="${ABI_BUILD_DIR}/pc"
 ABI_DIST_DIR="${REPO_ROOT}/dist/android/${ABI}"
 mkdir -p "$DEP_PREFIX" "$DEP_BUILD_ROOT" "$DEP_PC_DIR"
+# shellcheck source=scripts/lib/frames.sh
+. "${REPO_ROOT}/scripts/lib/frames.sh"
+DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 
 _android_map_flags() {
   local pair path token
@@ -336,6 +339,7 @@ _link_args() {
     args+=("-Wl,-z,max-page-size=${MAX_PAGE_SIZE}")
   fi
   args+=(
+    "-Wl,--whole-archive,${DEP_PREFIX}/lib/libveloxframes.a,--no-whole-archive"
     -lplacebo
     -lglslang-default-resource-limits
     -lSPIRV
@@ -398,6 +402,7 @@ build_libass
 build_glslang
 build_libplacebo
 build_ffmpeg
+build_frames
 build_mpv
 
 _find_built_libmpv() {
@@ -428,6 +433,12 @@ check_exports() {
       mpv_*)
         count=$((count + 1))
         ;;
+      velox_frames_*)
+        case " ${FRAMES_FUNCTIONS} " in
+          *" ${sym} "*) count=$((count + 1)) ;;
+          *) bad="${bad}${sym}"$'\n' ;;
+        esac
+        ;;
       av_jni_set_java_vm)
         count=$((count + 1))
         seen_jni=1
@@ -441,6 +452,14 @@ check_exports() {
     log_error "no exported symbols found in ${lib}"
     return 1
   fi
+  local name
+  for name in $FRAMES_FUNCTIONS; do
+    # No pipe into grep -q: with pipefail its early exit can fail the writer.
+    if ! grep -q " T ${name}\$" <<< "$out"; then
+      log_error "${name} is not exported from ${lib}"
+      return 1
+    fi
+  done
   if [ "$seen_jni" -ne 1 ]; then
     log_error "av_jni_set_java_vm is not exported from ${lib}"
     return 1
@@ -450,7 +469,7 @@ check_exports() {
     printf '%s' "$bad" >&2
     return 1
   fi
-  log_info "check exports: OK (${count} symbols: mpv_* and av_jni_set_java_vm)"
+  log_info "check exports: OK (${count} symbols: mpv_*, velox_frames_* and av_jni_set_java_vm)"
 }
 
 check_soname() {
@@ -666,6 +685,7 @@ fi
 log_info "${ABI}: build-id ${BUILD_ID_UNSTRIPPED} (stripped and unstripped libraries match)"
 
 cp "${SRC_DIR}/mpv/include/mpv/"*.h "${ABI_DIST_DIR}/include/mpv/"
+cp "${FRAMES_DIR}/velox_frames.h" "${ABI_DIST_DIR}/include/"
 cp "${CONFIG_DIR}/android-fonts.conf" "${ABI_DIST_DIR}/fonts.conf"
 
 cp "${REPO_ROOT}/LICENSE" "${ABI_DIST_DIR}/licenses/LICENSE"

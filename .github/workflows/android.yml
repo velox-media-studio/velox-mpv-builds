@@ -5,6 +5,7 @@ on:
     paths:
       - 'scripts/**'
       - 'config/**'
+      - 'src/**'
       - 'tests/**'
       - 'sources.lock'
       - 'versions.env'
@@ -47,7 +48,8 @@ jobs:
             sha256sum sources.lock versions.env \
               scripts/lib/deps.sh scripts/lib/deps-fontconfig.sh scripts/build-android.sh \
               config/mpv-options.txt config/android-fonts.conf config/libmpv-android.map \
-              config/ffmpeg-components.txt config/ffmpeg-flags.txt
+              config/ffmpeg-components.txt config/ffmpeg-flags.txt \
+              scripts/lib/frames.sh src/frames/*
           } | sha256sum | awk '{ print $1 }')"
           echo "hash=${hash}" >> "$GITHUB_OUTPUT"
       - name: Cache sources and dependencies

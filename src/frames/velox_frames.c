@@ -1,0 +1,1080 @@
+/* Opening, indexing, seeking and decoding for velox_frames.h. */
+#include "velox_frames.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/mathematics.h>
+#include <libavutil/mem.h>
+
+#include "picture.h"
+
+#define IO_BUFFER (32 * 1024)
+#define OPEN_BYTES (256LL << 20)
+#define KEY_BYTES (32LL << 20)    /* one grab of a keyframe */
+#define EXACT_BYTES (256LL << 20) /* one exact grab */
+#define KEY_PACKETS 4000
+#define EXACT_PACKETS 6000
+#define TIMED_SAMPLES 1000000 /* most MP4 samples walked for keyframe times */
+#define SENTINEL (INT64_MAX / 4)
+
+enum mode {
+    MODE_TABLE, /* our own keyframe table from the index */
+    MODE_SEEK,  /* the demuxer seeks by time, no table */
+    MODE_BYTES, /* MPEG-TS and PS: estimate the byte position */
+};
+
+struct keyframe {
+    int64_t ms;
+    int64_t pts;   /* stream time base */
+    int64_t index; /* timestamp of the index entry */
+    int64_t pos;
+    int size;
+};
+
+struct velox_frames {
+    velox_frames_source source;
+    int hardware;
+
+    AVIOContext *io;
+    AVFormatContext *format;
+    AVStream *stream;
+    AVCodecContext *decoder;
+    AVPacket *packet, *key; /* key: the keyframe found by the last search */
+    AVFrame *frame, *held;
+    struct vf_converter converter;
+
+    int64_t position; /* of the AVIO read callback */
+    int64_t bytes, byte_limit;
+    int stop;    /* why reading stopped, 0 while it goes on */
+    int dry;     /* reads succeed without touching the source */
+    int reopen;  /* the demuxer may be inconsistent after a failed read */
+
+    enum mode mode;
+    int mov, matroska, avi, fragmented;
+    struct keyframe *keys;
+    size_t key_count;
+    int64_t start;       /* stream time base: what the player calls zero */
+    int64_t duration_ms; /* -1 = unknown */
+
+    int hw_failures; /* times a hardware decoder broke */
+    int hw_useless;  /* hardware was asked for and software came out */
+};
+
+/* ---- Reading ---------------------------------------------------------- */
+
+static int interrupted(void *opaque) {
+    velox_frames *f = opaque;
+    if (!f->stop && f->source.cancelled && f->source.cancelled(f->source.opaque))
+        f->stop = VELOX_FRAMES_CANCELLED;
+    return f->stop != 0;
+}
+
+static int io_read(void *opaque, uint8_t *buffer, int length) {
+    velox_frames *f = opaque;
+    if (length <= 0)
+        return AVERROR(EINVAL);
+    if (f->dry) {
+        f->position += length;
+        return length;
+    }
+    if (interrupted(f))
+        return AVERROR_EXIT;
+    if (f->source.size >= 0) {
+        if (f->position >= f->source.size)
+            return AVERROR_EOF;
+        if (length > f->source.size - f->position)
+            length = (int)(f->source.size - f->position);
+    }
+    if (f->bytes >= f->byte_limit) {
+        f->stop = VELOX_FRAMES_NO_PICTURE;
+        return AVERROR_EXIT;
+    }
+    int64_t got = f->source.read(f->source.opaque, f->position, buffer, length);
+    if (interrupted(f))
+        return AVERROR_EXIT;
+    if (got == 0)
+        return AVERROR_EOF;
+    if (got < 0 || got > length) {
+        f->stop = VELOX_FRAMES_READ_FAILED;
+        return AVERROR(EIO);
+    }
+    f->position += got;
+    f->bytes += got;
+    return (int)got;
+}
+
+static int64_t io_seek(void *opaque, int64_t offset, int whence) {
+    velox_frames *f = opaque;
+    if (whence & AVSEEK_SIZE)
+        return f->source.size >= 0 ? f->source.size : AVERROR(ENOSYS);
+    switch (whence & ~AVSEEK_FORCE) {
+    case SEEK_SET:
+        break;
+    case SEEK_CUR:
+        offset += f->position;
+        break;
+    case SEEK_END:
+        if (f->source.size < 0)
+            return AVERROR(ENOSYS);
+        offset += f->source.size;
+        break;
+    default:
+        return AVERROR(EINVAL);
+    }
+    if (offset < 0)
+        return AVERROR(EINVAL);
+    f->position = offset;
+    return offset;
+}
+
+/* Forgets the buffered bytes, which a dry run filled with nothing. */
+static void io_drop_buffer(velox_frames *f) {
+    f->io->buf_ptr = f->io->buf_end = f->io->buffer;
+    f->io->pos = f->position;
+    f->io->eof_reached = 0;
+    f->io->error = 0;
+}
+
+static void begin(velox_frames *f, int64_t byte_limit) {
+    f->stop = 0;
+    f->bytes = 0;
+    f->byte_limit = byte_limit;
+    if (f->io) {
+        f->io->error = 0;
+        f->io->eof_reached = 0;
+    }
+}
+
+/* The reason reading stopped wins over what FFmpeg made of it. */
+static int failure(const velox_frames *f, int otherwise) {
+    return f->stop ? f->stop : otherwise;
+}
+
+/* ---- Demuxer ---------------------------------------------------------- */
+
+static int refuse_open(AVFormatContext *format, AVIOContext **io, const char *url, int flags,
+                       AVDictionary **options) {
+    (void)format;
+    (void)io;
+    (void)url;
+    (void)flags;
+    (void)options;
+    return AVERROR(EPERM);
+}
+
+static void close_demuxer(velox_frames *f) {
+    avformat_close_input(&f->format);
+    if (f->io) {
+        av_freep(&f->io->buffer);
+        avio_context_free(&f->io);
+    }
+    f->stream = NULL;
+}
+
+static int open_demuxer(velox_frames *f) {
+    close_demuxer(f);
+    f->position = 0;
+    uint8_t *buffer = av_malloc(IO_BUFFER);
+    if (!buffer)
+        return VELOX_FRAMES_FAILED;
+    f->io = avio_alloc_context(buffer, IO_BUFFER, 0, f, io_read, NULL, io_seek);
+    if (!f->io) {
+        av_free(buffer);
+        return VELOX_FRAMES_FAILED;
+    }
+    f->format = avformat_alloc_context();
+    if (!f->format)
+        return VELOX_FRAMES_FAILED;
+    f->format->pb = f->io;
+    f->format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    f->format->io_open = refuse_open;
+    f->format->interrupt_callback = (AVIOInterruptCB){interrupted, f};
+    f->format->probesize = 4 << 20;
+    f->format->max_analyze_duration = AV_TIME_BASE;
+
+    AVDictionary *options = NULL;
+    av_dict_set(&options, "use_mfra_for", "pts", 0); /* fragmented MP4 */
+    int result = avformat_open_input(&f->format, "", NULL, &options);
+    av_dict_free(&options);
+    if (result < 0)
+        return failure(f, VELOX_FRAMES_UNSUPPORTED); /* frees the context */
+    f->mov = strstr(f->format->iformat->name, "mov") != NULL;
+    f->matroska = strstr(f->format->iformat->name, "matroska") != NULL;
+    f->avi = strcmp(f->format->iformat->name, "avi") == 0;
+    return f->stop;
+}
+
+/* The largest real video stream; everything else is discarded. */
+static AVStream *video_stream(AVFormatContext *format) {
+    AVStream *best = NULL;
+    int64_t best_score = -1;
+    for (unsigned i = 0; i < format->nb_streams; i++) {
+        AVStream *s = format->streams[i];
+        const AVCodecParameters *par = s->codecpar;
+        if (par->codec_type != AVMEDIA_TYPE_VIDEO ||
+            (s->disposition & (AV_DISPOSITION_ATTACHED_PIC | AV_DISPOSITION_TIMED_THUMBNAILS |
+                               AV_DISPOSITION_STILL_IMAGE)))
+            continue;
+        int64_t score = (int64_t)par->width * par->height * 2 +
+                        !!(s->disposition & AV_DISPOSITION_DEFAULT);
+        if (score > best_score) {
+            best = s;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+static void select_streams(velox_frames *f, enum AVDiscard video, enum AVDiscard audio) {
+    for (unsigned i = 0; i < f->format->nb_streams; i++) {
+        AVStream *s = f->format->streams[i];
+        if (s == f->stream)
+            s->discard = video;
+        else if (s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+            s->discard = audio;
+        else
+            s->discard = AVDISCARD_ALL;
+    }
+}
+
+/* The next packet of the video stream into f->packet. */
+static int next_video(velox_frames *f, int *packets) {
+    for (;;) {
+        if (interrupted(f))
+            return f->stop;
+        int result = av_read_frame(f->format, f->packet);
+        if (f->stop) {
+            av_packet_unref(f->packet);
+            return f->stop;
+        }
+        if (result < 0)
+            return VELOX_FRAMES_NO_PICTURE;
+        if (--*packets < 0) {
+            av_packet_unref(f->packet);
+            return VELOX_FRAMES_NO_PICTURE;
+        }
+        if (f->packet->stream_index == f->stream->index)
+            return 0;
+        av_packet_unref(f->packet);
+    }
+}
+
+static int64_t packet_time(const AVPacket *packet) {
+    return packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+}
+
+static int64_t to_ms(const velox_frames *f, int64_t ts) {
+    int64_t ms = av_rescale_q_rnd(ts - f->start, f->stream->time_base, (AVRational){1, 1000},
+                                  AV_ROUND_NEAR_INF);
+    return ms < 0 ? 0 : ms;
+}
+
+/* Rounds up: rounding down would land before the keyframe of that time. */
+static int64_t from_ms(const velox_frames *f, int64_t ms) {
+    return f->start + av_rescale_q_rnd(ms, (AVRational){1, 1000}, f->stream->time_base,
+                                       AV_ROUND_UP | AV_ROUND_PASS_MINMAX);
+}
+
+/* ---- Index ------------------------------------------------------------ */
+
+/* Does the file end with the trailer of a fragment index ("mfra")? */
+static int ends_with_fragment_index(velox_frames *f) {
+    uint8_t tail[16];
+    if (f->source.size < (int64_t)sizeof(tail))
+        return 0;
+    int64_t got = f->source.read(f->source.opaque, f->source.size - (int64_t)sizeof(tail), tail,
+                                 sizeof(tail));
+    if (got < 0)
+        f->stop = VELOX_FRAMES_READ_FAILED;
+    return got == (int64_t)sizeof(tail) && memcmp(tail + 4, "mfro", 4) == 0;
+}
+
+/* Is there a movie fragment at the top level of this MP4? *indexed tells
+ * whether the file also has an index to seek the fragments with. */
+static int has_fragments(velox_frames *f, int *indexed) {
+    int64_t offset = 0;
+    int seen_movie = 0;
+    *indexed = 0;
+    for (int boxes = 0; boxes < 32 && !interrupted(f); boxes++) {
+        uint8_t head[16];
+        if (f->source.size >= 0 && offset + 8 > f->source.size)
+            break;
+        int64_t got = f->source.read(f->source.opaque, offset, head, sizeof(head));
+        if (got < 0)
+            f->stop = VELOX_FRAMES_READ_FAILED;
+        if (got < 8)
+            break;
+        uint64_t size = ((uint64_t)head[0] << 24) | (head[1] << 16) | (head[2] << 8) | head[3];
+        if (size == 1 && got >= 16) {
+            size = 0;
+            for (int i = 8; i < 16; i++)
+                size = (size << 8) | head[i];
+        }
+        if (memcmp(head + 4, "moof", 4) == 0) {
+            *indexed = *indexed || ends_with_fragment_index(f);
+            return 1;
+        }
+        if (memcmp(head + 4, "sidx", 4) == 0)
+            *indexed = 1;
+        else if (memcmp(head + 4, "moov", 4) == 0)
+            seen_movie = 1;
+        else if (memcmp(head + 4, "mdat", 4) == 0 && seen_movie)
+            break;
+        if (size < 8 || size > (uint64_t)(INT64_MAX - offset))
+            break;
+        offset += (int64_t)size;
+    }
+    return 0;
+}
+
+static int compare_keys(const void *a, const void *b) {
+    const struct keyframe *x = a, *y = b;
+    return x->pts < y->pts ? -1 : x->pts > y->pts;
+}
+
+/* Copies the keyframes of the demuxer's index. Their pts still is the index
+ * timestamp. */
+static int copy_index(velox_frames *f) {
+    int entries = avformat_index_get_entries_count(f->stream);
+    free(f->keys);
+    f->keys = NULL;
+    f->key_count = 0;
+    if (entries <= 0)
+        return 0;
+    f->keys = malloc((size_t)entries * sizeof(*f->keys));
+    if (!f->keys)
+        return VELOX_FRAMES_FAILED;
+    for (int i = 0; i < entries; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(f->stream, i);
+        if (!e || !(e->flags & AVINDEX_KEYFRAME) || e->timestamp == AV_NOPTS_VALUE ||
+            e->timestamp >= SENTINEL)
+            continue;
+        f->keys[f->key_count++] = (struct keyframe){
+            .pts = e->timestamp, .index = e->timestamp, .pos = e->pos, .size = e->size};
+    }
+    return 0;
+}
+
+/* MP4 keeps decode times in its index. Walking the samples without reading
+ * their bytes gives the presentation time of each keyframe. (AVDISCARD_NONKEY
+ * would be quicker, but the demuxer then loses count of the time offsets.) */
+static void time_mov_keys(velox_frames *f) {
+    int samples = avformat_index_get_entries_count(f->stream);
+    if (!f->key_count || samples > TIMED_SAMPLES)
+        return;
+    int flags = f->format->flags;
+    f->format->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
+    if (av_seek_frame(f->format, f->stream->index, f->keys[0].index,
+                      AVSEEK_FLAG_BACKWARD) >= 0) {
+        f->dry = 1;
+        size_t at = 0;
+        int packets = samples + 16;
+        while (at < f->key_count && next_video(f, &packets) == 0) {
+            int64_t dts = f->packet->dts;
+            while (at < f->key_count && f->keys[at].index < dts)
+                at++;
+            if (at < f->key_count && f->keys[at].index == dts && f->packet->pts != AV_NOPTS_VALUE)
+                f->keys[at++].pts = f->packet->pts;
+            av_packet_unref(f->packet);
+        }
+        f->dry = 0;
+        io_drop_buffer(f);
+    }
+    f->format->flags = flags;
+}
+
+/* The player's zero: the earliest first timestamp of picture and sound, as
+ * avformat_find_stream_info would report it. */
+static void find_start(velox_frames *f) {
+    int64_t start = INT64_MAX; /* in AV_TIME_BASE */
+    unsigned streams = f->format->nb_streams;
+    uint8_t *seen = av_mallocz(streams ? streams : 1);
+    if (!seen)
+        return;
+    unsigned waiting = 0;
+    for (unsigned i = 0; i < streams; i++) {
+        enum AVMediaType type = f->format->streams[i]->codecpar->codec_type;
+        if ((type == AVMEDIA_TYPE_VIDEO && f->format->streams[i] == f->stream) ||
+            type == AVMEDIA_TYPE_AUDIO)
+            waiting++;
+        else
+            seen[i] = 1;
+    }
+    int flags = f->format->flags;
+    if (f->mov) { /* MP4 takes its times from the index: no bytes needed */
+        f->format->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
+        f->dry = !f->fragmented;
+    }
+    select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_DEFAULT);
+    for (int packets = 0; packets < 64 && waiting && !interrupted(f); packets++) {
+        if (av_read_frame(f->format, f->packet) < 0)
+            break;
+        unsigned i = (unsigned)f->packet->stream_index;
+        int64_t ts = packet_time(f->packet);
+        if (i < streams && !seen[i] && ts != AV_NOPTS_VALUE &&
+            !(f->packet->flags & AV_PKT_FLAG_DISCARD)) {
+            AVStream *s = f->format->streams[i];
+            int64_t us = av_rescale_q(ts, s->time_base, AV_TIME_BASE_Q);
+            /* Sound before zero is encoder priming, which is not played. */
+            if (us < 0 && (f->mov || s->codecpar->initial_padding > 0) &&
+                s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+                us = 0;
+            if (us < start)
+                start = us;
+            seen[i] = 1;
+            waiting--;
+        }
+        av_packet_unref(f->packet);
+    }
+    if (f->dry) {
+        f->dry = 0;
+        io_drop_buffer(f);
+    }
+    f->format->flags = flags;
+    select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_ALL);
+    av_free(seen);
+    if (start != INT64_MAX)
+        f->start = av_rescale_q(start, AV_TIME_BASE_Q, f->stream->time_base);
+}
+
+static int64_t duration_of(const velox_frames *f) {
+    if (f->format->duration != AV_NOPTS_VALUE && f->format->duration > 0)
+        return f->format->duration / (AV_TIME_BASE / 1000);
+    int64_t longest = -1;
+    for (unsigned i = 0; i < f->format->nb_streams; i++) {
+        const AVStream *s = f->format->streams[i];
+        enum AVMediaType type = s->codecpar->codec_type;
+        if ((type != AVMEDIA_TYPE_VIDEO && type != AVMEDIA_TYPE_AUDIO) ||
+            (s->disposition & AV_DISPOSITION_ATTACHED_PIC) || s->duration == AV_NOPTS_VALUE ||
+            s->duration <= 0)
+            continue;
+        int64_t ms = av_rescale_q(s->duration, s->time_base, (AVRational){1, 1000});
+        if (ms > longest)
+            longest = ms;
+    }
+    return longest;
+}
+
+static int incomplete_info(const AVStream *s) {
+    const AVCodecParameters *par = s->codecpar;
+    return par->codec_id == AV_CODEC_ID_NONE || par->width <= 0 || par->height <= 0;
+}
+
+/* A fragmented MP4 is usable when a seek can jump near its end. Such a file
+ * may only state the length of its first fragment, so the end is read too. */
+static int fragments_seekable(velox_frames *f) {
+    if (av_seek_frame(f->format, f->stream->index, from_ms(f, SENTINEL / 1000000),
+                      AVSEEK_FLAG_BACKWARD) < 0)
+        return 0;
+    int packets = KEY_PACKETS;
+    if (next_video(f, &packets))
+        return 0;
+    if (f->duration_ms > 0 && to_ms(f, packet_time(f->packet)) < f->duration_ms / 2) {
+        av_packet_unref(f->packet);
+        return 0;
+    }
+    int64_t end = 0;
+    do {
+        int64_t ts = packet_time(f->packet);
+        if (ts != AV_NOPTS_VALUE && to_ms(f, ts + f->packet->duration) > end)
+            end = to_ms(f, ts + f->packet->duration);
+        av_packet_unref(f->packet);
+    } while (!next_video(f, &packets));
+    if (end > f->duration_ms)
+        f->duration_ms = end;
+    return 1;
+}
+
+/* Picks the video stream and the way to find keyframes, and builds the table. */
+static int index_file(velox_frames *f) {
+    int known = f->mov || f->matroska || f->avi;
+    f->stream = known ? video_stream(f->format) : NULL;
+    f->start = 0;
+
+    if (f->matroska && f->stream) {
+        /* Cues are read by the first seek. A marker after them keeps that
+         * seek, and a seek past the last cue, from reading through the file.
+         * This has to happen before any packet, which would add entries. */
+        int64_t end = f->source.size >= 0 ? f->source.size : INT64_MAX / 2;
+        if (av_add_index_entry(f->stream, end, SENTINEL, 0, 0, AVINDEX_KEYFRAME) < 0)
+            return VELOX_FRAMES_FAILED;
+        av_seek_frame(f->format, f->stream->index, 0, AVSEEK_FLAG_BACKWARD);
+        if (f->stop)
+            return f->stop;
+    }
+    /* Only what the file's own index holds: probing adds entries for the
+     * packets it reads. */
+    if (f->stream) {
+        int result = copy_index(f);
+        if (result)
+            return result;
+    }
+
+    int probed = !f->stream || incomplete_info(f->stream);
+    if (probed) {
+        if (avformat_find_stream_info(f->format, NULL) < 0 || f->stop)
+            return failure(f, VELOX_FRAMES_UNSUPPORTED);
+        if (!f->stream)
+            f->stream = video_stream(f->format);
+    }
+    if (!f->stream || incomplete_info(f->stream))
+        return VELOX_FRAMES_UNSUPPORTED;
+    if (f->format->start_time != AV_NOPTS_VALUE && probed)
+        f->start = av_rescale_q(f->format->start_time, AV_TIME_BASE_Q, f->stream->time_base);
+    f->duration_ms = duration_of(f);
+    select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_ALL);
+
+    const char *name = f->format->iformat->name;
+    if (strcmp(name, "mpegts") == 0 || strcmp(name, "mpeg") == 0) {
+        if (f->source.size <= 0 || f->duration_ms <= 0)
+            return VELOX_FRAMES_UNSUPPORTED;
+        f->mode = MODE_BYTES;
+        f->key_count = 0;
+        return 0;
+    }
+
+    int fragment_index = 0;
+    if (f->mov)
+        f->fragmented = has_fragments(f, &fragment_index);
+    if (f->stop)
+        return f->stop;
+    if (!probed)
+        find_start(f);
+    if (f->stop)
+        return f->stop;
+
+    if (f->fragmented) {
+        f->mode = MODE_SEEK;
+        f->key_count = 0;
+        if (!fragment_index || !fragments_seekable(f))
+            return failure(f, VELOX_FRAMES_UNSUPPORTED);
+        return f->stop;
+    }
+    /* These seek by time through structures of their own. */
+    if (strcmp(name, "mxf") == 0 || strcmp(name, "asf") == 0 || strcmp(name, "ogg") == 0 ||
+        strcmp(name, "dv") == 0) {
+        f->mode = MODE_SEEK;
+        f->key_count = 0;
+        return 0;
+    }
+    if (!f->key_count)
+        return VELOX_FRAMES_UNSUPPORTED; /* only a linear search would work */
+    f->mode = MODE_TABLE;
+    if (f->mov)
+        time_mov_keys(f);
+    if (f->stop)
+        return f->stop;
+
+    qsort(f->keys, f->key_count, sizeof(*f->keys), compare_keys);
+    size_t kept = 0;
+    for (size_t i = 0; i < f->key_count; i++) {
+        f->keys[i].ms = to_ms(f, f->keys[i].pts);
+        if (kept && f->keys[kept - 1].ms == f->keys[i].ms)
+            kept--; /* the later one wins */
+        f->keys[kept++] = f->keys[i];
+    }
+    f->key_count = kept;
+    return 0;
+}
+
+/* ---- Decoder ---------------------------------------------------------- */
+
+static const AVCodec *find_decoder(enum AVCodecID id) {
+    if (id == AV_CODEC_ID_AV1) {
+        const AVCodec *dav1d = avcodec_find_decoder_by_name("libdav1d");
+        if (dav1d)
+            return dav1d;
+    }
+    return avcodec_find_decoder(id);
+}
+
+#ifdef __APPLE__
+static enum AVPixelFormat choose_format(AVCodecContext *decoder,
+                                        const enum AVPixelFormat *formats) {
+    for (const enum AVPixelFormat *p = formats; *p != AV_PIX_FMT_NONE; p++)
+        if (*p == AV_PIX_FMT_VIDEOTOOLBOX)
+            return *p;
+    /* The hardware refused this stream: take the software format. */
+    return avcodec_default_get_format(decoder, formats);
+}
+
+static int hardware_capable(const AVCodec *codec) {
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+        if (!config)
+            return 0;
+        if (config->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX &&
+            (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+            return 1;
+    }
+}
+#endif
+
+static int open_decoder(velox_frames *f) {
+    avcodec_free_context(&f->decoder);
+    const AVCodecParameters *par = f->stream->codecpar;
+    const AVCodec *codec = find_decoder(par->codec_id);
+    if (!codec)
+        return VELOX_FRAMES_UNSUPPORTED;
+    AVCodecContext *d = avcodec_alloc_context3(codec);
+    if (!d)
+        return VELOX_FRAMES_FAILED;
+    f->decoder = d;
+    if (avcodec_parameters_to_context(d, par) < 0)
+        return VELOX_FRAMES_FAILED;
+    d->pkt_timebase = f->stream->time_base;
+    d->max_pixels = 9000LL * 9000;
+    /* Some H.264 keyframes are not IDR frames; show them anyway. */
+    d->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
+    d->flags2 |= AV_CODEC_FLAG2_SHOW_ALL;
+
+    int hardware = 0;
+#ifdef __APPLE__
+    if (f->hardware && !f->hw_useless && f->hw_failures < 2 && par->codec_id != AV_CODEC_ID_AV1 &&
+        !vf_needs_luma_only(par) && hardware_capable(codec)) {
+        AVBufferRef *device = NULL;
+        if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0) >= 0) {
+            d->hw_device_ctx = device;
+            d->get_format = choose_format;
+            hardware = 1;
+        }
+    }
+#endif
+    if (hardware) {
+        d->thread_count = 1;
+    } else {
+        d->thread_type = FF_THREAD_SLICE;
+        d->thread_count = 4;
+        /* dav1d would otherwise hold frames back. */
+        if (par->codec_id == AV_CODEC_ID_AV1)
+            d->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    }
+    return avcodec_open2(d, codec, NULL) < 0 ? VELOX_FRAMES_UNSUPPORTED : 0;
+}
+
+/* A hardware session dies, for example, when an app returns from the
+ * background: rebuild once, then stay in software. */
+static int recover_hardware(velox_frames *f) {
+    if (!f->decoder->hw_device_ctx)
+        return 0;
+    f->hw_failures++;
+    return open_decoder(f) == 0;
+}
+
+static void note_output(velox_frames *f, const AVFrame *frame) {
+    if (f->decoder->hw_device_ctx && !frame->hw_frames_ctx)
+        f->hw_useless = 1;
+}
+
+/* Decodes f->key alone (plus the next packet for field pictures) into
+ * f->frame. */
+static int decode_key(velox_frames *f) {
+    AVCodecContext *d = f->decoder;
+    enum AVFieldOrder order = f->stream->codecpar->field_order;
+    int fields = f->mode == MODE_BYTES && order != AV_FIELD_PROGRESSIVE;
+    d->skip_loop_filter = d->hw_device_ctx ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+    avcodec_flush_buffers(d);
+    if (avcodec_send_packet(d, f->key) < 0)
+        return VELOX_FRAMES_NO_PICTURE;
+    if (fields) {
+        int packets = 64;
+        if (next_video(f, &packets) == 0) {
+            avcodec_send_packet(d, f->packet);
+            av_packet_unref(f->packet);
+        }
+        if (f->stop)
+            return f->stop;
+    }
+    avcodec_send_packet(d, NULL); /* drain: no waiting for reordered frames */
+
+    int result = VELOX_FRAMES_NO_PICTURE;
+    int64_t wanted = packet_time(f->key);
+    while (avcodec_receive_frame(d, f->held) >= 0) {
+        /* The keyframe's own frame, not a leading one of the next packet. */
+        if (result || f->held->best_effort_timestamp == wanted) {
+            av_frame_unref(f->frame);
+            av_frame_move_ref(f->frame, f->held);
+            result = 0;
+            if (f->frame->best_effort_timestamp == wanted)
+                break;
+        } else {
+            av_frame_unref(f->held);
+        }
+    }
+    av_frame_unref(f->held);
+    avcodec_flush_buffers(d);
+    return result;
+}
+
+/* Decodes forward from f->key to the frame shown at ms into f->frame. */
+static int decode_exact(velox_frames *f, int64_t ms) {
+    AVCodecContext *d = f->decoder;
+    d->skip_loop_filter = AVDISCARD_DEFAULT;
+    avcodec_flush_buffers(d);
+    av_frame_unref(f->frame);
+    if (av_packet_ref(f->packet, f->key) < 0)
+        return VELOX_FRAMES_FAILED;
+
+    int packets = EXACT_PACKETS;
+    int have = 0, draining = 0, errors = 0;
+    /* AVI has no presentation times, so count the frames from the keyframe;
+     * elsewhere this fills in for a frame that lost its time. */
+    int64_t step = f->key->duration > 0 ? f->key->duration : 1;
+    int64_t next = packet_time(f->key);
+    for (;;) {
+        int sent = avcodec_send_packet(d, draining ? NULL : f->packet);
+        if (!draining) {
+            av_packet_unref(f->packet);
+            if (sent < 0 && ++errors > 32)
+                break;
+        }
+        while (avcodec_receive_frame(d, f->held) >= 0) {
+            int64_t ts = f->held->best_effort_timestamp;
+            if (f->avi || ts == AV_NOPTS_VALUE)
+                ts = f->held->best_effort_timestamp = next;
+            next = ts == AV_NOPTS_VALUE ? ts : ts + step;
+            int later = ts != AV_NOPTS_VALUE && to_ms(f, ts) > ms;
+            if (later && have)
+                goto done;
+            av_frame_unref(f->frame);
+            av_frame_move_ref(f->frame, f->held);
+            have = 1;
+            if (later)
+                goto done;
+        }
+        if (draining)
+            break;
+        int result = next_video(f, &packets);
+        if (result) {
+            if (f->stop)
+                return f->stop;
+            if (packets < 0)
+                return VELOX_FRAMES_NO_PICTURE;
+            draining = 1;
+        }
+    }
+done:
+    av_frame_unref(f->held);
+    avcodec_flush_buffers(d);
+    return have ? 0 : VELOX_FRAMES_NO_PICTURE;
+}
+
+/* ---- Finding the keyframe --------------------------------------------- */
+
+/* Reads on to the next keyframe at or after wanted, into f->key. */
+static int read_key(velox_frames *f, int64_t wanted) {
+    int packets = KEY_PACKETS;
+    int result;
+    while ((result = next_video(f, &packets)) == 0) {
+        int64_t ts = packet_time(f->packet);
+        if ((f->packet->flags & AV_PKT_FLAG_KEY) &&
+            (wanted == AV_NOPTS_VALUE || ts == AV_NOPTS_VALUE || ts >= wanted)) {
+            av_packet_unref(f->key);
+            av_packet_move_ref(f->key, f->packet);
+            break;
+        }
+        av_packet_unref(f->packet);
+    }
+    return result;
+}
+
+static int seek_table(velox_frames *f, const struct keyframe *k) {
+    if (f->source.expect && k->size > 0 && k->pos >= 0 && (f->mov || f->avi))
+        f->source.expect(f->source.opaque, k->pos, k->size + (f->avi ? 8 : 0));
+    /* MP4 takes the time as a presentation time and subtracts a shift of its
+     * own, so ask a little late; others take the index time. */
+    int64_t first = f->mov && k->pts > k->index ? k->pts + (k->pts - k->index)
+                    : f->mov                    ? k->pts
+                                                : k->index;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int64_t ts = attempt ? k->index : first;
+        if (av_seek_frame(f->format, f->stream->index, ts, AVSEEK_FLAG_BACKWARD) < 0)
+            return failure(f, VELOX_FRAMES_NO_PICTURE);
+        int result = read_key(f, k->pts - (f->matroska ? 1 : 0));
+        if (result)
+            return result;
+        if (packet_time(f->key) <= k->pts + (f->matroska ? 1 : 0))
+            break;
+    }
+    return 0;
+}
+
+static int seek_once(velox_frames *f, int64_t ms) {
+    av_packet_unref(f->key);
+    int64_t ts = from_ms(f, ms);
+    if (av_seek_frame(f->format, f->stream->index, ts, AVSEEK_FLAG_BACKWARD) < 0 &&
+        (f->stop || av_seek_frame(f->format, f->stream->index, f->start, 0) < 0))
+        return failure(f, VELOX_FRAMES_NO_PICTURE);
+    return read_key(f, AV_NOPTS_VALUE);
+}
+
+/* A seek in a fragmented MP4 that does not end up after ms. The demuxer
+ * compares decode times, and what is loaded already changes where it lands:
+ * while the keyframe is after ms, ask earlier. */
+static int seek_not_after(velox_frames *f, int64_t ms) {
+    int result = seek_once(f, ms);
+    int64_t target = ms;
+    for (int64_t back = 200; !result && f->fragmented && target > 0 && back <= 12800; back *= 4) {
+        if (to_ms(f, packet_time(f->key)) <= ms)
+            break;
+        target = target > back ? target - back : 0;
+        result = seek_once(f, target);
+    }
+    return result;
+}
+
+/* The keyframe at or before ms through the demuxer's own seeking. With an
+ * index of fragments it may land one fragment early, so a result far behind is
+ * checked by aiming further on. */
+static int seek_time(velox_frames *f, int64_t ms) {
+    int result = seek_not_after(f, ms);
+    if (result || !f->fragmented)
+        return result;
+    int64_t got = to_ms(f, packet_time(f->key));
+    if (ms - got <= 1000)
+        return 0;
+    result = seek_once(f, ms < SENTINEL / 1000000 ? ms + (ms - got) / 2 : ms);
+    if (f->stop)
+        return f->stop;
+    if (!result) {
+        int64_t next = to_ms(f, packet_time(f->key));
+        if (next > got && next <= ms)
+            return 0;
+    }
+    return seek_not_after(f, ms);
+}
+
+static int read_key_at(velox_frames *f, int64_t pos) {
+    if (av_seek_frame(f->format, -1, pos, AVSEEK_FLAG_BYTE) < 0)
+        return failure(f, VELOX_FRAMES_NO_PICTURE);
+    return read_key(f, AV_NOPTS_VALUE);
+}
+
+/* The keyframe at or before ms in a file without an index: guess a byte
+ * position from the nearest known points on both sides of ms. */
+static int seek_bytes(velox_frames *f, int64_t ms) {
+    double low_at = 0, low_ms = 0;
+    double high_at = (double)f->source.size, high_ms = (double)f->duration_ms;
+    double aim = (double)ms - 500; /* a little early */
+    int64_t best_ms = -1, best_pos = -1, current_pos = -1;
+
+    for (int attempt = 0; attempt < 6; attempt++) {
+        double share = high_ms > low_ms ? (aim - low_ms) / (high_ms - low_ms) : 0;
+        double at = low_at + (share > 0 ? share : 0) * (high_at - low_at);
+        if (at > (double)(f->source.size - 1))
+            at = (double)(f->source.size - 1);
+        int result = read_key_at(f, (int64_t)at);
+        if (result) {
+            if (f->stop || at <= 0)
+                return result;
+            high_at = at; /* too near the end to hold a keyframe */
+            high_ms = aim + 500;
+            aim -= 4000;
+            current_pos = -1;
+            continue;
+        }
+        current_pos = f->key->pos;
+        int64_t got = to_ms(f, packet_time(f->key));
+        if (got <= ms) {
+            if (got > best_ms) {
+                best_ms = got;
+                best_pos = current_pos;
+            }
+            if (ms - got <= 1000 || current_pos < 0)
+                break;
+            low_at = (double)current_pos + 1;
+            low_ms = (double)got;
+        } else {
+            if (at <= 0)
+                break; /* ms lies before the first keyframe */
+            high_at = at;
+            high_ms = (double)got;
+        }
+        if (high_at - low_at < 65536)
+            break;
+    }
+    if (best_pos >= 0)
+        return best_pos == current_pos ? 0 : read_key_at(f, best_pos);
+    return read_key_at(f, 0);
+}
+
+/* The last table entry not after ms, or the first one. */
+static const struct keyframe *table_entry(const velox_frames *f, int64_t ms) {
+    size_t low = 0, high = f->key_count;
+    while (high - low > 1) {
+        size_t middle = low + (high - low) / 2;
+        if (f->keys[middle].ms <= ms)
+            low = middle;
+        else
+            high = middle;
+    }
+    return &f->keys[low];
+}
+
+/* One try at the picture; leaves it in f->frame. */
+static int fetch(velox_frames *f, int64_t ms, int exact, int64_t *time_ms) {
+    av_packet_unref(f->key);
+    int result;
+    if (f->mode == MODE_TABLE) {
+        const struct keyframe *k = table_entry(f, ms);
+        result = seek_table(f, k);
+        /* A keyframe the edit list cuts off: show what the player shows. */
+        if (!exact && k->pts < f->start) {
+            exact = 1;
+            ms = 0;
+        }
+    } else if (f->mode == MODE_BYTES) {
+        result = seek_bytes(f, ms);
+    } else {
+        result = seek_time(f, ms);
+    }
+    if (result)
+        return result;
+    result = exact ? decode_exact(f, ms) : decode_key(f);
+    if (result)
+        return result;
+    int64_t ts = exact ? f->frame->best_effort_timestamp : packet_time(f->key);
+    *time_ms = ts == AV_NOPTS_VALUE ? ms : to_ms(f, ts);
+    return 0;
+}
+
+/* ---- Public functions ------------------------------------------------- */
+
+uint32_t velox_frames_version(void) {
+    return VELOX_FRAMES_VERSION;
+}
+
+static int open_file(velox_frames *f) {
+    f->packet = av_packet_alloc();
+    f->key = av_packet_alloc();
+    f->frame = av_frame_alloc();
+    f->held = av_frame_alloc();
+    if (!f->packet || !f->key || !f->frame || !f->held)
+        return VELOX_FRAMES_FAILED;
+    begin(f, OPEN_BYTES);
+    if (interrupted(f))
+        return f->stop;
+    int result = open_demuxer(f);
+    if (result)
+        return result;
+    result = index_file(f);
+    if (result)
+        return failure(f, result);
+    result = open_decoder(f);
+    if (result)
+        return result;
+    return f->stop;
+}
+
+int velox_frames_open(const velox_frames_source *source, const velox_frames_options *options,
+                      velox_frames **out) {
+    if (out)
+        *out = NULL;
+    if (!source || !source->read || !options || !out || options->longest_side <= 0)
+        return VELOX_FRAMES_FAILED;
+    velox_frames *f = calloc(1, sizeof(*f));
+    if (!f)
+        return VELOX_FRAMES_FAILED;
+    f->source = *source;
+    f->hardware = options->hardware != 0;
+    f->converter.longest_side = options->longest_side < 4096 ? options->longest_side : 4096;
+    f->duration_ms = -1;
+    int result = open_file(f);
+    if (result) {
+        velox_frames_close(f);
+        return result;
+    }
+    *out = f;
+    return VELOX_FRAMES_OK;
+}
+
+int64_t velox_frames_duration_ms(velox_frames *f) {
+    return f ? f->duration_ms : -1;
+}
+
+size_t velox_frames_keyframes(velox_frames *f, int64_t *ms, size_t capacity) {
+    if (!f || f->mode != MODE_TABLE)
+        return 0;
+    for (size_t i = 0; ms && i < f->key_count && i < capacity; i++)
+        ms[i] = f->keys[i].ms;
+    return f->key_count;
+}
+
+int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_picture *out) {
+    if (!f || !out)
+        return VELOX_FRAMES_FAILED;
+    memset(out, 0, sizeof(*out));
+    if (ms < 0)
+        ms = 0;
+    if (ms > INT64_MAX / 1000000)
+        ms = INT64_MAX / 1000000;
+    begin(f, exact ? EXACT_BYTES : KEY_BYTES);
+    if (interrupted(f))
+        return f->stop;
+    if (f->reopen) {
+        /* Fragment headers cut off half way cannot be read again in place. */
+        int result = open_demuxer(f);
+        if (!result) {
+            f->stream = video_stream(f->format);
+            if (!f->stream)
+                result = VELOX_FRAMES_FAILED;
+            else
+                select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_ALL);
+        }
+        if (result)
+            return failure(f, result);
+        f->reopen = 0;
+    }
+
+    int64_t time_ms = 0;
+    int result = VELOX_FRAMES_NO_PICTURE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int hardware = f->decoder && f->decoder->hw_device_ctx;
+        if (!f->decoder && (result = open_decoder(f)))
+            break;
+        result = fetch(f, ms, exact != 0, &time_ms);
+        if (!result) {
+            note_output(f, f->frame);
+            AVRational sar = av_guess_sample_aspect_ratio(f->format, f->stream, f->frame);
+            if (vf_convert(&f->converter, f->frame, f->stream->codecpar, sar, out))
+                result = VELOX_FRAMES_NO_PICTURE;
+        }
+        av_frame_unref(f->frame);
+        if (result != VELOX_FRAMES_NO_PICTURE || f->stop || !hardware || !recover_hardware(f))
+            break;
+    }
+    av_packet_unref(f->key);
+    av_packet_unref(f->packet);
+    /* Hardware that only works for some streams is rebuilt as software. */
+    if (f->hw_useless && f->decoder && f->decoder->hw_device_ctx)
+        avcodec_free_context(&f->decoder);
+
+    if (f->stop) {
+        if (f->fragmented)
+            f->reopen = 1;
+        result = f->stop;
+    }
+    if (result)
+        memset(out, 0, sizeof(*out));
+    else
+        out->time_ms = time_ms;
+    return result;
+}
+
+void velox_frames_close(velox_frames *f) {
+    if (!f)
+        return;
+    avcodec_free_context(&f->decoder);
+    close_demuxer(f);
+    av_packet_free(&f->packet);
+    av_packet_free(&f->key);
+    av_frame_free(&f->frame);
+    av_frame_free(&f->held);
+    vf_converter_free(&f->converter);
+    free(f->keys);
+    free(f);
+}
