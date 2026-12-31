@@ -97,6 +97,9 @@ jobs:
       - name: Format playback test
         if: matrix.slice == 'macos-arm64'
         timeout-minutes: 10
+        env:
+          # gpu-next crashes inside the virtual GPU driver of hosted runners.
+          FORMAT_VO: gpu
         run: |
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null 2>&1; then

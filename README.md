@@ -118,7 +118,9 @@ and libmp3lame), then opens, seeks and plays every one with libmpv. It draws
 into an offscreen layer and writes the sound to a file, and it fails on a wrong
 duration, a flat picture, silence or a logged error. Formats that `ffmpeg` cannot
 write (Indeo, Sorenson 3 and QDesign among them) have no sample. Set `KEEP_DIR`
-to keep the samples, the result table and a thumbnail of each.
+to keep the samples, the result table and a thumbnail of each. It uses
+`vo=gpu-next` like the player; CI sets `FORMAT_VO=gpu`, because `gpu-next`
+crashes inside the virtual GPU driver of hosted runners.
 
 `tests/apple/run-ios.sh --framework-dir dist/ios-arm64-simulator` compiles the
 smoke test and render test as arm64 simulator executables and runs them with

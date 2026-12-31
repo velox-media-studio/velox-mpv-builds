@@ -167,9 +167,10 @@ static void check_video(const char *path, const char *check, char *info, size_t 
     layer.device = MTLCreateSystemDefaultDevice();
     layer.frame = CGRectMake(0, 0, WIDTH, HEIGHT);
     layer.drawableSize = CGSizeMake(WIDTH, HEIGHT);
-    static const char *const options[][2] = {
+    const char *vo = getenv("FORMAT_VO");
+    const char *const options[][2] = {
         {"config", "no"}, {"terminal", "no"}, {"idle", "yes"},
-        {"vo", "gpu-next"}, {"gpu-api", "vulkan"}, {"gpu-context", "moltenvk"},
+        {"vo", vo ? vo : "gpu-next"}, {"gpu-api", "vulkan"}, {"gpu-context", "moltenvk"},
         {"hwdec", "videotoolbox"}, {"ao", "null"}, {"pause", "yes"},
         {"osd-level", "0"}, {"hr-seek", "yes"}, {"keep-open", "yes"},
     };
