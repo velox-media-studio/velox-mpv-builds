@@ -306,6 +306,8 @@ int main(int argc, char **argv)
     if (fallback_failed) {
         /* Each further attempt to open the font only takes more time. */
         check(false, "all", "no font fallback failed");
+        if (ppm_dir) /* keep a picture of what the viewer gets */
+            render(ctx, "PingFang SC", 400, "汉字测试字幕", "fallback-failed");
         printf("cjk subtitles: stopped after the first failure\n");
         return 1;
     }
