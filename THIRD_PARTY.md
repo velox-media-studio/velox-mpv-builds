@@ -10,7 +10,7 @@ mpv is built from the upstream source below plus the patches in `config/patches/
 | ffmpeg | 9.1 | LGPL-2.1-or-later | all | https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz |
 | libplacebo | 7.387.0 | LGPL-2.1-or-later | all | https://github.com/haasn/libplacebo.git |
 | libass | 0.17.5 | ISC | all | https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz |
-| freetype | 2.14.3 | FTL | all | https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz |
+| freetype | 2.15.0 | FTL | all | https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz |
 | harfbuzz | 15.2.0 | MIT-Modern-Variant | all | https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz |
 | fribidi | 1.0.18 | LGPL-2.1-or-later | all | https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz |
 | libunibreak | 8.0 | Zlib | all | https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz |

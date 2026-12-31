@@ -1,0 +1,16 @@
+What: When an avar segment map has two entries with the same fromCoord, use the first, as CoreText does. PingFang SC has (1.0, 0.2) and (1.0, 1.0); without this its Semibold instance is drawn far too heavy.
+Base: FreeType 2.15.0
+License: FTL (same as FreeType)
+Upstream: none, written for this repository
+
+--- a/src/truetype/ttgxvar.c
++++ b/src/truetype/ttgxvar.c
+@@ -2465,7 +2465,7 @@
+         {
+           for ( j = 1; j < (FT_UInt)av->pairCount; j++ )
+           {
+-            if ( normalized[i] < av->correspondence[j].fromCoord )
++            if ( normalized[i] <= av->correspondence[j].fromCoord )
+             {
+               FT_TRACE5(( "  %.5f\n", (double)normalized[i] / 65536 ));
+ 

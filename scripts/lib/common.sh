@@ -202,30 +202,58 @@ config_section_lines() {
   ' "$file"
 }
 
-# Apply config/patches/<name> to the fetched mpv tree, in the order given.
-# Applied patches are recorded in the tree, so a second run is a no-op. Sets
+# Apply config/patches/<name> to the fetched mpv tree, in the order given. Sets
 # DEP_MPV_EXTRA_KEY so that a changed patch list rebuilds mpv.
 apply_mpv_patches() {
-  local dir="${SRC_DIR}/mpv"
-  local stamp="${SRC_DIR}/mpv/.velox-patches"
-  local name file sum
+  local name
+  local -a files
+  files=()
   DEP_MPV_EXTRA_KEY="mpv-patches:"
   for name in "$@"; do
-    file="${CONFIG_DIR}/patches/${name}"
-    [ -f "$file" ] || die "mpv patch not found: ${file}"
+    files+=("${CONFIG_DIR}/patches/${name}")
+  done
+  apply_source_patches mpv "${files[@]}"
+  for name in "${files[@]}"; do
+    DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} $(sha256_file "$name")"
+  done
+}
+
+# Apply config/patches/<file> to the fetched tree of a source, in the order
+# given. Applied patches are recorded in the tree, so a second run is a no-op.
+# Usage: apply_source_patches <source name> <patch file>...
+apply_source_patches() {
+  local source="$1"
+  shift
+  local dir="${SRC_DIR}/${source}"
+  local stamp="${dir}/.velox-patches"
+  local file name sum
+  for file in "$@"; do
+    [ -f "$file" ] || die "patch not found: ${file}"
+    name="${file##*/}"
     sum="$(sha256_file "$file")"
-    DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} ${sum}"
     if [ -f "$stamp" ] && grep -Fqx "${name} ${sum}" "$stamp"; then
-      log_info "mpv patch: ${name} already applied"
+      log_info "patch: ${name} already applied"
       continue
     fi
     # Dry run first so a failing patch leaves the tree untouched.
     patch -p1 -N -f --dry-run -d "$dir" < "$file" >/dev/null \
-      || die "mpv patch ${name} does not apply; delete ${dir} and run scripts/fetch-sources.sh again"
-    patch -p1 -N -f -d "$dir" < "$file" >/dev/null || die "failed to apply mpv patch ${name}"
+      || die "patch ${name} does not apply; delete ${dir} and run scripts/fetch-sources.sh again"
+    patch -p1 -N -f -d "$dir" < "$file" >/dev/null || die "failed to apply patch ${name}"
     printf '%s %s\n' "$name" "$sum" >> "$stamp"
-    log_info "mpv patch: applied ${name}"
+    log_info "patch: applied ${name}"
   done
+}
+
+# Succeed if every patch recorded in a source tree is still the one in
+# config/patches, so that a changed patch leads to a fresh tree.
+source_patches_current() {
+  local stamp="${SRC_DIR}/$1/.velox-patches"
+  local name sum
+  [ -f "$stamp" ] || return 0
+  while read -r name sum; do
+    [ -f "${CONFIG_DIR}/patches/${name}" ] || return 1
+    [ "$(sha256_file "${CONFIG_DIR}/patches/${name}")" = "$sum" ] || return 1
+  done < "$stamp"
 }
 
 load_versions

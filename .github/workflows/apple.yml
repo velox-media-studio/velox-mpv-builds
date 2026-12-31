@@ -94,6 +94,9 @@ jobs:
       - name: Apple render test
         if: matrix.slice == 'macos-arm64'
         run: tests/apple/run.sh --framework-dir "dist/${{ matrix.slice }}" --lldb-on-fail
+      - name: Chinese subtitle test
+        if: matrix.slice == 'macos-arm64'
+        run: tests/apple/run-cjk.sh --framework-dir "dist/${{ matrix.slice }}"
       - name: Upload render crash reports
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

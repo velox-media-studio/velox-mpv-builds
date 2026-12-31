@@ -1,0 +1,29 @@
+What: FreeType HVF driver: Apply the named instance selected by the face index.
+Base: FreeType 2.15.0
+License: FTL (FreeType project license)
+Upstream: https://gitlab.freedesktop.org/freetype/freetype commit 601e60a47eeb8ba810bc5f612451e362aa7ea84b
+
+diff --git a/src/hvf/hvfobjs.c b/src/hvf/hvfobjs.c
+index 0ea9deba..325bb50d 100644
+--- a/src/hvf/hvfobjs.c
++++ b/src/hvf/hvfobjs.c
+@@ -431,6 +431,19 @@
+     if ( error )
+       goto Exit;
+ 
++    /* Apply the named instance selected by the face index, if any. */
++    {
++      FT_UInt  instance_index = (FT_UInt)typeface_index >> 16;
++
++
++      if ( instance_index && FT_HAS_MULTIPLE_MASTERS( face ) )
++      {
++        error = FT_Set_Named_Instance( face, instance_index );
++        if ( error )
++          goto Exit;
++      }
++    }
++
+     FT_TRACE2(( "hvf_face_init: HVF face initialized successfully\n" ));
+ 
+   Exit:

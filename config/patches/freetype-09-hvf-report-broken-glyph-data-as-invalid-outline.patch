@@ -1,0 +1,27 @@
+What: FreeType HVF driver: Report broken glyph data as `Invalid_Outline`.
+Base: FreeType 2.15.0
+License: FTL (FreeType project license)
+Upstream: https://gitlab.freedesktop.org/freetype/freetype commit aaf44b7978f03bae5c5ccf4c98726d2fd5e994ea
+
+diff --git a/src/hvf/hvfload.c b/src/hvf/hvfload.c
+index 3eec5f91..68bae79c 100644
+--- a/src/hvf/hvfload.c
++++ b/src/hvf/hvfload.c
+@@ -421,7 +421,7 @@
+         FT_TRACE1(( "hvf_slot_load_glyph:"
+                     " HVF_set_render_part failed (error %d)\n",
+                     hvf_result ));
+-        return FT_THROW( Invalid_Glyph_Index );
++        return FT_THROW( Invalid_Outline );
+       }
+ 
+       /* Set variation axis values for this glyph */
+@@ -446,7 +446,7 @@
+         FT_TRACE1(( "hvf_slot_load_glyph:"
+                     " HVF_render_current_part failed (%d)\n", hvf_result ));
+         return context.error ? context.error
+-                             : FT_THROW( Invalid_Glyph_Index );
++                             : FT_THROW( Invalid_Outline );
+       }
+     }
+     else
