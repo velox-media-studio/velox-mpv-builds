@@ -17,6 +17,7 @@ load_versions
 apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
+apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch
 
 for patch_file in "${CONFIG_DIR}"/patches/*.patch; do
   name="${patch_file##*/}"

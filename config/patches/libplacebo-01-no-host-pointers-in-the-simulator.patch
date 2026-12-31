@@ -1,0 +1,33 @@
+What: In the iOS simulator, do not report host pointers as importable, so uploads are copied. Metal there does not accept malloc'd memory and the app crashes in vkAllocateMemory.
+Base: libplacebo 7.387.0
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/vulkan/malloc.c b/src/vulkan/malloc.c
+index fc98a9a..956d2b7 100644
+--- a/src/vulkan/malloc.c
++++ b/src/vulkan/malloc.c
+@@ -20,6 +20,10 @@
+ #include "utils.h"
+ #include "pl_thread.h"
+ 
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
+ #ifdef PL_HAVE_UNIX
+ #include <errno.h>
+ #include <unistd.h>
+@@ -354,6 +358,12 @@ static bool buf_external_check(struct vk_ctx *vk, VkBufferUsageFlags usage,
+     if (!handle_type)
+         return true;
+ 
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++    // Metal in the simulator aborts the process when it wraps malloc'd memory
++    if (handle_type == PL_HANDLE_HOST_PTR)
++        return false;
++#endif
++
+     if (handle_type == PL_HANDLE_HOST_PTR && !vk->GetMemoryHostPointerPropertiesEXT)
+         return false;
+ 

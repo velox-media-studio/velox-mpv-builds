@@ -230,10 +230,14 @@ DEP_PLACEBO_OPENGL="disabled"
 
 # shellcheck source=scripts/lib/deps.sh
 . "${REPO_ROOT}/scripts/lib/deps.sh"
+# shellcheck source=scripts/lib/frames.sh
+. "${REPO_ROOT}/scripts/lib/frames.sh"
 
 apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch
+DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
+apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch
 
 _version_ge() {
   awk -v a="$1" -v b="$2" 'BEGIN {
@@ -432,8 +436,10 @@ package_libmpv() {
   chmod 755 "$fw_bin"
   if [ "$SLICE_OS" = "macos" ]; then
     cp "${SRC_DIR}/mpv/include/mpv/"*.h "${fw}/Versions/A/Headers/mpv/"
+    cp "${FRAMES_DIR}/velox_frames.h" "${fw}/Versions/A/Headers/"
   else
     cp "${SRC_DIR}/mpv/include/mpv/"*.h "${fw}/Headers/mpv/"
+    cp "${FRAMES_DIR}/velox_frames.h" "${fw}/Headers/"
   fi
 
   local modulemap
@@ -449,6 +455,7 @@ framework module Libmpv {
   header "mpv/render_d3d11.h"
   header "mpv/render_gl.h"
   header "mpv/stream_cb.h"
+  header "velox_frames.h"
   export *
 }
 MODULEMAP
@@ -547,19 +554,33 @@ PYDSYM
 
 check_exports() {
   local lib="$1"
-  local bad=""
+  local bad="" missing=""
   local count=0
-  local sym
+  local sym exported name
+  exported="$(xcrun dyld_info -exports "$lib" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print $2 }')"
   while IFS= read -r sym; do
     [ -n "$sym" ] || continue
     count=$((count + 1))
     case "$sym" in
       _mpv_*) ;;
-      *) bad="${bad}${sym}"$'\n' ;;
+      *)
+        case " ${FRAMES_FUNCTIONS} " in
+          *" ${sym#_} "*) ;;
+          *) bad="${bad}${sym}"$'\n' ;;
+        esac
+        ;;
     esac
-  done < <(xcrun dyld_info -exports "$lib" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print $2 }')
+  done <<< "$exported"
   if [ "$count" -eq 0 ]; then
     log_error "no exported symbols found in ${lib}"
+    return 1
+  fi
+  for name in $FRAMES_FUNCTIONS; do
+    # No pipe into grep -q: with pipefail its early exit can fail the writer.
+    grep -qx "_${name}" <<< "$exported" || missing="${missing} ${name}"
+  done
+  if [ -n "$missing" ]; then
+    log_error "missing exports in ${lib}:${missing}"
     return 1
   fi
   if [ -n "$bad" ]; then
@@ -567,7 +588,7 @@ check_exports() {
     printf '%s' "$bad" >&2
     return 1
   fi
-  log_info "check exports: OK (${count} symbols, all _mpv_*)"
+  log_info "check exports: OK (${count} symbols: _mpv_* and the velox_frames functions)"
 }
 
 check_dependencies() {
@@ -782,6 +803,7 @@ build_libass
 build_glslang
 build_libplacebo
 build_ffmpeg
+build_frames
 build_mpv
 if ! awk '/^build libmpv[^ ]*\.dylib:/{inblock=1} inblock{print} inblock && /^$/{exit}' "${DEP_BUILD_ROOT}/mpv/build.ninja" | grep -Fq -- "-exported_symbols_list"; then
   die "mpv build.ninja libmpv link rule does not include exported_symbols_list"
