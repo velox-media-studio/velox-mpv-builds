@@ -124,7 +124,8 @@ write (Indeo, Sorenson 3 and QDesign among them) have no sample. Set `KEEP_DIR`
 to keep the samples, the result table and a thumbnail of each. It draws
 with `vo=gpu-next` and VideoToolbox like the player. `FORMAT_VO=null` checks the
 decoded frames without the GPU. With `--simulator UDID` the same samples are
-played by the simulator slice.
+played by the simulator slice; `run-ios.sh` does that with `FORMAT_VO=null`,
+because drawing them crashes in the simulator GPU driver.
 
 `tests/apple/run-ios.sh --framework-dir dist/ios-arm64-simulator` compiles the
 smoke, subtitle, format and render tests as arm64 simulator executables and runs them with

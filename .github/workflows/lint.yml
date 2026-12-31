@@ -26,14 +26,18 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Install shellcheck if needed
+      - name: Install shellcheck
         run: |
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y shellcheck
-          fi
+          set -euo pipefail
+          version=0.11.0
+          archive="shellcheck-v${version}.linux.aarch64.tar.xz"
+          sha256="12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588"
+          curl -fsSL -o "/tmp/${archive}" "https://github.com/koalaman/shellcheck/releases/download/v${version}/${archive}"
+          echo "${sha256}  /tmp/${archive}" | sha256sum -c -
+          tar -xJf "/tmp/${archive}" -C /tmp
+          sudo install -m 0755 "/tmp/shellcheck-v${version}/shellcheck" /usr/local/bin/shellcheck
       - name: Shellcheck
-        run: shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh
+        run: /usr/local/bin/shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh
       - name: Check sources.lock and versions.env
         run: scripts/check-sources-lock.sh
       - name: Check THIRD_PARTY.md is current
