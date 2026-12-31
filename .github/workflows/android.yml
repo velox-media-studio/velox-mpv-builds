@@ -28,6 +28,7 @@ concurrency:
 
 jobs:
   build:
+    # The Android NDK and emulator have no Linux arm64 host tools.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -108,7 +109,7 @@ jobs:
 
   package:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

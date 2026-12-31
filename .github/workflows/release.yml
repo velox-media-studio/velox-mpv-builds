@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   validate:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -56,17 +56,10 @@ jobs:
           echo "tag=${expected}" >> "$GITHUB_OUTPUT"
           echo "version=${expected#v}" >> "$GITHUB_OUTPUT"
 
-  # Each Apple slice and Android ABI is a separate matrix job, so a single
-  # slice can be rerun (gh run rerun --job ID) while earlier successful slice
-  # artifacts are reused.
-  apple:
-    needs: validate
-    uses: ./.github/workflows/apple.yml
-    permissions:
-      contents: read
-    with:
-      concurrency-suffix: apple
-
+  # Each Android ABI is a separate matrix job, so a single one can be rerun
+  # (gh run rerun --job ID) while earlier successful artifacts are reused.
+  # The Apple frameworks are not built here: scripts/release-apple.sh builds
+  # them on a Mac, adds them to the draft release and publishes it.
   android:
     needs: validate
     uses: ./.github/workflows/android.yml
@@ -84,8 +77,8 @@ jobs:
       concurrency-suffix: lint
 
   release:
-    needs: [validate, apple, android, lint]
-    runs-on: ubuntu-24.04
+    needs: [validate, android, lint]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     permissions:
       contents: write
@@ -95,11 +88,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Download Apple distribution
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: libmpv-apple-dist
-          path: apple-dist
       - name: Download Android distribution
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -118,15 +106,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          cp apple-dist/Libmpv.xcframework.zip apple-dist/MoltenVK.xcframework.zip apple-dist/dSYMs.zip release-assets/
           cp android-dist/libmpv-android.zip android-dist/libmpv-android-symbols.zip release-assets/
           scripts/package-sources.sh --version "$VERSION" --out release-assets
           (
             cd release-assets
             sha256sum \
-              Libmpv.xcframework.zip \
-              MoltenVK.xcframework.zip \
-              dSYMs.zip \
               libmpv-android.zip \
               libmpv-android-symbols.zip \
               "velox-mpv-sources-${VERSION}.tar.zst" > SHA256SUMS
@@ -137,7 +121,7 @@ jobs:
         with:
           subject-checksums: release-assets/SHA256SUMS
           github-token: ${{ github.token }}
-      - name: Create or update GitHub Release
+      - name: Create or update the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.validate.outputs.tag }}
@@ -146,21 +130,17 @@ jobs:
           set -euo pipefail
           scripts/release-notes.sh "$TAG" > release-notes.md
           assets=(
-            release-assets/Libmpv.xcframework.zip
-            release-assets/MoltenVK.xcframework.zip
-            release-assets/dSYMs.zip
             release-assets/libmpv-android.zip
             release-assets/libmpv-android-symbols.zip
             "release-assets/velox-mpv-sources-${VERSION}.tar.zst"
             release-assets/SHA256SUMS
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            # Uploading again would drop the Apple entries from SHA256SUMS.
+            [ "$draft" = "true" ] || { echo "release ${TAG} is already published" >&2; exit 1; }
             gh release upload "$TAG" "${assets[@]}" --clobber
-            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --prerelease
-          elif git ls-remote --exit-code --tags origin "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "${assets[@]}" \
-              --verify-tag --title "$TAG" --notes-file release-notes.md --prerelease
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
           else
-            gh release create "$TAG" "${assets[@]}" \
-              --target "$GITHUB_SHA" --title "$TAG" --notes-file release-notes.md --prerelease
+            gh release create "$TAG" "${assets[@]}" --draft --prerelease \
+              --verify-tag --title "$TAG" --notes-file release-notes.md
           fi
