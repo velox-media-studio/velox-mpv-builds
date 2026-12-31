@@ -7,9 +7,17 @@
 protocol file http tcp
 muxer spdif
 encoder
-demuxer aac ac3 aiff ape asf ass av1 avi caf dts dtshd eac3 flac flv h264 hevc hls ivf m4v matroska microdvd mlp mov mp3 mpegps mpegts mpegvideo mpl2 obu ogg rm sami srt subviewer sup tak truehd tta vc1 vobsub vvc wav webvtt wv
+demuxer aac ac3 aiff ape asf ass av1 avi caf dts dtshd dv eac3 flac flv h264 hevc hls ivf m4v matroska microdvd mlp mov mp3 mpegps mpegts mpegvideo mpl2 mxf obu ogg rm sami srt subviewer sup tak truehd tta vc1 vobsub vvc wav webvtt wv
 decoder h264 hevc vvc av1 libdav1d vp8 vp9 mpeg1video mpeg2video mpeg4 msmpeg4v1 msmpeg4v2 msmpeg4v3 h263 h263p flv vp6 vp6a vp6f vc1 wmv1 wmv2 wmv3 rv10 rv20 rv30 rv40 theora mjpeg png prores ffv1
+# Older and professional codecs found in MOV and AVI files.
+decoder rawvideo v210 r210 huffyuv ffvhuff utvideo magicyuv lagarith
+decoder dvvideo dnxhd cfhd aic jpeg2000 tiff mjpegb
+decoder cinepak indeo2 indeo3 indeo4 indeo5 msvideo1 msrle qtrle rpza smc svq1 svq3 eightbps h261
+decoder zmbv cscd tscc tscc2 fraps
 decoder aac aac_latm ac3 eac3 truehd mlp dca flac alac mp1float mp2float mp3float opus vorbis wmav1 wmav2 wmapro wmalossless cook sipr ra_144 ra_288 atrac3 ape tta wavpack tak amrnb amrwb adpcm_ms adpcm_ima_wav pcm_alaw pcm_mulaw pcm_u8 pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_s32be pcm_f32le pcm_f64le pcm_bluray pcm_dvd
+decoder pcm_s8 pcm_s8_planar pcm_s16le_planar pcm_u16le pcm_u16be pcm_u24le pcm_u24be pcm_u32le pcm_u32be pcm_s64le pcm_s64be pcm_f16le pcm_f24le
+decoder adpcm_ima_qt adpcm_ima_dk3 adpcm_ima_dk4 adpcm_yamaha adpcm_swf
+decoder mace3 mace6 qdm2 qdmc qcelp gsm gsm_ms truespeech imc iac nellymoser speex wmavoice
 decoder ass ssa srt subrip text movtext webvtt pgssub dvdsub dvbsub xsub ccaption microdvd mpl2 sami subviewer
 parser all
 bsf all

@@ -646,6 +646,15 @@ build_mpv() {
   if [ -n "${DEP_MPV_EXTRA_KEY:-}" ]; then
     extra="${extra}"$'\n'"${DEP_MPV_EXTRA_KEY}"
   fi
+  # libmpv links the other dependencies statically, so it has to be linked again
+  # whenever one of them was rebuilt with different inputs.
+  local dep_stamp
+  for dep_stamp in "${DEP_BUILD_ROOT}/.stamps/"*; do
+    case "$dep_stamp" in
+      */mpv) ;;
+      *) [ -f "$dep_stamp" ] && extra="${extra}"$'\n'"$(cat "$dep_stamp")" ;;
+    esac
+  done
   local key
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \
