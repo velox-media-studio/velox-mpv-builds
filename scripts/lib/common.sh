@@ -202,4 +202,30 @@ config_section_lines() {
   ' "$file"
 }
 
+# Apply config/patches/<name> to the fetched mpv tree, in the order given.
+# Applied patches are recorded in the tree, so a second run is a no-op. Sets
+# DEP_MPV_EXTRA_KEY so that a changed patch list rebuilds mpv.
+apply_mpv_patches() {
+  local dir="${SRC_DIR}/mpv"
+  local stamp="${SRC_DIR}/mpv/.velox-patches"
+  local name file sum
+  DEP_MPV_EXTRA_KEY="mpv-patches:"
+  for name in "$@"; do
+    file="${CONFIG_DIR}/patches/${name}"
+    [ -f "$file" ] || die "mpv patch not found: ${file}"
+    sum="$(sha256_file "$file")"
+    DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} ${sum}"
+    if [ -f "$stamp" ] && grep -Fqx "${name} ${sum}" "$stamp"; then
+      log_info "mpv patch: ${name} already applied"
+      continue
+    fi
+    # Dry run first so a failing patch leaves the tree untouched.
+    patch -p1 -N -f --dry-run -d "$dir" < "$file" >/dev/null \
+      || die "mpv patch ${name} does not apply; delete ${dir} and run scripts/fetch-sources.sh again"
+    patch -p1 -N -f -d "$dir" < "$file" >/dev/null || die "failed to apply mpv patch ${name}"
+    printf '%s %s\n' "$name" "$sum" >> "$stamp"
+    log_info "mpv patch: applied ${name}"
+  done
+}
+
 load_versions

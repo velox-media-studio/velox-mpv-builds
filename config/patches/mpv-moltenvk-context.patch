@@ -1,0 +1,275 @@
+Add the moltenvk Vulkan GPU context: vo/vulkan renders into an externally
+owned CAMetalLayer passed through --wid.
+Based on mpv v0.42.0. License: LGPL-2.1-or-later.
+Author: seiko <seiko_des@outlook.com>
+Date: Tue, 29 Dec 2026 19:44:57 +0800
+Subject: vo/vulkan: add moltenvk context for external CAMetalLayers
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index dddff27..365ba92 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -3865,6 +3865,11 @@ Window
+     ``--hwdec=mediacodec`` for direct rendering using MediaCodec, or with
+     ``--vo=gpu --gpu-context=android`` (with or without ``--hwdec=mediacodec``).
+ 
++    On macOS/iOS with ``--gpu-context=moltenvk``, the ID is interpreted as a
++    pointer to a ``CAMetalLayer`` cast to ``intptr_t``. This is required for
++    that context. The application is responsible for the layer's ``frame`` and
++    ``contentsScale``; ``drawableSize`` is managed by MoltenVK.
++
+     .. note::
+ 
+         On win32, if desktop wallpaper transition occurs (e.g. setting desktop
+@@ -7327,6 +7332,13 @@ them.
+         Android/EGL. Requires ``--wid`` be set to an ``android.view.Surface``.
+     macvk
+         Vulkan on macOS with a metal surface through a translation layer (experimental)
++    moltenvk
++        Vulkan on macOS/iOS using MoltenVK with an external ``CAMetalLayer``
++        passed via ``--wid``. Initialization fails if no layer is provided. The
++        application must set the layer's ``frame`` and ``contentsScale`` and keep
++        them updated. HDR output uses ``--target-colorspace-hint``. MoltenVK
++        only enables ``wantsExtendedDynamicRangeContent`` on macOS, so on iOS
++        the application must enable it on the main thread for HDR output.
+ 
+     This is an object settings list option. See `List Options`_ for details.
+ 
+diff --git a/meson.build b/meson.build
+index b15f310..bc8b3f3 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1375,6 +1375,18 @@ if features['vulkan'] and features['x11']
+      sources += files('video/out/vulkan/context_xlib.c')
+ endif
+ 
++moltenvk = get_option('moltenvk').require(
++    darwin and features['vulkan'],
++    error_message: 'MoltenVK requires Darwin and Vulkan support!',
++)
++features += {'moltenvk': moltenvk.allowed()}
++if features['moltenvk']
++    moltenvk_dep = dependency('appleframeworks', modules: ['QuartzCore'],
++                              required: true)
++    dependencies += moltenvk_dep
++    sources += files('video/out/vulkan/context_moltenvk.m')
++endif
++
+ features += {'vk-khr-display': vulkan.type_name() == 'internal' or
+                                cc.has_function('vkCreateDisplayPlaneSurfaceKHR', prefix: '#include <vulkan/vulkan_core.h>',
+                                                dependencies: [vulkan])}
+diff --git a/meson.options b/meson.options
+index 3211082..d5a2f7d 100644
+--- a/meson.options
++++ b/meson.options
+@@ -80,6 +80,7 @@ option('gl-cocoa', type: 'feature', value: 'auto', description: 'OpenGL Cocoa ba
+ option('gl-dxinterop', type: 'feature', value: 'auto', description: 'OpenGL/DirectX Interop backend')
+ option('gl-win32', type: 'feature', value: 'auto', description: 'OpenGL Win32 backend')
+ option('gl-x11', type: 'feature', value: 'disabled', description: 'OpenGL X11/GLX (deprecated/legacy)')
++option('moltenvk', type: 'feature', value: 'auto', description: 'MoltenVK CAMetalLayer context')
+ option('sdl2-video', type: 'feature', value: 'disabled', description: 'SDL2 video output')
+ option('shaderc', type: 'feature', value: 'auto', description: 'libshaderc SPIR-V compiler')
+ option('sixel', type: 'feature', value:'auto', description: 'Sixel video output')
+diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
+index 60c0641..c705a98 100644
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -50,6 +50,7 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_xlib;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_android;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_display;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
++extern const struct ra_ctx_fns ra_ctx_vulkan_moltenvk;
+ 
+ /* Direct3D 11 */
+ extern const struct ra_ctx_fns ra_ctx_d3d11;
+@@ -96,6 +97,9 @@ static const struct ra_ctx_fns *const contexts[] = {
+ #if HAVE_COCOA && HAVE_SWIFT
+     &ra_ctx_vulkan_mac,
+ #endif
++#if HAVE_MOLTENVK
++    &ra_ctx_vulkan_moltenvk,
++#endif
+ #endif
+ 
+ // OpenGL contexts:
+diff --git a/video/out/vulkan/common.h b/video/out/vulkan/common.h
+index e75cb22..276dfd2 100644
+--- a/video/out/vulkan/common.h
++++ b/video/out/vulkan/common.h
+@@ -22,7 +22,7 @@
+ #if HAVE_WIN32_DESKTOP
+ #define VK_USE_PLATFORM_WIN32_KHR
+ #endif
+-#if HAVE_COCOA
++#if HAVE_COCOA || HAVE_MOLTENVK
+ #define VK_USE_PLATFORM_METAL_EXT
+ #endif
+ 
+diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_moltenvk.m
+new file mode 100644
+index 0000000..841438d
+--- /dev/null
++++ b/video/out/vulkan/context_moltenvk.m
+@@ -0,0 +1,162 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <math.h>
++
++#import <QuartzCore/QuartzCore.h>
++
++#include "video/out/gpu/context.h"
++#include "osdep/timer.h"
++
++#include "common.h"
++#include "context.h"
++#include "utils.h"
++
++struct priv {
++    struct mpvk_ctx vk;
++    CAMetalLayer *layer;
++};
++
++// Matches MoltenVK's mvkRoundHalfToEven(), used by mvkVkExtent2DFromCGSize().
++static int round_half_to_even(double val)
++{
++    return (int)(val - remainder(val, 1.0));
++}
++
++static bool get_layer_size(struct priv *p, int *width, int *height)
++{
++    CGSize size = p->layer.bounds.size;
++    double scale = p->layer.contentsScale;
++    int w = round_half_to_even(size.width * scale);
++    int h = round_half_to_even(size.height * scale);
++
++    if (w <= 0 || h <= 0)
++        return false;
++
++    *width = w;
++    *height = h;
++    return true;
++}
++
++static bool moltenvk_reconfig(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    int w, h;
++
++    if (get_layer_size(p, &w, &h))
++        ra_vk_ctx_resize(ctx, w, h);
++
++    return true;
++}
++
++static int moltenvk_control(struct ra_ctx *ctx, int *events, int request,
++                            void *arg)
++{
++    struct priv *p = ctx->priv;
++
++    if (request != VOCTRL_CHECK_EVENTS)
++        return VO_NOTIMPL;
++
++    int w, h;
++    if (get_layer_size(p, &w, &h) &&
++        (w != ctx->vo->dwidth || h != ctx->vo->dheight))
++    {
++        if (!ra_vk_ctx_resize(ctx, w, h))
++            return VO_ERROR;
++        *events |= VO_EVENT_RESIZE;
++    }
++
++    return VO_TRUE;
++}
++
++static void moltenvk_wait_events(struct ra_ctx *ctx, int64_t until_time_ns)
++{
++    int64_t deadline = mp_time_ns() + MP_TIME_MS_TO_NS(100);
++    vo_wait_default(ctx->vo, MPMIN(until_time_ns, deadline));
++}
++
++static void moltenvk_uninit(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++
++    ra_vk_ctx_uninit(ctx);
++    mpvk_uninit(&p->vk);
++
++    if (p->layer) {
++        [p->layer release];
++        p->layer = nil;
++    }
++}
++
++static bool moltenvk_init(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
++    struct mpvk_ctx *vk = &p->vk;
++    int msgl = ctx->opts.probing ? MSGL_V : MSGL_ERR;
++
++    if (ctx->vo->opts->WinID <= 0) {
++        MP_MSG(ctx, msgl, "Failed to initialize moltenvk context: no --wid "
++                          "CAMetalLayer provided.\n");
++        goto error;
++    }
++
++    id obj = (id)(void *)(intptr_t)ctx->vo->opts->WinID;
++    if (![obj isKindOfClass:[CAMetalLayer class]]) {
++        MP_MSG(ctx, msgl, "Failed to initialize moltenvk context: --wid is "
++                          "not a CAMetalLayer.\n");
++        goto error;
++    }
++
++    // mpv builds .m files without ARC, so keep an explicit strong reference.
++    p->layer = [(CAMetalLayer *)obj retain];
++
++    if (!mpvk_init(vk, ctx, VK_EXT_METAL_SURFACE_EXTENSION_NAME))
++        goto error;
++
++    VkMetalSurfaceCreateInfoEXT info = {
++        .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
++        .pLayer = p->layer,
++    };
++
++    struct ra_ctx_params params = {0};
++
++    VkInstance inst = vk->vkinst->instance;
++    VkResult res = vkCreateMetalSurfaceEXT(inst, &info, NULL, &vk->surface);
++    if (res != VK_SUCCESS) {
++        MP_MSG(ctx, msgl, "Failed creating Metal surface\n");
++        goto error;
++    }
++
++    if (!ra_vk_ctx_init(ctx, vk, params, VK_PRESENT_MODE_FIFO_KHR))
++        goto error;
++
++    return true;
++error:
++    moltenvk_uninit(ctx);
++    return false;
++}
++
++const struct ra_ctx_fns ra_ctx_vulkan_moltenvk = {
++    .type               = "vulkan",
++    .name               = "moltenvk",
++    .description        = "MoltenVK/Vulkan (CAMetalLayer)",
++    .reconfig           = moltenvk_reconfig,
++    .control            = moltenvk_control,
++    .wait_events        = moltenvk_wait_events,
++    .init               = moltenvk_init,
++    .uninit             = moltenvk_uninit,
++};

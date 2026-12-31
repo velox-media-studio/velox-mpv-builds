@@ -47,6 +47,7 @@ trap cleanup EXIT INT TERM
 {
   printf '# Third-party licenses\n\n'
   printf "Generated from \`sources.lock\` by \`scripts/gen-third-party.sh\`; do not edit by hand.\n\n"
+  printf "mpv is built from the upstream source below plus the patches in \`config/patches/\`.\n\n"
   printf '| Name | Version | License (SPDX) | Platform | Source |\n'
   printf '| --- | --- | --- | --- | --- |\n'
   # shellcheck disable=SC2034

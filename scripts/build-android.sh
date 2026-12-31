@@ -69,7 +69,7 @@ if [ "$(uname -s)" != "Linux" ]; then
   die "Android builds require a Linux host with the Linux NDK toolchain"
 fi
 
-require_cmd awk cmake df find grep head make meson patchelf pkg-config python3 sed strings tee wc
+require_cmd awk cmake df find grep head make meson patch patchelf pkg-config python3 sed strings tee wc
 require_free_space "$BUILD_DIR"
 
 NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
@@ -139,6 +139,8 @@ export PATH="${TOOLCHAIN}/bin:${PATH}"
 for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak dav1d glslang vulkan-headers fontconfig expat; do
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform android first)"
 done
+
+apply_mpv_patches mpv-moltenvk-context.patch
 
 ABI_BUILD_DIR="${BUILD_DIR}/android/${ABI}"
 DEP_PREFIX="${ABI_BUILD_DIR}/prefix"
