@@ -3,7 +3,7 @@ mpv	0.42.0	git	https://github.com/mpv-player/mpv.git	b0841e8c4d156b8403dc1876c4c
 ffmpeg	9.1	tarball	https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz	1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433	LGPL-2.1-or-later	all
 libplacebo	7.387.0	git	https://github.com/haasn/libplacebo.git	275f7dea27924cdd34ab2e6c20e448b6bc4fab65	LGPL-2.1-or-later	all
 libass	0.17.5	tarball	https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz	2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc	ISC	all
-freetype	2.14.3	tarball	https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz	36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f	FTL	all
+freetype	2.15.0	tarball	https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz	93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5	FTL	all
 harfbuzz	15.2.0	tarball	https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz	e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb	MIT-Modern-Variant	all
 fribidi	1.0.18	tarball	https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz	1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f	LGPL-2.1-or-later	all
 libunibreak	8.0	tarball	https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz	9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4	Zlib	all

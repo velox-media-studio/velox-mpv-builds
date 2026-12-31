@@ -1,0 +1,27 @@
+What: FreeType HVF driver: Require a memory-based stream.
+Base: FreeType 2.15.0
+License: FTL (FreeType project license)
+Upstream: https://gitlab.freedesktop.org/freetype/freetype commit d07f8b2b5553473310eefe626cb3e1aede922526
+
+diff --git a/src/hvf/hvfobjs.c b/src/hvf/hvfobjs.c
+index 7d536795..0ea9deba 100644
+--- a/src/hvf/hvfobjs.c
++++ b/src/hvf/hvfobjs.c
+@@ -392,6 +392,17 @@
+       goto Exit;
+     }
+ 
++    /* Require a memory-based stream; with a read-based stream,  */
++    /* `FT_FRAME_EXTRACT` would copy the entire 'hvgl' table for */
++    /* every face.                                               */
++    if ( stream->read )
++    {
++      FT_TRACE1(( "hvf_face_init:"
++                  " HVF fonts require a memory-based stream\n" ));
++      error = FT_THROW( Unknown_File_Format );
++      goto Exit;
++    }
++
+     /* Mark face as scalable. */
+     face->face_flags |= FT_FACE_FLAG_SCALABLE;
+ 

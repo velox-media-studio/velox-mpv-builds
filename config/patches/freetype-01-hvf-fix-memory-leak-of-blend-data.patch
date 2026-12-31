@@ -1,0 +1,34 @@
+What: FreeType HVF driver: Fix memory leak of blend data.
+Base: FreeType 2.15.0
+License: FTL (FreeType project license)
+Upstream: https://gitlab.freedesktop.org/freetype/freetype commit a73c8709c85034a1030fad42181dc32b9f3df406
+
+diff --git a/src/hvf/hvfobjs.c b/src/hvf/hvfobjs.c
+index 96536b8e..61a18e6c 100644
+--- a/src/hvf/hvfobjs.c
++++ b/src/hvf/hvfobjs.c
+@@ -23,6 +23,10 @@
+ #include <freetype/tttags.h>
+ #include <freetype/ftmm.h>
+ 
++#ifdef TT_CONFIG_OPTION_GX_VAR_SUPPORT
++#include <freetype/internal/services/svmm.h>
++#endif
++
+ #include "hvfobjs.h"
+ #include "hvferror.h"
+ 
+@@ -484,6 +488,13 @@
+     /* Clean up SFNT (this will clean up the TT_Face base class). */
+     if ( sfnt )
+       sfnt->done_face( tt_face );
++
++#ifdef TT_CONFIG_OPTION_GX_VAR_SUPPORT
++    /* Release `face->blend`, allocated by the TrueType MM service; */
++    /* `sfnt_done_face` does not free it.                            */
++    if ( tt_face->mm )
++      ( (FT_Service_MultiMasters)tt_face->mm )->done_blend( face );
++#endif
+   }
+ 
+ #else /* !FT_CONFIG_OPTION_HVF */

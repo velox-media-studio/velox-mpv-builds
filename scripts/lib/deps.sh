@@ -176,6 +176,11 @@ _dep_key() {
       cat "$marker"
       printf '\n'
     fi
+    if [ -f "${SRC_DIR}/${srcname}/.velox-patches" ]; then
+      printf 'patches='
+      cat "${SRC_DIR}/${srcname}/.velox-patches"
+      printf '\n'
+    fi
     if [ -n "${DEP_MESON_CROSS:-}" ] && [ -f "$DEP_MESON_CROSS" ]; then
       printf 'cross='
       cat "$DEP_MESON_CROSS" | _dep_sha256_stdin
@@ -313,7 +318,16 @@ build_freetype() {
   _dep_export_env
   local -a opts
   opts=(-Dbrotli=disabled -Dbzip2=disabled -Dpng=disabled -Dharfbuzz=disabled
-        -Dtests=disabled -Dzlib=disabled)
+        -Dtests=disabled -Dzlib=disabled -Dmmap=enabled)
+  # Apple's system fonts such as PingFang store outlines in the 'hvgl' table,
+  # which FreeType reads through the system's libhvf.
+  if [ "${DEP_PLATFORM}" = "apple" ]; then
+    # libhvf is a system library with no static form, which the iOS cross
+    # file's prefer_static would ask for.
+    opts+=(-Dhvf=enabled -Dprefer_static=false)
+  else
+    opts+=(-Dhvf=disabled)
+  fi
   local extra
   extra="$(_dep_join_args "${opts[@]}")"
   local key
@@ -643,18 +657,15 @@ build_mpv() {
   mpv_objc_link_args=(${DEP_MPV_OBJC_LINK_ARGS[@]+"${DEP_MPV_OBJC_LINK_ARGS[@]}"})
   local extra
   extra="$(_dep_join_args "${opts[@]}" "${sections[*]}" "$(sha256_file "${CONFIG_DIR}/mpv-options.txt")" "$(_dep_join_args "${mpv_link_args[@]+"${mpv_link_args[@]}"}")" "$(_dep_join_args "${mpv_objc_link_args[@]+"${mpv_objc_link_args[@]}"}")")"
+  # mpv links these statically, so a rebuilt one has to relink libmpv.
+  local lib
+  for lib in "${DEP_PREFIX}"/lib/*.a; do
+    [ -f "$lib" ] || continue
+    extra="${extra}"$'\n'"${lib##*/} $(sha256_file "$lib")"
+  done
   if [ -n "${DEP_MPV_EXTRA_KEY:-}" ]; then
     extra="${extra}"$'\n'"${DEP_MPV_EXTRA_KEY}"
   fi
-  # libmpv links the other dependencies statically, so it has to be linked again
-  # whenever one of them was rebuilt with different inputs.
-  local dep_stamp
-  for dep_stamp in "${DEP_BUILD_ROOT}/.stamps/"*; do
-    case "$dep_stamp" in
-      */mpv) ;;
-      *) [ -f "$dep_stamp" ] && extra="${extra}"$'\n'"$(cat "$dep_stamp")" ;;
-    esac
-  done
   local key
   key="$(_dep_key "$name" "$name" "$extra")"
   if _dep_is_current "$name" "$key" \

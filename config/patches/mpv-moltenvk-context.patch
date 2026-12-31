@@ -1,7 +1,7 @@
 Add the moltenvk Vulkan GPU context: vo/vulkan renders into an externally
 owned CAMetalLayer passed through --wid.
 Based on mpv v0.42.0. License: LGPL-2.1-or-later.
-Author: seiko <seiko_des@outlook.com>
+Author: seiko
 Date: Tue, 29 Dec 2026 19:44:57 +0800
 Subject: vo/vulkan: add moltenvk context for external CAMetalLayers
 

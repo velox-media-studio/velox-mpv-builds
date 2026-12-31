@@ -1,0 +1,53 @@
+What: Take the weight of a variable font named instance from its wght axis instead of the OS/2 table, which is the same for every instance.
+Base: libass 0.17.5
+License: ISC (same as libass)
+Upstream: none, written for this repository
+
+diff --git a/libass/ass_font.c b/libass/ass_font.c
+index 02ee379..786dea7 100644
+--- a/libass/ass_font.c
++++ b/libass/ass_font.c
+@@ -567,11 +567,43 @@ bool ass_face_is_postscript(FT_Face face)
+     return !FT_Get_PS_Font_Info(face, &postscript_info);
+ }
+ 
++/**
++ * \brief Weight of a named instance from its wght axis, or 0.
++ * The OS/2 table describes only the default instance.
++ **/
++static int instance_weight(FT_Face face)
++{
++    if (!(face->face_index >> 16) || !FT_HAS_MULTIPLE_MASTERS(face))
++        return 0;
++
++    FT_MM_Var *mm;
++    if (FT_Get_MM_Var(face, &mm))
++        return 0;
++
++    int weight = 0;
++    FT_Fixed *coords = calloc(mm->num_axis, sizeof(*coords));
++    if (coords && !FT_Get_Var_Design_Coordinates(face, mm->num_axis, coords)) {
++        for (FT_UInt i = 0; i < mm->num_axis; i++) {
++            if (mm->axis[i].tag == FT_MAKE_TAG('w', 'g', 'h', 't'))
++                weight = coords[i] >> 16;
++        }
++    }
++    free(coords);
++    FT_Done_MM_Var(face->glyph->library, mm);
++
++    // Some fonts use their own scale on this axis.
++    return weight >= 100 && weight <= 1000 ? weight : 0;
++}
++
+ /**
+  * \brief Get face weight
+  **/
+ int ass_face_get_weight(FT_Face face)
+ {
++    int weight = instance_weight(face);
++    if (weight)
++        return weight;
++
+     TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+     FT_UShort os2Weight = os2 ? os2->usWeightClass : 0;
+     switch (os2Weight) {
