@@ -1,0 +1,31 @@
+What: Give each variable font named instance its own full name (family and style), so a request by full name does not match every weight.
+Base: libass 0.17.5
+License: ISC (same as libass)
+Upstream: none, written for this repository
+
+diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
+index 20a6d36..3143fa9 100644
+--- a/libass/ass_fontselect.c
++++ b/libass/ass_fontselect.c
+@@ -295,6 +295,21 @@ get_font_info(FT_Library lib, FT_Face face, const char *fallback_family_name,
+ 
+     }
+ 
++    // The name table describes the default instance only. Build the full name
++    // of another instance from its style, or every weight would share one name.
++    if ((face->face_index >> 16) && face->style_name && face->family_name) {
++        for (i = 0; i < num_fullname; i++)
++            free(fullnames[i]);
++        num_fullname = 0;
++        size_t len = strlen(face->family_name) + strlen(face->style_name) + 2;
++        fullnames[0] = malloc(len);
++        if (fullnames[0] == NULL)
++            goto error;
++        snprintf(fullnames[0], len, "%s %s", face->family_name,
++                 face->style_name);
++        num_fullname = 1;
++    }
++
+     // check if we got a valid family - if not, use
+     // whatever the font provider or FreeType gives us
+     if (num_family == 0 && (fallback_family_name || face->family_name)) {

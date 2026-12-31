@@ -1,0 +1,84 @@
+What: Find variable font named instances by PostScript name and keep the face index that was found, so each face asked for is the one opened (PingFang weights are named instances).
+Base: libass 0.17.5
+License: ISC (same as libass)
+Upstream: none, written for this repository
+
+diff --git a/libass/ass_font.c b/libass/ass_font.c
+index aa12ca1..02ee379 100644
+--- a/libass/ass_font.c
++++ b/libass/ass_font.c
+@@ -25,6 +25,7 @@
+ #include FT_SYNTHESIS_H
+ #include FT_GLYPH_H
+ #include FT_TRUETYPE_TABLES_H
++#include FT_MULTIPLE_MASTERS_H
+ #include FT_OUTLINE_H
+ #include FT_TRUETYPE_IDS_H
+ #include FT_TYPE1_TABLES_H
+@@ -348,11 +349,16 @@ FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
+ 
+             // If there is only one face, don't bother checking the name.
+             // The font might not even *have* a valid PostScript name.
+-            if (!i && face->num_faces == 1)
++            // A variable font still has to be searched for named instances.
++            long instances = face->style_flags >> 16;
++            bool only_face = !i && face->num_faces == 1;
++            if (only_face && !instances)
+                 return face;
+ 
+             // Otherwise, we really need a name to search for.
+             if (!postscript_name) {
++                if (only_face)
++                    return face;
+                 FT_Done_Face(face);
+                 return NULL;
+             }
+@@ -361,6 +367,34 @@ FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
+             if (face_psname != NULL &&
+                 strcmp(face_psname, postscript_name) == 0)
+                 return face;
++
++            // Named instances of a variable font have their own names.
++            for (long j = 1; j <= instances; j++) {
++                if (FT_Set_Named_Instance(face, j))
++                    continue;
++                face_psname = FT_Get_Postscript_Name(face);
++                if (face_psname != NULL &&
++                    strcmp(face_psname, postscript_name) == 0) {
++                    // Open again so that all of the face matches the instance.
++                    FT_Done_Face(face);
++                    error = FT_New_Face(ftlib, path, i | (j << 16), &face);
++                    if (error) {
++                        ass_msg(lib, MSGL_WARN, "Error opening font: '%s', %d",
++                                path, i);
++                        return NULL;
++                    }
++                    return face;
++                }
++            }
++
++            if (only_face) {
++                // Keep the old behaviour: the only face matches any name.
++                if (FT_Set_Named_Instance(face, 0)) {
++                    FT_Done_Face(face);
++                    return NULL;
++                }
++                return face;
++            }
+         }
+ 
+         FT_Done_Face(face);
+diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
+index 2303876..20a6d36 100644
+--- a/libass/ass_fontselect.c
++++ b/libass/ass_fontselect.c
+@@ -411,6 +411,9 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
+         }
+         if (!face)
+             goto error;
++        // Keep the index found by name, so that the file is searched once.
++        if (path && index < 0)
++            index = face->face_index;
+         if (!get_font_info(selector->ftlibrary, face, meta->extended_family,
+                            &implicit_meta)) {
+             FT_Done_Face(face);

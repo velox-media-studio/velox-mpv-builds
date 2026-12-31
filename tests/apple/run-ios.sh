@@ -141,6 +141,9 @@ for runtime_version in $RUNTIMES; do
 
   SHOT_DIR="${SCREENSHOT_DIR}/ios-${runtime_version}"
   mkdir -p "$SHOT_DIR"
+  "${REPO_ROOT}/tests/apple/run-cjk.sh" --framework-dir "$FRAMEWORK_DIR" \
+    --simulator "$DEVICE_UDID" 2>&1 | tee -a "$LOG"
+
   echo "render: $(date '+%H:%M:%S')"
   render_start=$SECONDS
   xcrun simctl spawn "$DEVICE_UDID" "$RENDER_BIN" \

@@ -122,7 +122,7 @@ source_is_current() {
   [ -d "${SRC_DIR}/${name}" ] && [ -f "$marker" ] || return 1
   expected="$(printf '%s\t%s\t%s' "$version" "$type" "$revision")"
   actual="$(cat "$marker" 2>/dev/null || true)"
-  [ "$actual" = "$expected" ]
+  [ "$actual" = "$expected" ] && source_patches_current "$name"
 }
 
 download_archive() {

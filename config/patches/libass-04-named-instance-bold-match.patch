@@ -1,0 +1,57 @@
+What: When choosing between named instances of a variable font, do not rank a lighter one higher because it could be emboldened.
+Base: libass 0.17.5
+License: ISC (same as libass)
+Upstream: none, written for this repository
+
+diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
+index 3143fa9..b3dedbc 100644
+--- a/libass/ass_fontselect.c
++++ b/libass/ass_fontselect.c
+@@ -62,6 +62,7 @@ struct font_info {
+ 
+     FT_Long style_flags;
+     int weight;           // TrueType scale, 100-900
++    bool is_instance;     // named instance of a variable font
+ 
+     // how to access this face
+     char *path;            // absolute path
+@@ -326,6 +327,7 @@ get_font_info(FT_Library lib, FT_Face face, const char *fallback_family_name,
+ 
+     // calculate sensible weight
+     info->weight = ass_face_get_weight(face);
++    info->is_instance = face->face_index >> 16;
+     info->style_flags = ass_face_get_style_flags(face);
+ 
+     info->postscript_name = (char *)FT_Get_Postscript_Name(face);
+@@ -480,6 +482,7 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
+ 
+     info->style_flags   = meta->style_flags;
+     info->weight        = meta->weight;
++    info->is_instance   = meta->is_instance;
+     info->n_fullname    = meta->n_fullname;
+     info->n_family      = meta->n_family;
+     info->is_postscript = meta->is_postscript;
+@@ -680,7 +683,10 @@ static unsigned font_attributes_similarity(ASS_FontInfo *a, ASS_FontInfo *req)
+     int a_weight = a->weight;
+ 
+     // Offset effective weight for faux-bold (only if font isn't flagged as bold)
+-    if ((req->weight > a->weight + 150) && !(a->style_flags & FT_STYLE_FLAG_BOLD))
++    // Not for named instances: the family then has its real heavier weights,
++    // and an emboldened Medium must not win over the Semibold instance.
++    if ((req->weight > a->weight + 150) && !(a->style_flags & FT_STYLE_FLAG_BOLD)
++        && !a->is_instance)
+         a_weight += 120;
+ 
+     // Assign score for weight mismatch
+diff --git a/libass/ass_fontselect.h b/libass/ass_fontselect.h
+index 9cd8cfe..ce3bae4 100644
+--- a/libass/ass_fontselect.h
++++ b/libass/ass_fontselect.h
+@@ -214,6 +214,7 @@ struct ass_font_provider_meta_data {
+      * Unused if the font provider has a check_postscript function.
+      */
+     bool is_postscript;
++    bool is_instance;    // named instance of a variable font
+ };
+ 
+ struct ass_font_stream {

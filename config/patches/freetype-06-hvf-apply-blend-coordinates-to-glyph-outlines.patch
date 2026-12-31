@@ -1,0 +1,18 @@
+What: FreeType HVF driver: Apply blend coordinates to glyph outlines.
+Base: FreeType 2.15.0
+License: FTL (FreeType project license)
+Upstream: https://gitlab.freedesktop.org/freetype/freetype commit b47008cef52f56ca29a92441e06670397d28e346
+
+diff --git a/src/hvf/hvfdrv.c b/src/hvf/hvfdrv.c
+index 347714d5..362193d6 100644
+--- a/src/hvf/hvfdrv.c
++++ b/src/hvf/hvfdrv.c
+@@ -241,7 +241,7 @@
+       return FT_Err_Ok;
+     
+     /* If successful, refresh our cached HVF coordinates. */
+-    if ( !error )
++    if ( !error || error == -2 )
+     {
+       FT_Error  refresh_error = hvf_refresh_axis_coordinates( hvf_face );
+ 

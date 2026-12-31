@@ -176,6 +176,11 @@ _dep_key() {
       cat "$marker"
       printf '\n'
     fi
+    if [ -f "${SRC_DIR}/${srcname}/.velox-patches" ]; then
+      printf 'patches='
+      cat "${SRC_DIR}/${srcname}/.velox-patches"
+      printf '\n'
+    fi
     if [ -n "${DEP_MESON_CROSS:-}" ] && [ -f "$DEP_MESON_CROSS" ]; then
       printf 'cross='
       cat "$DEP_MESON_CROSS" | _dep_sha256_stdin
@@ -313,7 +318,16 @@ build_freetype() {
   _dep_export_env
   local -a opts
   opts=(-Dbrotli=disabled -Dbzip2=disabled -Dpng=disabled -Dharfbuzz=disabled
-        -Dtests=disabled -Dzlib=disabled)
+        -Dtests=disabled -Dzlib=disabled -Dmmap=enabled)
+  # Apple's system fonts such as PingFang store outlines in the 'hvgl' table,
+  # which FreeType reads through the system's libhvf.
+  if [ "${DEP_PLATFORM}" = "apple" ]; then
+    # libhvf is a system library with no static form, which the iOS cross
+    # file's prefer_static would ask for.
+    opts+=(-Dhvf=enabled -Dprefer_static=false)
+  else
+    opts+=(-Dhvf=disabled)
+  fi
   local extra
   extra="$(_dep_join_args "${opts[@]}")"
   local key

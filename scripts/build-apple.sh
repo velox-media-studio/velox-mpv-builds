@@ -221,7 +221,7 @@ if [ "$SLICE_OS" = "ios" ]; then
   )
 fi
 DEP_MPV_SECTIONS=("${SLICE_MPV_SECTIONS[@]}")
-DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." "-Wl,-weak-lhvf" -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
 if [ "$SLICE_OS" = "ios" ]; then
   DEP_MPV_LINK_ARGS+=(-framework AVFoundation)
 fi
@@ -244,6 +244,8 @@ apply_mpv_patch() {
   DEP_MPV_EXTRA_KEY="mpv-patch:$(sha256_file "$patch_file")"
 }
 apply_mpv_patch
+apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
+apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
 
 _version_ge() {
   awk -v a="$1" -v b="$2" 'BEGIN {
@@ -640,6 +642,25 @@ check_ios_disabled_features() {
   log_info "check iOS-disabled APIs: OK (no subprocess/libproc/AppKit/CoreAudio HAL imports)"
 }
 
+# libhvf is missing before macOS 15.4 and iOS 18.4. A strong reference would
+# stop the app from starting there.
+check_weak_hvf() {
+  local lib="$1"
+  local commands symbols strong
+  commands="$(otool -L "$lib")" || return 1
+  if ! printf '%s\n' "$commands" | grep -q '/usr/lib/libhvf\.dylib .*, weak)'; then
+    log_error "${lib} does not link libhvf weakly"
+    return 1
+  fi
+  symbols="$(xcrun nm -m -u "$lib")" || return 1
+  strong="$(printf '%s\n' "$symbols" | grep 'from libhvf' | grep -cv 'weak external' || true)"
+  if [ "$strong" -ne 0 ]; then
+    log_error "${lib} has ${strong} strong references to libhvf"
+    return 1
+  fi
+  log_info "check libhvf: OK (weak library and weak symbols)"
+}
+
 check_arch_and_minos() {
   local lib="$1"
   local archs minos platform mvk_lib mvk_archs mvk_minos mvk_platform
@@ -798,7 +819,7 @@ if [ "$SLICE_OS" = "ios" ]; then
 fi
 log_info "verifying ${LIBMPV_BIN}"
 failures=0
-for check in check_exports check_dependencies check_ios_disabled_features check_arch_and_minos check_no_build_paths check_license check_libmpv_stripped check_moltenvk_stripped; do
+for check in check_exports check_dependencies check_weak_hvf check_ios_disabled_features check_arch_and_minos check_no_build_paths check_license check_libmpv_stripped check_moltenvk_stripped; do
   if ! "$check" "$LIBMPV_BIN"; then
     failures=$((failures + 1))
   fi
