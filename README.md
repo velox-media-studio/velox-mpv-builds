@@ -24,6 +24,12 @@ for example `v0.42.0-velox.1` (mpv 0.42.0).
 | `velox-mpv-sources-<version>.tar.zst` | Corresponding source: every locked dependency archive (or git tree), the patches, config, scripts, license and lock files | Any | — |
 | `SHA256SUMS` | SHA-256 checksums of the six files above | — | — |
 
+Both Apple libraries are stripped of debug and local symbols; exported symbols
+are unchanged. Symbols for `Libmpv` are in `dSYMs.zip`. The official MoltenVK
+release has no dSYM, so `dSYMs.zip` has none for it. To read MoltenVK frames in
+a crash report, look up the addresses in the `MoltenVK` binary from the official
+release of the same version (same UUID, local symbols included).
+
 Check the downloads against `SHA256SUMS`, run in the folder that holds them:
 
 ```sh
@@ -67,8 +73,9 @@ AVFoundation audio, the `fork`/`exec` subprocess feature (the mpv build option
 removes the subprocess code entirely rather than using a stub) and the `libproc`
 process APIs, which are unavailable or forbidden on iOS. Each slice stages
 `Libmpv.framework`, `MoltenVK.framework` (cropped to the arm64 slice from the
-official `MoltenVK-all.tar`) and a separate `dSYMs/Libmpv.framework.dSYM`. It
-verifies exported symbols, dynamic dependencies, architecture,
+official `MoltenVK-all.tar`) and a separate `dSYMs/Libmpv.framework.dSYM`. Both
+libraries are stripped with `strip -S -x` before signing. It verifies that no
+local symbols remain and that stripping changed no export, plus exported symbols, dynamic dependencies, architecture,
 platform/LoadCommand minimum OS, forbidden iOS imports, build-machine paths and
 the LGPL license gate. The iOS device slice is verified statically only.
 
