@@ -71,8 +71,8 @@ Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 
 The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
-`mpv-moltenvk-context.patch` (Apple and Android) and `mpv-no-subprocess.patch`
-(Apple only).
+`mpv-moltenvk-context.patch` (Apple and Android), then `mpv-no-subprocess.patch`
+and `mpv-utils-mac-without-cocoa.patch` (Apple only).
 
 Apple builds use MoltenVK (`gpu-context=moltenvk` with a `CAMetalLayer`),
 VideoToolbox hardware decode and the LGPL configuration. The iOS build uses
@@ -126,6 +126,11 @@ with `vo=gpu-next` and VideoToolbox like the player. `FORMAT_VO=null` checks the
 decoded frames without the GPU. With `--simulator UDID` the same samples are
 played by the simulator slice; `run-ios.sh` does that with `FORMAT_VO=null`,
 because drawing them crashes in the simulator GPU driver.
+
+`tests/apple/run-audio-devices.sh --framework-dir dist/macos-arm64` reads the
+audio device list and opens a device that does not exist, without making sound.
+The Apple build also fails if the library has a symbol that none of its linked
+libraries provides.
 
 `tests/apple/run-ios.sh --framework-dir dist/ios-arm64-simulator` compiles the
 smoke, subtitle, format and render tests as arm64 simulator executables and runs them with

@@ -1,0 +1,19 @@
+What: Build osdep/utils-mac.c for the CoreAudio and AVFoundation outputs when cocoa is off. Without it cfstr_from_cstr and cfstr_get_cstr are missing and reading audio device names crashes.
+Base: mpv 0.42.0
+License: LGPL-2.1-or-later (same as mpv)
+Upstream: none, written for this repository
+
+--- a/meson.build
++++ b/meson.build
+@@ -886,6 +886,11 @@
+                      'audio/out/ao_coreaudio_utils.c')
+ endif
+ 
++# These two use the CFString helpers, which are otherwise only built with cocoa.
++if (features['coreaudio'] or features['avfoundation']) and not features['cocoa']
++    sources += files('osdep/utils-mac.c')
++endif
++
+ if features['avfoundation']
+     sources += files('audio/out/ao_coreaudio_properties.c')
+ endif
