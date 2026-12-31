@@ -1,5 +1,5 @@
 # name	version	type	url	revision_or_sha256	spdx_license	platform
-mpv	0.42.0	git	https://github.com/velox-media-studio/mpv.git	cb40c35e96234e7ee23591a7a886e80795797d2d	LGPL-2.1-or-later	all
+mpv	0.42.0	git	https://github.com/mpv-player/mpv.git	b0841e8c4d156b8403dc1876c4cbd9011eb583f3	LGPL-2.1-or-later	all
 ffmpeg	9.1	tarball	https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz	1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433	LGPL-2.1-or-later	all
 libplacebo	7.387.0	git	https://github.com/haasn/libplacebo.git	275f7dea27924cdd34ab2e6c20e448b6bc4fab65	LGPL-2.1-or-later	all
 libass	0.17.5	tarball	https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz	2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc	ISC	all

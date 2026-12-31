@@ -231,19 +231,7 @@ DEP_PLACEBO_OPENGL="disabled"
 # shellcheck source=scripts/lib/deps.sh
 . "${REPO_ROOT}/scripts/lib/deps.sh"
 
-apply_mpv_patch() {
-  local dir="${SRC_DIR}/mpv"
-  local patch_file="${CONFIG_DIR}/patches/mpv-no-subprocess.patch"
-  [ -f "$patch_file" ] || die "mpv patch not found: ${patch_file}"
-  if grep -Fq "subprocess_enabled = false" "${dir}/meson.build"; then
-    log_info "mpv patch: already applied"
-  else
-    patch -p1 -d "$dir" < "$patch_file" >/dev/null || die "failed to apply ${patch_file}"
-    log_info "mpv patch: applied no-subprocess Meson option"
-  fi
-  DEP_MPV_EXTRA_KEY="mpv-patch:$(sha256_file "$patch_file")"
-}
-apply_mpv_patch
+apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch
 
 _version_ge() {
   awk -v a="$1" -v b="$2" 'BEGIN {

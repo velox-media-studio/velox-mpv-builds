@@ -66,6 +66,11 @@ CI installs `meson`, `ninja`, `pkg-config` and `cmake` with Homebrew on its
 Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 `IOS_MIN_VERSION`).
 
+The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
+patches from `config/patches/`, applied by the build scripts in this order:
+`mpv-moltenvk-context.patch` (Apple and Android) and `mpv-no-subprocess.patch`
+(Apple only).
+
 Apple builds use MoltenVK (`gpu-context=moltenvk` with a `CAMetalLayer`),
 VideoToolbox hardware decode and the LGPL configuration. The iOS build uses
 `audiounit` for audio. It turns off AppKit (`cocoa`), the CoreAudio HAL,
