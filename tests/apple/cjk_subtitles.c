@@ -342,9 +342,14 @@ int main(int argc, char **argv)
                   font, "Regular and Medium are selected");
             /* Static PingFang files leave Bold to libass, which may embolden
              * Medium. The system's 'hvgl' file must give the Semibold. */
-            if (variable_pingfang)
+            if (variable_pingfang) {
                 check(strstr(selected_names, "PingFangSC-Semibold") != NULL,
                       font, "Bold is the Semibold instance");
+                /* Semibold has about 1.1 times the ink of Medium; an
+                 * emboldened or wrongly mapped instance has far more. */
+                check(bold.ink * 100 < medium.ink * 130, font,
+                      "Bold is not much heavier than Medium");
+            }
         }
         if (ppm_dir) {
             /* Proportional glyphs, to compare widths with the system's. */
