@@ -73,12 +73,12 @@ AVFoundation audio, the `fork`/`exec` subprocess feature (the mpv build option
 removes the subprocess code entirely rather than using a stub) and the `libproc`
 process APIs, which are unavailable or forbidden on iOS. Each slice stages
 `Libmpv.framework`, `MoltenVK.framework` (cropped to the arm64 slice from the
-official `MoltenVK-all.tar`) and a separate `dSYMs/Libmpv.framework.dSYM`. Both libraries are
-stripped with `strip -S -x` before signing. The script verifies that no local symbols remain and that
-stripping changed no export, plus exported symbols, dynamic dependencies,
-architecture, platform/LoadCommand minimum OS, forbidden iOS imports,
-build-machine paths and
-the LGPL license gate. The iOS device slice is verified statically only.
+official `MoltenVK-all.tar`) and a separate `dSYMs/Libmpv.framework.dSYM`. Both
+libraries are stripped with `strip -S -x` before signing. The script verifies
+that no local symbols remain and that stripping changed no export, plus exported
+symbols, dynamic dependencies, architecture, platform/LoadCommand minimum OS,
+forbidden iOS imports, build-machine paths and the LGPL license gate. The iOS
+device slice is verified statically only.
 
 After all three slices are built into `dist/<slice>`, package them:
 
@@ -219,9 +219,9 @@ The workflows are in `.github/workflows/`:
 - `apple.yml`: runs on pull requests that touch `scripts/`, `config/`, `tests/`,
   `sources.lock` or `versions.env`, on pushes to `main`, on manual dispatch, and
   when `release.yml` calls it. It builds the three Apple slices on `macos-26`.
-  The macOS slice also runs `tests/smoke/run.sh` and `tests/apple/run.sh`. The
-  Each slice job uploads its output as `libmpv-<slice>.tar.gz`; the package
-  job unpacks the three tarballs and packages the xcframeworks.
+  The macOS slice also runs `tests/smoke/run.sh` and `tests/apple/run.sh`. Each
+  slice job uploads its output as `libmpv-<slice>.tar.gz`; the package job
+  unpacks the three tarballs and packages the xcframeworks.
 - `android.yml`: same triggers as `apple.yml`. It builds the three ABIs on
   Ubuntu 24.04 and packages the two zips. Then it runs
   `scripts/test-android-emulator.sh` on an API 26 image and on an API 35 image
