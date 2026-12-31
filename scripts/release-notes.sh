@@ -43,6 +43,10 @@ if [ -f "${REPO_ROOT}/release-notes/${VERSION}.md" ]; then
 fi
 
 echo
+echo "## Preview frames"
+echo
+echo "The library also exports the \`velox_frames_*\` functions, declared in \`velox_frames.h\`."
+echo
 echo "## Patches"
 echo
 for patch_file in "${REPO_ROOT}"/config/patches/*.patch; do

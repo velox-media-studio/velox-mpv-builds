@@ -209,6 +209,14 @@ size requirement.
 Toolchain and target versions live in `versions.env`. Dependency versions and
 hashes live only in `sources.lock`.
 
+## Preview frames
+
+The same library also exports six `velox_frames_*` functions that return one
+small picture from a video by time, for scrub previews. The interface is in
+`velox_frames.h`, shipped in `Libmpv.framework/Headers` and in the Android
+`include` directory. `tests/frames/run.sh dist/macos-arm64` tests a built
+library, and `tests/frames/fuzz.sh` damages files under the sanitizers.
+
 ## Checks
 
 ### Local checks
