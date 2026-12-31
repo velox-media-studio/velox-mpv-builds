@@ -34,6 +34,22 @@ cat <<EOF
 # velox-mpv ${TAG}
 
 Pre-release of the LGPL libmpv package built for Velox.
+EOF
+
+# Changes of this release, written by hand.
+if [ -f "${REPO_ROOT}/release-notes/${VERSION}.md" ]; then
+  echo
+  cat "${REPO_ROOT}/release-notes/${VERSION}.md"
+fi
+
+echo
+echo "## Patches"
+echo
+for patch_file in "${REPO_ROOT}"/config/patches/*.patch; do
+  echo "- \`${patch_file##*/}\`"
+done
+
+cat <<EOF
 
 ## Versions
 
