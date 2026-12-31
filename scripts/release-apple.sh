@@ -68,6 +68,7 @@ log_info "testing on macOS"
 tests/smoke/run.sh --framework-dir dist/macos-arm64
 tests/apple/run.sh --framework-dir dist/macos-arm64
 tests/apple/run-cjk.sh --framework-dir dist/macos-arm64
+tests/apple/run-audio-devices.sh --framework-dir dist/macos-arm64
 tests/formats/run.sh --framework-dir dist/macos-arm64
 
 log_info "testing on the iOS Simulator (waiting for the lock if it is taken)"

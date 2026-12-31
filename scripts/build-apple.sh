@@ -225,6 +225,9 @@ DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." "-Wl,-weak-lhvf" -Xlinker 
 if [ "$SLICE_OS" = "ios" ]; then
   DEP_MPV_LINK_ARGS+=(-framework AVFoundation)
 fi
+# The static libraries need these; naming them keeps every symbol tied to a
+# library (see check_undefined_symbols).
+DEP_MPV_LINK_ARGS+=(-framework Foundation -framework Metal -lc++)
 DEP_MPV_OBJC_LINK_ARGS=("${DEP_MPV_LINK_ARGS[@]}")
 DEP_PLACEBO_OPENGL="disabled"
 
@@ -233,7 +236,7 @@ DEP_PLACEBO_OPENGL="disabled"
 # shellcheck source=scripts/lib/frames.sh
 . "${REPO_ROOT}/scripts/lib/frames.sh"
 
-apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch
+apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch
 DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
@@ -591,6 +594,21 @@ check_exports() {
   log_info "check exports: OK (${count} symbols: _mpv_* and the velox_frames functions)"
 }
 
+# meson links with -undefined dynamic_lookup, so a missing source file does not
+# fail the link: the symbol is looked up at run time and the call crashes.
+check_undefined_symbols() {
+  local lib="$1"
+  local symbols flat
+  symbols="$(nm -m "$lib")" || return 1
+  flat="$(awk '/\(dynamically looked up\)/ { print $(NF-3) }' <<< "$symbols")"
+  if [ -n "$flat" ]; then
+    log_error "symbols in ${lib} that no linked library provides:"
+    printf '%s\n' "$flat" >&2
+    return 1
+  fi
+  log_info "check undefined symbols: OK"
+}
+
 check_dependencies() {
   local lib="$1"
   local bad=""
@@ -830,7 +848,7 @@ if [ "$SLICE_OS" = "ios" ]; then
 fi
 log_info "verifying ${LIBMPV_BIN}"
 failures=0
-for check in check_exports check_dependencies check_weak_hvf check_ios_disabled_features check_arch_and_minos check_no_build_paths check_license check_libmpv_stripped check_moltenvk_stripped; do
+for check in check_exports check_undefined_symbols check_dependencies check_weak_hvf check_ios_disabled_features check_arch_and_minos check_no_build_paths check_license check_libmpv_stripped check_moltenvk_stripped; do
   if ! "$check" "$LIBMPV_BIN"; then
     failures=$((failures + 1))
   fi
