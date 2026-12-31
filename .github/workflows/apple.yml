@@ -98,8 +98,9 @@ jobs:
         if: matrix.slice == 'macos-arm64'
         timeout-minutes: 10
         env:
-          # gpu-next crashes inside the virtual GPU driver of hosted runners.
-          FORMAT_VO: gpu
+          # Drawing these samples crashes inside the virtual GPU driver of hosted
+          # runners; tests/apple/run.sh covers rendering.
+          FORMAT_VO: "null"
         run: |
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null 2>&1; then

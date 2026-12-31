@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Play one sample of every supported format with a macOS framework directory.
 # usage: run.sh [--framework-dir] DIR
-# FORMAT_VO=<vo> replaces the player's video output (gpu-next).
+# FORMAT_VO=null checks the decoded frames instead of drawing them on the GPU.
 # KEEP_DIR=<dir> keeps the samples, the table and the thumbnails there.
 # Compatible with macOS bash 3.2.
 

@@ -1,7 +1,8 @@
 /*
  * Play one sample with libmpv and report what happened. The picture goes into an
  * offscreen CAMetalLayer (no window) with the options the player uses; the
- * sound is written to a WAV file and measured.
+ * sound is written to a WAV file and measured. With FORMAT_VO=null nothing is
+ * drawn and the decoded frame is checked instead.
  *
  * usage: probe <file> <audio-tracks> <check> <wav-scratch> [thumbnail.ppm]
  */
@@ -24,6 +25,7 @@
 static char gError[512];
 static const char *gName;
 static const char *gThumb;
+static bool gHeadless;
 
 static void report(const char *reason)
 {
@@ -98,10 +100,10 @@ static void text(mpv_handle *ctx, const char *name, char *out, size_t size)
     mpv_free(value);
 }
 
-/* Read back the rendered window and require a picture that is not flat. */
+/* Read back the picture and require that it is not flat. */
 static void check_picture(mpv_handle *ctx, const char *when, bool rotated, bool save)
 {
-    const char *cmd[] = {"screenshot-raw", "window", "rgba", NULL};
+    const char *cmd[] = {"screenshot-raw", gHeadless ? "video" : "window", "rgba", NULL};
     mpv_node result = {0};
     static char reason[200];
     if (mpv_command_ret(ctx, cmd, &result) < 0 || result.format != MPV_FORMAT_NODE_MAP) {
@@ -142,7 +144,7 @@ static void check_picture(mpv_handle *ctx, const char *when, bool rotated, bool 
                  when, mean, spread);
         report(reason);
     }
-    if (rotated) {
+    if (rotated && !gHeadless) {
         /* A turned landscape clip is pillarboxed: black left edge. */
         const uint8_t *edge = data + (h / 2) * stride + 8 * 4;
         if (edge[0] > 16 || edge[1] > 16 || edge[2] > 16)
@@ -167,14 +169,16 @@ static void check_video(const char *path, const char *check, char *info, size_t 
     layer.device = MTLCreateSystemDefaultDevice();
     layer.frame = CGRectMake(0, 0, WIDTH, HEIGHT);
     layer.drawableSize = CGSizeMake(WIDTH, HEIGHT);
-    const char *vo = getenv("FORMAT_VO");
     const char *const options[][2] = {
         {"config", "no"}, {"terminal", "no"}, {"idle", "yes"},
-        {"vo", vo ? vo : "gpu-next"}, {"gpu-api", "vulkan"}, {"gpu-context", "moltenvk"},
-        {"hwdec", "videotoolbox"}, {"ao", "null"}, {"pause", "yes"},
+        {"vo", gHeadless ? "null" : "gpu-next"}, {"gpu-api", "vulkan"},
+        {"gpu-context", "moltenvk"}, {"hwdec", gHeadless ? "no" : "videotoolbox"},
+        /* Without the GPU mpv would need a filter that is not in the build. */
+        {"video-rotate", gHeadless ? "no" : "0"}, {"ao", "null"}, {"pause", "yes"},
         {"osd-level", "0"}, {"hr-seek", "yes"}, {"keep-open", "yes"},
     };
-    mpv_handle *ctx = create(options, (int)(sizeof(options) / sizeof(options[0])), layer);
+    mpv_handle *ctx = create(options, (int)(sizeof(options) / sizeof(options[0])),
+                             gHeadless ? nil : layer);
     const char *load[] = {"loadfile", path, NULL};
     if (mpv_command(ctx, load) < 0)
         report("loadfile");
@@ -283,6 +287,8 @@ int main(int argc, char **argv)
         const char *slash = strrchr(argv[1], '/');
         gName = slash ? slash + 1 : argv[1];
         gThumb = argc > 5 ? argv[5] : NULL;
+        const char *vo = getenv("FORMAT_VO");
+        gHeadless = vo && !strcmp(vo, "null");
         char video[220] = "", audio[64] = "";
         check_video(argv[1], argv[3], video, sizeof(video));
         for (int track = 1; track <= atoi(argv[2]); track++)
