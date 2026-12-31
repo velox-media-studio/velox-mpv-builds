@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Fetch the locked sources and apply every patch in config/patches to them.
+# The Apple libraries are not built in CI, so this is what catches a patch that
+# no longer applies. Compatible with macOS bash 3.2 and Linux bash.
+
+set -euo pipefail
+
+_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/common.sh
+. "${_script_dir}/lib/common.sh"
+unset _script_dir
+
+load_versions
+"${REPO_ROOT}/scripts/fetch-sources.sh" --platform all
+
+# The Apple build applies both mpv patches; Android applies the first one only.
+apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch
+apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
+apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
+
+for patch_file in "${CONFIG_DIR}"/patches/*.patch; do
+  name="${patch_file##*/}"
+  grep -q "^${name} " "${SRC_DIR}"/*/.velox-patches \
+    || die "no source tree has ${name} applied; add it to scripts/check-patches.sh"
+done
+log_info "all patches apply"

@@ -144,6 +144,12 @@ for runtime_version in $RUNTIMES; do
   "${REPO_ROOT}/tests/apple/run-cjk.sh" --framework-dir "$FRAMEWORK_DIR" \
     --simulator "$DEVICE_UDID" 2>&1 | tee -a "$LOG"
 
+  echo "formats: $(date '+%H:%M:%S')"
+  # Drawing these samples crashes in the simulator GPU driver; the render test
+  # below covers drawing.
+  FORMAT_VO=null "${REPO_ROOT}/tests/formats/run.sh" --framework-dir "$FRAMEWORK_DIR" \
+    --simulator "$DEVICE_UDID" 2>&1 | tee -a "$LOG"
+
   echo "render: $(date '+%H:%M:%S')"
   render_start=$SECONDS
   xcrun simctl spawn "$DEVICE_UDID" "$RENDER_BIN" \

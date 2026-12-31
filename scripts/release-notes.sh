@@ -34,6 +34,22 @@ cat <<EOF
 # velox-mpv ${TAG}
 
 Pre-release of the LGPL libmpv package built for Velox.
+EOF
+
+# Changes of this release, written by hand.
+if [ -f "${REPO_ROOT}/release-notes/${VERSION}.md" ]; then
+  echo
+  cat "${REPO_ROOT}/release-notes/${VERSION}.md"
+fi
+
+echo
+echo "## Patches"
+echo
+for patch_file in "${REPO_ROOT}"/config/patches/*.patch; do
+  echo "- \`${patch_file##*/}\`"
+done
+
+cat <<EOF
 
 ## Versions
 
@@ -80,12 +96,17 @@ shasum -a 256 -c SHA256SUMS   # macOS
 sha256sum -c SHA256SUMS       # Linux
 \`\`\`
 
-If build provenance attestations are available for this release, verify an
-artifact with GitHub CLI:
+The Android libraries and the source archive are built by GitHub Actions and
+carry build provenance attestations:
 
 \`\`\`sh
-gh attestation verify Libmpv.xcframework.zip --repo velox-media-studio/velox-mpv-builds
+gh attestation verify libmpv-android.zip --repo velox-media-studio/velox-mpv-builds
 \`\`\`
+
+The Apple libraries (\`Libmpv.xcframework.zip\`, \`MoltenVK.xcframework.zip\`,
+\`dSYMs.zip\`) are built from the tagged commit on the maintainer's Mac with
+\`scripts/release-apple.sh\`. They have no provenance attestation; check them
+against \`SHA256SUMS\`.
 
 The source archive contains \`sources.lock\`, \`versions.env\`, the build patches
 under \`patches/\` and \`config/patches/\`, and \`scripts/\`. Original tarballs
