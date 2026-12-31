@@ -657,6 +657,12 @@ build_mpv() {
   mpv_objc_link_args=(${DEP_MPV_OBJC_LINK_ARGS[@]+"${DEP_MPV_OBJC_LINK_ARGS[@]}"})
   local extra
   extra="$(_dep_join_args "${opts[@]}" "${sections[*]}" "$(sha256_file "${CONFIG_DIR}/mpv-options.txt")" "$(_dep_join_args "${mpv_link_args[@]+"${mpv_link_args[@]}"}")" "$(_dep_join_args "${mpv_objc_link_args[@]+"${mpv_objc_link_args[@]}"}")")"
+  # mpv links these statically, so a rebuilt one has to relink libmpv.
+  local lib
+  for lib in "${DEP_PREFIX}"/lib/*.a; do
+    [ -f "$lib" ] || continue
+    extra="${extra}"$'\n'"${lib##*/} $(sha256_file "$lib")"
+  done
   if [ -n "${DEP_MPV_EXTRA_KEY:-}" ]; then
     extra="${extra}"$'\n'"${DEP_MPV_EXTRA_KEY}"
   fi
