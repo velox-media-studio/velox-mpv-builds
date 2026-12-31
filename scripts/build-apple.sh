@@ -237,6 +237,7 @@ apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch
 DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
+apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch
 
 _version_ge() {
   awk -v a="$1" -v b="$2" 'BEGIN {
