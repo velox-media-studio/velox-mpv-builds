@@ -78,6 +78,72 @@ def remux(out, name, src, args=(), before=()):
         [os.path.join(out, name)])
 
 
+def element(data, at):
+    """(ID, header length, size) of the Matroska element at a position."""
+    id_length = 9 - data[at].bit_length()
+    size_length = 9 - data[at + id_length].bit_length()
+    size = int.from_bytes(data[at + id_length:at + id_length + size_length], "big")
+    return (int.from_bytes(data[at:at + id_length], "big"), id_length + size_length,
+            size - (1 << (7 * size_length)))
+
+
+def void(length):
+    """A Void element of exactly this many bytes (at least 9, or none)."""
+    if not length:
+        return b""
+    return b"\xec" + ((1 << 56) | (length - 9)).to_bytes(8, "big") + bytes(length - 9)
+
+
+def attach(out, name, src, size, at_end):
+    """src with an attached file, ahead of the clusters or after everything."""
+    font = os.path.join(out, name + ".ttf")
+    with open(font, "wb") as handle:
+        handle.write(os.urandom(size))
+    remux(out, name, src, ["-attach", font, "-metadata:s:t", "mimetype=font/ttf"])
+    os.remove(font)
+    if not at_end:
+        return
+    with open(os.path.join(out, name), "rb") as handle:
+        data = bytearray(handle.read())
+    segment = sum(element(data, 0)[1:])
+    _, header, _ = element(data, segment)
+    body, at, children = segment + header, segment + header, []
+    while at < len(data):
+        ident, length, content = element(data, at)
+        children.append((ident, at, length + content, length))
+        at += length + content
+    _, start, total, _ = next(c for c in children if c[0] == 0x1941A469)
+    blob = data[start:start + total]
+    data[start:start + total] = void(total)
+    moved = len(data) - body
+    data += blob
+    data[segment + 4:body] = ((1 << 56) | (len(data) - body)).to_bytes(8, "big")
+
+    index = next(i for i, c in enumerate(children) if c[0] == 0x114D9B74)
+    _, head, room, length = children[index]
+    if children[index + 1][0] == 0xEC:
+        room += children[index + 1][2]
+    entries, at = {}, head + length
+    while at < head + children[index][2]:
+        ident, size_of, content = element(data, at)
+        if ident == 0x4DBB:
+            fields, inner = {}, at + size_of
+            while inner < at + size_of + content:
+                field, skip, count = element(data, inner)
+                fields[field] = int.from_bytes(data[inner + skip:inner + skip + count], "big")
+                inner += skip + count
+            entries[fields[0x53AB]] = fields[0x53AC]
+        at += size_of + content
+    entries[0x1941A469] = moved
+    seeks = b"".join(b"\x4d\xbb\x8e\x53\xab\x84" + ident.to_bytes(4, "big") +
+                     b"\x53\xac\x84" + position.to_bytes(4, "big")
+                     for ident, position in entries.items())
+    new = b"\x11\x4d\x9b\x74" + ((1 << 56) | len(seeks)).to_bytes(8, "big") + seeks
+    data[head:head + room] = new + void(room - len(new))
+    with open(os.path.join(out, name), "wb") as handle:
+        handle.write(data)
+
+
 def build(out, jobs):
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         for future in [pool.submit(job) for job in jobs]:
@@ -117,6 +183,9 @@ def main():
         lambda: remux(out, "offset.ts", "h264.mkv", ["-output_ts_offset", "3600"]),
         lambda: remux(out, "h264.ts", "h264.mkv"),
         lambda: remux(out, "h264.flv", "h264.mkv"),
+        lambda: attach(out, "fonts_front.mkv", "h264.mkv", 30 << 20, False),
+        lambda: attach(out, "fonts_end.mkv", "h264.mkv", 30 << 20, True),
+        lambda: attach(out, "fonts_small.mkv", "h264.mkv", 64 << 10, True),
         # Written to a pipe, so that the muxer cannot go back and add Cues.
         lambda: no_cues(out),
         lambda: cover(out),

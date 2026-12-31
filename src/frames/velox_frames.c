@@ -13,8 +13,12 @@
 #include "picture.h"
 
 #define IO_BUFFER (32 * 1024)
-#define OPEN_BYTES (256LL << 20)
-#define KEY_BYTES (32LL << 20)    /* one grab of a keyframe */
+#define OPEN_BYTES (64LL << 20)
+#define KEY_BYTES (32LL << 20)     /* one grab of a keyframe */
+#define KEY_BYTES_MAX (160LL << 20) /* the same in a stream of a high bit rate */
+#define MAX_SEEKS 100000           /* of the source, in one operation */
+#define MAX_DRY_CALLS 4000000      /* of the callbacks while walking samples */
+#define BYTE_PROBES 8              /* looks at times around a byte position */
 #define EXACT_BYTES (256LL << 20) /* one exact grab */
 #define KEY_PACKETS 4000
 #define EXACT_PACKETS 6000
@@ -35,6 +39,13 @@ struct keyframe {
     int size;
 };
 
+/* Bytes FFmpeg is shown in place of the file's own. */
+struct patch {
+    int64_t at;
+    int length;
+    uint8_t bytes[9];
+};
+
 struct velox_frames {
     velox_frames_source source;
     int hardware;
@@ -52,6 +63,9 @@ struct velox_frames {
     int stop;    /* why reading stopped, 0 while it goes on */
     int dry;     /* reads succeed without touching the source */
     int reopen;  /* the demuxer may be inconsistent after a failed read */
+    int calls; /* AVIO callbacks that have to end some time */
+    struct patch patches[2]; /* hide Matroska attachments */
+    int patch_count;
 
     enum mode mode;
     int mov, matroska, avi, fragmented;
@@ -78,6 +92,14 @@ static int io_read(void *opaque, uint8_t *buffer, int length) {
     if (length <= 0)
         return AVERROR(EINVAL);
     if (f->dry) {
+        /* Ends where the file ends: a damaged table would otherwise be walked
+         * for ever. */
+        if (f->source.size >= 0 && f->position >= f->source.size)
+            return AVERROR_EOF;
+        if (++f->calls > MAX_DRY_CALLS) {
+            f->stop = VELOX_FRAMES_NO_PICTURE;
+            return AVERROR_EXIT;
+        }
         f->position += length;
         return length;
     }
@@ -101,6 +123,14 @@ static int io_read(void *opaque, uint8_t *buffer, int length) {
     if (got < 0 || got > length) {
         f->stop = VELOX_FRAMES_READ_FAILED;
         return AVERROR(EIO);
+    }
+    for (int i = 0; i < f->patch_count; i++) {
+        const struct patch *p = &f->patches[i];
+        for (int b = 0; b < p->length; b++) {
+            int64_t at = p->at + b - f->position;
+            if (at >= 0 && at < got)
+                buffer[at] = p->bytes[b];
+        }
     }
     f->position += got;
     f->bytes += got;
@@ -127,6 +157,14 @@ static int64_t io_seek(void *opaque, int64_t offset, int whence) {
     }
     if (offset < 0)
         return AVERROR(EINVAL);
+    /* A damaged index can make the demuxer walk on and on past the end of the
+     * file without reading anything. */
+    if (f->source.size >= 0 && offset > f->source.size)
+        return AVERROR(EINVAL);
+    if (++f->calls > (f->dry ? MAX_DRY_CALLS : MAX_SEEKS)) {
+        f->stop = VELOX_FRAMES_NO_PICTURE;
+        return AVERROR_EXIT;
+    }
     f->position = offset;
     return offset;
 }
@@ -142,6 +180,7 @@ static void io_drop_buffer(velox_frames *f) {
 static void begin(velox_frames *f, int64_t byte_limit) {
     f->stop = 0;
     f->bytes = 0;
+    f->calls = 0;
     f->byte_limit = byte_limit;
     if (f->io) {
         f->io->error = 0;
@@ -152,6 +191,158 @@ static void begin(velox_frames *f, int64_t byte_limit) {
 /* The reason reading stopped wins over what FFmpeg made of it. */
 static int failure(const velox_frames *f, int otherwise) {
     return f->stop ? f->stop : otherwise;
+}
+
+/* Reads from the source until length is there or the file ends; the callback
+ * may return less than asked. -1 when reading stopped. */
+static int64_t read_full(velox_frames *f, int64_t offset, uint8_t *buffer, int64_t length) {
+    int64_t total = 0;
+    while (total < length) {
+        if (interrupted(f))
+            return -1;
+        int64_t got =
+            f->source.read(f->source.opaque, offset + total, buffer + total, length - total);
+        if (got < 0 || got > length - total) {
+            f->stop = VELOX_FRAMES_READ_FAILED;
+            return -1;
+        }
+        if (!got)
+            break;
+        total += got;
+    }
+    return total;
+}
+
+/* ---- Matroska attachments --------------------------------------------- */
+
+/* FFmpeg reads attached files, often tens of megabytes of fonts, into memory
+ * while opening. Nothing here needs them, so the demuxer is shown a filler
+ * element of the same length instead. */
+
+#define EBML_HEADER 0x1A45DFA3u
+#define MKV_SEGMENT 0x18538067u
+#define MKV_SEEKHEAD 0x114D9B74u
+#define MKV_SEEK 0x4DBBu
+#define MKV_SEEK_ID 0x53ABu
+#define MKV_SEEK_POSITION 0x53ACu
+#define MKV_CLUSTER 0x1F43B675u
+#define MKV_ATTACHMENTS 0x1941A469u
+
+struct element {
+    uint32_t id;
+    int header; /* bytes of the ID and the size */
+    int64_t size; /* -1 = unknown */
+};
+
+static int parse_element(const uint8_t *data, int64_t available, struct element *e) {
+    int id_length = 1;
+    while (id_length <= 4 && available > 0 && !(data[0] & (0x80 >> (id_length - 1))))
+        id_length++;
+    if (id_length > 4 || id_length >= available)
+        return 0;
+    e->id = 0;
+    for (int i = 0; i < id_length; i++)
+        e->id = (e->id << 8) | data[i];
+    uint8_t first = data[id_length];
+    int size_length = 1;
+    while (size_length <= 8 && !(first & (0x80 >> (size_length - 1))))
+        size_length++;
+    if (size_length > 8 || id_length + size_length > available)
+        return 0;
+    uint64_t size = first & (0xff >> size_length);
+    int unknown = size == (uint64_t)(0xff >> size_length);
+    for (int i = 1; i < size_length; i++) {
+        size = (size << 8) | data[id_length + i];
+        unknown = unknown && data[id_length + i] == 0xff;
+    }
+    e->header = id_length + size_length;
+    e->size = unknown || size > INT64_MAX / 4 ? -1 : (int64_t)size;
+    return 1;
+}
+
+static int element_at(velox_frames *f, int64_t at, struct element *e) {
+    uint8_t head[12];
+    int64_t got = read_full(f, at, head, sizeof(head));
+    return got > 0 && parse_element(head, got, e);
+}
+
+static void hide_attachments(velox_frames *f, int64_t at) {
+    struct element e;
+    if (f->patch_count >= 2 || (f->patch_count && f->patches[0].at == at) ||
+        !element_at(f, at, &e) || e.id != MKV_ATTACHMENTS || e.size < 0)
+        return;
+    struct patch *p = &f->patches[f->patch_count++];
+    p->at = at;
+    /* A Void element: its ID, then a size that covers the rest. */
+    p->length = e.header < 9 ? e.header : 9;
+    int width = p->length - 1;
+    uint64_t size = (uint64_t)(e.size + e.header - p->length);
+    size |= 1ULL << (7 * width);
+    p->bytes[0] = 0xEC;
+    for (int i = width; i > 0; i--, size >>= 8)
+        p->bytes[i] = (uint8_t)size;
+}
+
+/* The positions a SeekHead names, relative to the segment's data. */
+static void read_seek_head(velox_frames *f, int64_t segment, int64_t at, int64_t size,
+                           int64_t *next_head) {
+    uint8_t data[2048];
+    if (size < 0 || size > (int64_t)sizeof(data))
+        size = sizeof(data);
+    int64_t got = read_full(f, at, data, size);
+    struct element seek, field;
+    for (int64_t i = 0; i < got && parse_element(data + i, got - i, &seek) && seek.size >= 0 &&
+                        seek.size <= got - i - seek.header;
+         i += seek.header + seek.size) {
+        if (seek.id != MKV_SEEK)
+            continue;
+        const uint8_t *body = data + i + seek.header;
+        uint64_t id = 0, position = UINT64_MAX;
+        for (int64_t j = 0; j < seek.size && parse_element(body + j, seek.size - j, &field) &&
+                            field.size >= 0 && field.size <= seek.size - j - field.header;
+             j += field.header + field.size) {
+            uint64_t value = 0;
+            for (int64_t b = 0; b < field.size && b < 8; b++)
+                value = (value << 8) | body[j + field.header + b];
+            if (field.id == MKV_SEEK_ID)
+                id = value;
+            else if (field.id == MKV_SEEK_POSITION)
+                position = value;
+        }
+        if (position > INT64_MAX / 4)
+            continue;
+        if (id == MKV_ATTACHMENTS)
+            hide_attachments(f, segment + (int64_t)position);
+        else if (id == MKV_SEEKHEAD && next_head)
+            *next_head = segment + (int64_t)position;
+    }
+}
+
+/* Looks over the elements before the first cluster. */
+static void find_attachments(velox_frames *f) {
+    f->patch_count = 0;
+    struct element e;
+    if (!element_at(f, 0, &e) || e.id != EBML_HEADER || e.size < 0 || e.size > 4096)
+        return;
+    int64_t at = e.header + e.size;
+    if (!element_at(f, at, &e) || e.id != MKV_SEGMENT)
+        return;
+    int64_t segment = at + e.header;
+    int64_t next_head = -1;
+    at = segment;
+    for (int children = 0; children < 64 && element_at(f, at, &e); children++) {
+        if (e.id == MKV_CLUSTER)
+            break;
+        if (e.id == MKV_ATTACHMENTS)
+            hide_attachments(f, at);
+        else if (e.id == MKV_SEEKHEAD)
+            read_seek_head(f, segment, at + e.header, e.size, &next_head);
+        if (e.size < 0 || e.size > INT64_MAX / 4 - at)
+            break;
+        at += e.header + e.size;
+    }
+    if (next_head >= 0 && element_at(f, next_head, &e) && e.id == MKV_SEEKHEAD)
+        read_seek_head(f, segment, next_head + e.header, e.size, NULL);
 }
 
 /* ---- Demuxer ---------------------------------------------------------- */
@@ -178,6 +369,9 @@ static void close_demuxer(velox_frames *f) {
 static int open_demuxer(velox_frames *f) {
     close_demuxer(f);
     f->position = 0;
+    find_attachments(f);
+    if (f->stop)
+        return f->stop;
     uint8_t *buffer = av_malloc(IO_BUFFER);
     if (!buffer)
         return VELOX_FRAMES_FAILED;
@@ -267,16 +461,32 @@ static int64_t packet_time(const AVPacket *packet) {
     return packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
 }
 
+static int64_t add(int64_t a, int64_t b) { /* saturating */
+    if (b > 0 && a > INT64_MAX - b)
+        return INT64_MAX;
+    return b < 0 && a < INT64_MIN - b ? INT64_MIN : a + b;
+}
+
+static int64_t subtract(int64_t a, int64_t b) { /* saturating */
+    if (b < 0 && a > INT64_MAX + b)
+        return INT64_MAX;
+    return b > 0 && a < INT64_MIN + b ? INT64_MIN : a - b;
+}
+
+/* Milliseconds from the start, or -1 for a packet without a time. */
 static int64_t to_ms(const velox_frames *f, int64_t ts) {
-    int64_t ms = av_rescale_q_rnd(ts - f->start, f->stream->time_base, (AVRational){1, 1000},
-                                  AV_ROUND_NEAR_INF);
+    if (ts == AV_NOPTS_VALUE)
+        return -1;
+    int64_t ms = av_rescale_q_rnd(subtract(ts, f->start), f->stream->time_base,
+                                  (AVRational){1, 1000},
+                                  AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
     return ms < 0 ? 0 : ms;
 }
 
 /* Rounds up: rounding down would land before the keyframe of that time. */
 static int64_t from_ms(const velox_frames *f, int64_t ms) {
-    return f->start + av_rescale_q_rnd(ms, (AVRational){1, 1000}, f->stream->time_base,
-                                       AV_ROUND_UP | AV_ROUND_PASS_MINMAX);
+    return add(f->start, av_rescale_q_rnd(ms, (AVRational){1, 1000}, f->stream->time_base,
+                                          AV_ROUND_UP | AV_ROUND_PASS_MINMAX));
 }
 
 /* ---- Index ------------------------------------------------------------ */
@@ -286,10 +496,7 @@ static int ends_with_fragment_index(velox_frames *f) {
     uint8_t tail[16];
     if (f->source.size < (int64_t)sizeof(tail))
         return 0;
-    int64_t got = f->source.read(f->source.opaque, f->source.size - (int64_t)sizeof(tail), tail,
-                                 sizeof(tail));
-    if (got < 0)
-        f->stop = VELOX_FRAMES_READ_FAILED;
+    int64_t got = read_full(f, f->source.size - (int64_t)sizeof(tail), tail, sizeof(tail));
     return got == (int64_t)sizeof(tail) && memcmp(tail + 4, "mfro", 4) == 0;
 }
 
@@ -303,9 +510,7 @@ static int has_fragments(velox_frames *f, int *indexed) {
         uint8_t head[16];
         if (f->source.size >= 0 && offset + 8 > f->source.size)
             break;
-        int64_t got = f->source.read(f->source.opaque, offset, head, sizeof(head));
-        if (got < 0)
-            f->stop = VELOX_FRAMES_READ_FAILED;
+        int64_t got = read_full(f, offset, head, sizeof(head));
         if (got < 8)
             break;
         uint64_t size = ((uint64_t)head[0] << 24) | (head[1] << 16) | (head[2] << 8) | head[3];
@@ -480,8 +685,10 @@ static int fragments_seekable(velox_frames *f) {
     int64_t end = 0;
     do {
         int64_t ts = packet_time(f->packet);
-        if (ts != AV_NOPTS_VALUE && to_ms(f, ts + f->packet->duration) > end)
-            end = to_ms(f, ts + f->packet->duration);
+        if (ts != AV_NOPTS_VALUE) {
+            int64_t shown = to_ms(f, add(ts, f->packet->duration > 0 ? f->packet->duration : 0));
+            end = shown > end ? shown : end;
+        }
         av_packet_unref(f->packet);
     } while (!next_video(f, &packets));
     if (end > f->duration_ms)
@@ -614,7 +821,7 @@ static int hardware_capable(const AVCodec *codec) {
 }
 #endif
 
-static int open_decoder(velox_frames *f) {
+static int prepare_decoder(velox_frames *f) {
     avcodec_free_context(&f->decoder);
     const AVCodecParameters *par = f->stream->codecpar;
     const AVCodec *codec = find_decoder(par->codec_id);
@@ -654,6 +861,14 @@ static int open_decoder(velox_frames *f) {
             d->flags |= AV_CODEC_FLAG_LOW_DELAY;
     }
     return avcodec_open2(d, codec, NULL) < 0 ? VELOX_FRAMES_UNSUPPORTED : 0;
+}
+
+/* f->decoder is an open decoder afterwards, or NULL. */
+static int open_decoder(velox_frames *f) {
+    int result = prepare_decoder(f);
+    if (result)
+        avcodec_free_context(&f->decoder);
+    return result;
 }
 
 /* A hardware session dies, for example, when an app returns from the
@@ -787,7 +1002,7 @@ static int seek_table(velox_frames *f, const struct keyframe *k) {
         f->source.expect(f->source.opaque, k->pos, k->size + (f->avi ? 8 : 0));
     /* MP4 takes the time as a presentation time and subtracts a shift of its
      * own, so ask a little late; others take the index time. */
-    int64_t first = f->mov && k->pts > k->index ? k->pts + (k->pts - k->index)
+    int64_t first = f->mov && k->pts > k->index ? add(k->pts, subtract(k->pts, k->index))
                     : f->mov                    ? k->pts
                                                 : k->index;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -835,7 +1050,7 @@ static int seek_time(velox_frames *f, int64_t ms) {
     if (result || !f->fragmented)
         return result;
     int64_t got = to_ms(f, packet_time(f->key));
-    if (ms - got <= 1000)
+    if (got < 0 || ms - got <= 1000)
         return 0;
     result = seek_once(f, ms < SENTINEL / 1000000 ? ms + (ms - got) / 2 : ms);
     if (f->stop)
@@ -854,52 +1069,99 @@ static int read_key_at(velox_frames *f, int64_t pos) {
     return read_key(f, AV_NOPTS_VALUE);
 }
 
-/* The keyframe at or before ms in a file without an index: guess a byte
- * position from the nearest known points on both sides of ms. */
-static int seek_bytes(velox_frames *f, int64_t ms) {
-    double low_at = 0, low_ms = 0;
-    double high_at = (double)f->source.size, high_ms = (double)f->duration_ms;
-    double aim = (double)ms - 500; /* a little early */
-    int64_t best_ms = -1, best_pos = -1, current_pos = -1;
-
-    for (int attempt = 0; attempt < 6; attempt++) {
-        double share = high_ms > low_ms ? (aim - low_ms) / (high_ms - low_ms) : 0;
-        double at = low_at + (share > 0 ? share : 0) * (high_at - low_at);
-        if (at > (double)(f->source.size - 1))
-            at = (double)(f->source.size - 1);
-        int result = read_key_at(f, (int64_t)at);
-        if (result) {
-            if (f->stop || at <= 0)
-                return result;
-            high_at = at; /* too near the end to hold a keyframe */
-            high_ms = aim + 500;
-            aim -= 4000;
-            current_pos = -1;
-            continue;
-        }
-        current_pos = f->key->pos;
-        int64_t got = to_ms(f, packet_time(f->key));
-        if (got <= ms) {
-            if (got > best_ms) {
-                best_ms = got;
-                best_pos = current_pos;
-            }
-            if (ms - got <= 1000 || current_pos < 0)
-                break;
-            low_at = (double)current_pos + 1;
-            low_ms = (double)got;
-        } else {
-            if (at <= 0)
-                break; /* ms lies before the first keyframe */
-            high_at = at;
-            high_ms = (double)got;
-        }
-        if (high_at - low_at < 65536)
+/* The time of the first picture from a byte position: one packet is enough to
+ * tell on which side of a target it lies. */
+static int probe_time(velox_frames *f, double at, int64_t *ms) {
+    if (av_seek_frame(f->format, -1, (int64_t)at, AVSEEK_FLAG_BYTE) < 0)
+        return failure(f, VELOX_FRAMES_NO_PICTURE);
+    int packets = 256;
+    int result;
+    while ((result = next_video(f, &packets)) == 0) {
+        *ms = to_ms(f, packet_time(f->packet));
+        av_packet_unref(f->packet);
+        if (*ms >= 0)
             break;
     }
-    if (best_pos >= 0)
-        return best_pos == current_pos ? 0 : read_key_at(f, best_pos);
-    return read_key_at(f, 0);
+    return result;
+}
+
+/* A byte position and its time. */
+struct point {
+    double at;
+    int64_t ms;
+};
+
+/* The guess for target between two known points, at least margin of their
+ * distance away from both. */
+static double between(struct point low, struct point high, int64_t target, double margin) {
+    double share = high.ms > low.ms ? (double)(target - low.ms) / (double)(high.ms - low.ms) : 0.5;
+    share = share < margin ? margin : share > 1 - margin ? 1 - margin : share;
+    return low.at + share * (high.at - low.at);
+}
+
+/* The keyframe at or before ms in a file without an index: find a byte
+ * position a little before ms from the times around it, then read the first
+ * keyframe after it. */
+static int seek_bytes(velox_frames *f, int64_t ms) {
+    struct point low = {0, 0};
+    struct point high = {(double)f->source.size, f->duration_ms};
+    /* Past the end there is nothing to aim at. */
+    int64_t last = ms < f->duration_ms ? ms : f->duration_ms;
+    int64_t target = last - 1000;
+    int probes = 0;
+    int64_t got = -1;
+
+    for (int round = 0; round < 3; round++) {
+        while (probes < BYTE_PROBES && target - low.ms > 1000 && high.at - low.at > 256 * 1024) {
+            double at = between(low, high, target, 0.02);
+            int64_t time = 0;
+            probes++;
+            if (probe_time(f, at, &time)) {
+                if (f->stop)
+                    return f->stop;
+                high.at = at; /* too near the end to hold a picture */
+            } else if (time <= target) {
+                low = (struct point){at, time};
+            } else {
+                high = (struct point){at, time};
+            }
+        }
+        int result = read_key_at(f, (int64_t)low.at);
+        if (f->stop || (result && low.at <= 0))
+            return result;
+        got = result ? INT64_MAX : to_ms(f, packet_time(f->key));
+        if (got <= ms)
+            break;
+        if (low.at <= 0)
+            return 0; /* ms lies before the first keyframe */
+        /* No keyframe from here to ms, or none at all: start further back. */
+        target = result ? low.ms - 4000 * (round + 1) : low.ms - (got - ms) - 2000;
+        high = low;
+        low = (struct point){0, 0};
+    }
+    if (got > ms)
+        return read_key_at(f, 0);
+
+    /* Far behind: look for a later keyframe, aiming a third of the way on so
+     * as not to overshoot. Without the position of this one there is no way
+     * back to it, so it is used as it is. */
+    for (int step = 0; step < 3; step++) {
+        int64_t pos = f->key->pos;
+        if (got < 0 || last - got <= 1000 || pos < 0)
+            return 0;
+        struct point found = {(double)pos + 1, got};
+        struct point end = high.ms > ms && high.at > found.at
+                               ? high
+                               : (struct point){(double)f->source.size, f->duration_ms};
+        int result = read_key_at(f, (int64_t)between(found, end, got + (last - got) / 3, 0));
+        if (f->stop)
+            return f->stop;
+        int64_t next = result ? -1 : to_ms(f, packet_time(f->key));
+        if (next <= got || next > ms)
+            return read_key_at(f, pos);
+        got = next;
+    }
+    return 0;
 }
 
 /* The last table entry not after ms, or the first one. */
@@ -913,6 +1175,17 @@ static const struct keyframe *table_entry(const velox_frames *f, int64_t ms) {
             high = middle;
     }
     return &f->keys[low];
+}
+
+/* The most one grab of a keyframe reads. A stream of a high bit rate searched
+ * by byte position needs more: ten seconds of it. */
+static int64_t key_limit(const velox_frames *f) {
+    if (f->mode != MODE_BYTES || f->duration_ms <= 0)
+        return KEY_BYTES;
+    double ten_seconds = (double)f->source.size / (double)f->duration_ms * 10000.0;
+    if (ten_seconds <= KEY_BYTES)
+        return KEY_BYTES;
+    return ten_seconds < KEY_BYTES_MAX ? (int64_t)ten_seconds : KEY_BYTES_MAX;
 }
 
 /* One try at the picture; leaves it in f->frame. */
@@ -1012,7 +1285,7 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
         ms = 0;
     if (ms > INT64_MAX / 1000000)
         ms = INT64_MAX / 1000000;
-    begin(f, exact ? EXACT_BYTES : KEY_BYTES);
+    begin(f, exact ? EXACT_BYTES : key_limit(f));
     if (interrupted(f))
         return f->stop;
     if (f->reopen) {

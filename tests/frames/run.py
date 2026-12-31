@@ -103,7 +103,7 @@ def expect_picture(name, g, want_ms, want_bar=None, slack=1):
               f"grab {g['ms']} exact={g['exact']}: frame {g['bar']}, wanted {want_bar}")
 
 
-def check_indexed(name, base=0, hw=1, bar=True):
+def check_indexed(name, base=0, hw=1, bar=True, most_open=None):
     """Containers with a keyframe table: the table, every entry, times between."""
     path = os.path.join(MEDIA, name)
     frames, keys = probe(path)
@@ -116,6 +116,8 @@ def check_indexed(name, base=0, hw=1, bar=True):
                     f"inject:{last // 2}"], extra)
     if r is None or not check(r.open == 0, name, f"open gave {r.open}"):
         return
+    if most_open:
+        check(r.open_bytes <= most_open, name, f"open read {r.open_bytes} bytes")
     check(len(r.table) == len(want_keys) and
           all(abs(a - b) <= 1 for a, b in zip(r.table, want_keys)), name,
           f"table {r.table[:6]}... ({len(r.table)}), ffprobe {want_keys[:6]}... ({len(want_keys)})")
@@ -332,6 +334,9 @@ def main():
                ("av1.mkv", 0), ("vp9.webm", 0), ("editlist.mp4", 48),
                ("cover.mkv", 0), ("cover.mp4", 0), ("sd.mp4", 0)]
     jobs = [lambda n=n, b=b: check_indexed(n, b) for n, b in indexed]
+    # Attached files must not be read.
+    jobs += [lambda n=n: check_indexed(n, most_open=2 << 20)
+             for n in ("fonts_front.mkv", "fonts_end.mkv", "fonts_small.mkv")]
     jobs += [lambda n=n: check_indexed(n, hw=0) for n in ("h264.mkv", "hevc_opengop.mp4")]
     # B-frames of MPEG-4 in AVI have no presentation times to compare frames with.
     jobs += [lambda: check_indexed("xvid.avi", bar=False)]
