@@ -60,7 +60,7 @@ INPUT_DIR="$(cd "$INPUT_DIR" && pwd)"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-require_cmd awk cp find lipo mkdir mktemp python3 rm shasum xcrun
+require_cmd awk codesign cp find lipo mkdir mktemp python3 rm shasum unzip xcrun
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/velox-package-apple.XXXXXX")"
 cleanup() {
@@ -68,11 +68,41 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# Fail unless a framework has a valid signature and, for the versioned macOS
+# layout, still uses symlinks instead of copies.
+check_framework() {
+  local stage="$1"
+  local slice="$2"
+  local name="$3"
+  local fw="$4"
+  local entry output
+  if [ "$slice" = "macos-arm64" ]; then
+    for entry in Versions/Current "$name" Headers Resources Modules; do
+      case "$entry" in
+        Versions/Current|"$name") ;;
+        *)
+          if [ ! -e "${fw}/${entry}" ] && [ ! -L "${fw}/${entry}" ]; then
+            continue
+          fi
+          ;;
+      esac
+      [ -L "${fw}/${entry}" ] || die "${stage}: ${slice}/${name}.framework/${entry} is not a symlink"
+    done
+  fi
+  if ! output="$(codesign --verify --strict "$fw" 2>&1)"; then
+    die "${stage}: ${slice}/${name}.framework failed signature verification: ${output}"
+  fi
+}
+
 for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do
   [ -d "${INPUT_DIR}/${slice}/Libmpv.framework" ] || die "missing ${INPUT_DIR}/${slice}/Libmpv.framework"
   [ -d "${INPUT_DIR}/${slice}/MoltenVK.framework" ] || die "missing ${INPUT_DIR}/${slice}/MoltenVK.framework"
   [ -d "${INPUT_DIR}/${slice}/dSYMs/Libmpv.framework.dSYM" ] || die "missing ${INPUT_DIR}/${slice}/dSYMs/Libmpv.framework.dSYM"
+  for name in Libmpv MoltenVK; do
+    check_framework "before packaging" "$slice" "$name" "${INPUT_DIR}/${slice}/${name}.framework"
+  done
 done
+log_info "framework signatures and symlinks OK before packaging"
 
 log_info "creating Libmpv.xcframework"
 mkdir -p "${WORK_DIR}/Libmpv.xcframework"
@@ -249,6 +279,16 @@ rm -f "${OUT_DIR}/Libmpv.xcframework.zip" "${OUT_DIR}/MoltenVK.xcframework.zip" 
 _zip_dir "$WORK_DIR" "Libmpv.xcframework" "${OUT_DIR}/Libmpv.xcframework.zip"
 _zip_dir "$WORK_DIR" "MoltenVK.xcframework" "${OUT_DIR}/MoltenVK.xcframework.zip"
 _zip_dir "${WORK_DIR}/dSYMs" "." "${OUT_DIR}/dSYMs.zip"
+
+# The zips are what users get, so check the frameworks as they unpack.
+mkdir -p "${WORK_DIR}/unpacked"
+for name in Libmpv MoltenVK; do
+  unzip -q "${OUT_DIR}/${name}.xcframework.zip" -d "${WORK_DIR}/unpacked"
+  for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do
+    check_framework "after packaging" "$slice" "$name" "${WORK_DIR}/unpacked/${name}.xcframework/${slice}/${name}.framework"
+  done
+done
+log_info "framework signatures and symlinks OK in the packaged zips"
 
 (
   cd "$OUT_DIR"

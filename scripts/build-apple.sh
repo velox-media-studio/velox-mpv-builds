@@ -105,7 +105,7 @@ esac
 
 log_info "building slice ${SLICE} (${SLICE_PLATFORM_LABEL}, minimum ${SLICE_DEPLOYMENT})"
 
-require_cmd awk cp df find grep head lipo ln mkdir nm otool sed strings tail xcrun codesign install_name_tool
+require_cmd awk cp df find grep head lipo ln mkdir nm otool sed sort strings tail wc xcrun codesign install_name_tool
 require_cmd meson cmake make patch pkg-config python3
 
 if [ "$(uname -m)" != "arm64" ]; then
@@ -390,6 +390,29 @@ PC
   pkg-config --modversion vulkan >/dev/null || die "generated vulkan.pc is not usable"
 }
 
+# List what an arm64 Mach-O exports, from both the symbol table and the dyld
+# export trie, in a stable order.
+list_exports() {
+  local lib="$1"
+  local table trie
+  table="$(xcrun nm -arch arm64 -gUj "$lib")" || return 1
+  trie="$(xcrun dyld_info -arch arm64 -exports "$lib")" || return 1
+  [ -n "$table" ] || return 1
+  printf '%s\n' "$table" | LC_ALL=C sort
+  printf '%s\n' "$trie" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print "trie " $2 }' | LC_ALL=C sort
+}
+
+# Remove debug and local symbols. External symbols stay.
+strip_symbols() {
+  local name="$1"
+  local bin="$2"
+  local before after
+  before="$(wc -c < "$bin" | awk '{ print $1 }')"
+  "$STRIP" -S -x "$bin"
+  after="$(wc -c < "$bin" | awk '{ print $1 }')"
+  log_info "strip ${name}: ${before} -> ${after} bytes"
+}
+
 package_libmpv() {
   local mpv_lib=""
   local candidate
@@ -515,12 +538,19 @@ for path in glob.glob(os.path.join(root, "Contents", "Resources",
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text)
 PYDSYM
-  "$STRIP" -S "$fw_bin"
+  mkdir -p "$DEP_BUILD_ROOT"
+  list_exports "$fw_bin" > "${DEP_BUILD_ROOT}/libmpv.exports.unstripped" || die "cannot list Libmpv exports"
+  strip_symbols Libmpv "$fw_bin"
 
   codesign --force --sign - "$fw"
 
   rm -rf "${DIST_DIR}/MoltenVK.framework"
   cp -RP "${DEP_PREFIX}/frameworks/MoltenVK.framework" "${DIST_DIR}/MoltenVK.framework"
+  local mvk_bin="${DIST_DIR}/MoltenVK.framework/MoltenVK"
+  if [ "$SLICE_MOLTENVK_VERSIONED" -eq 1 ]; then
+    mvk_bin="${DIST_DIR}/MoltenVK.framework/Versions/A/MoltenVK"
+  fi
+  strip_symbols MoltenVK "$mvk_bin"
   codesign --force --sign - "${DIST_DIR}/MoltenVK.framework"
   log_info "packaged ${fw} and MoltenVK.framework"
 }
@@ -674,6 +704,55 @@ check_no_build_paths() {
   log_info "check build paths: OK (no build-machine absolute paths)"
 }
 
+# Fail if a library still has local symbols or if its exports differ from the
+# list taken from the unstripped library.
+check_stripped() {
+  local name="$1"
+  local lib="$2"
+  local expected="$3"
+  local table locals actual
+  table="$(xcrun nm -m "$lib")" || { log_error "cannot read symbols of ${name}"; return 1; }
+  locals="$(printf '%s\n' "$table" | grep -c 'non-external' || true)"
+  if [ "$locals" -ne 0 ]; then
+    log_error "${name} still has ${locals} local symbols"
+    return 1
+  fi
+  actual="$(list_exports "$lib")" || { log_error "cannot list exports of ${name}"; return 1; }
+  if [ "$actual" != "$expected" ]; then
+    log_error "${name} exports changed while stripping:"
+    diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") | head -n 20 >&2 || true
+    return 1
+  fi
+  log_info "check stripped ${name}: OK (no local symbols, exports unchanged)"
+}
+
+check_libmpv_stripped() {
+  local lib="$1"
+  local expected
+  expected="$(cat "${DEP_BUILD_ROOT}/libmpv.exports.unstripped")" || return 1
+  check_stripped Libmpv "$lib" "$expected"
+}
+
+# Compare MoltenVK with the binary in the official release. The UUID has to stay
+# the same so that the official binary can symbolicate crash reports.
+check_moltenvk_stripped() {
+  local official="${SRC_DIR}/moltenvk-all/MoltenVK/${SLICE_MOLTENVK_REL}/MoltenVK"
+  local lib="${DIST_DIR}/MoltenVK.framework/MoltenVK"
+  local expected official_uuid uuid
+  if [ "$SLICE_MOLTENVK_VERSIONED" -eq 1 ]; then
+    official="${SRC_DIR}/moltenvk-all/MoltenVK/${SLICE_MOLTENVK_REL}/Versions/A/MoltenVK"
+    lib="${DIST_DIR}/MoltenVK.framework/Versions/A/MoltenVK"
+  fi
+  expected="$(list_exports "$official")" || { log_error "cannot list exports of ${official}"; return 1; }
+  official_uuid="$(xcrun dwarfdump --arch arm64 --uuid "$official" | awk '{ print $2 }')"
+  uuid="$(xcrun dwarfdump --arch arm64 --uuid "$lib" | awk '{ print $2 }')"
+  if [ -z "$uuid" ] || [ "$uuid" != "$official_uuid" ]; then
+    log_error "MoltenVK UUID '${uuid}' does not match the official binary '${official_uuid}'"
+    return 1
+  fi
+  check_stripped MoltenVK "$lib" "$expected"
+}
+
 check_license() {
   local lib="$1"
   "${REPO_ROOT}/scripts/check-license.sh" \
@@ -719,7 +798,7 @@ if [ "$SLICE_OS" = "ios" ]; then
 fi
 log_info "verifying ${LIBMPV_BIN}"
 failures=0
-for check in check_exports check_dependencies check_ios_disabled_features check_arch_and_minos check_no_build_paths check_license; do
+for check in check_exports check_dependencies check_ios_disabled_features check_arch_and_minos check_no_build_paths check_license check_libmpv_stripped check_moltenvk_stripped; do
   if ! "$check" "$LIBMPV_BIN"; then
     failures=$((failures + 1))
   fi

@@ -24,6 +24,12 @@ for example `v0.42.0-velox.1` (mpv 0.42.0).
 | `velox-mpv-sources-<version>.tar.zst` | Corresponding source: every locked dependency archive (or git tree), the patches, config, scripts, license and lock files | Any | — |
 | `SHA256SUMS` | SHA-256 checksums of the six files above | — | — |
 
+Both Apple libraries are stripped of debug and local symbols; exported symbols
+are unchanged. Symbols for `Libmpv` are in `dSYMs.zip`. The official MoltenVK
+release has no dSYM, so `dSYMs.zip` has none for it. To read MoltenVK frames in
+a crash report, look up the addresses in the `MoltenVK` binary from the official
+release of the same version (same UUID, local symbols included).
+
 Check the downloads against `SHA256SUMS`, run in the folder that holds them:
 
 ```sh
@@ -67,16 +73,23 @@ AVFoundation audio, the `fork`/`exec` subprocess feature (the mpv build option
 removes the subprocess code entirely rather than using a stub) and the `libproc`
 process APIs, which are unavailable or forbidden on iOS. Each slice stages
 `Libmpv.framework`, `MoltenVK.framework` (cropped to the arm64 slice from the
-official `MoltenVK-all.tar`) and a separate `dSYMs/Libmpv.framework.dSYM`. It
-verifies exported symbols, dynamic dependencies, architecture,
-platform/LoadCommand minimum OS, forbidden iOS imports, build-machine paths and
-the LGPL license gate. The iOS device slice is verified statically only.
+official `MoltenVK-all.tar`) and a separate `dSYMs/Libmpv.framework.dSYM`. Both
+libraries are stripped with `strip -S -x` before signing. The script verifies
+that no local symbols remain and that stripping changed no export, plus exported
+symbols, dynamic dependencies, architecture, platform/LoadCommand minimum OS,
+forbidden iOS imports, build-machine paths and the LGPL license gate. The iOS
+device slice is verified statically only.
 
 After all three slices are built into `dist/<slice>`, package them:
 
 ```sh
 scripts/package-apple.sh --input dist --out dist
 ```
+
+The packager requires every framework to pass `codesign --verify --strict` and
+the macOS frameworks to keep their symlinks, both in the input and again in the
+unpacked zips. Copy slices between machines as tar archives, which keep the
+symlinks.
 
 This merges the slices into:
 
@@ -206,8 +219,9 @@ The workflows are in `.github/workflows/`:
 - `apple.yml`: runs on pull requests that touch `scripts/`, `config/`, `tests/`,
   `sources.lock` or `versions.env`, on pushes to `main`, on manual dispatch, and
   when `release.yml` calls it. It builds the three Apple slices on `macos-26`.
-  The macOS slice also runs `tests/smoke/run.sh` and `tests/apple/run.sh`. The
-  job then packages the xcframeworks.
+  The macOS slice also runs `tests/smoke/run.sh` and `tests/apple/run.sh`. Each
+  slice job uploads its output as `libmpv-<slice>.tar.gz`; the package job
+  unpacks the three tarballs and packages the xcframeworks.
 - `android.yml`: same triggers as `apple.yml`. It builds the three ABIs on
   Ubuntu 24.04 and packages the two zips. Then it runs
   `scripts/test-android-emulator.sh` on an API 26 image and on an API 35 image

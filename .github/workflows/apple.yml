@@ -112,9 +112,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
-          path: |
-            dist/${{ matrix.slice }}
-            dist/libmpv-${{ matrix.slice }}.tar.gz
+          # Only the tarball: uploading the directory turns the framework
+          # symlinks into copies.
+          path: dist/libmpv-${{ matrix.slice }}.tar.gz
           if-no-files-found: error
           overwrite: true
           retention-days: 14
@@ -138,9 +138,15 @@ jobs:
       - name: Download slice artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: libmpv-*
+          pattern: libmpv-{macos,ios}-*
           path: artifacts
           merge-multiple: true
+      - name: Unpack slices
+        run: |
+          set -euo pipefail
+          for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do
+            tar -xzf "artifacts/libmpv-${slice}.tar.gz" -C artifacts
+          done
       - name: Package xcframeworks
         run: scripts/package-apple.sh --input artifacts --out dist
       - name: Upload Apple dist
