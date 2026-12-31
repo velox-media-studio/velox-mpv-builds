@@ -636,7 +636,8 @@ check_weak_hvf() {
   local lib="$1"
   local commands symbols strong
   commands="$(otool -L "$lib")" || return 1
-  if ! printf '%s\n' "$commands" | grep -q '/usr/lib/libhvf\.dylib .*, weak)'; then
+  # No pipe into grep -q: with pipefail its early exit can fail the writer.
+  if ! grep -q '/usr/lib/libhvf\.dylib .*, weak)' <<<"$commands"; then
     log_error "${lib} does not link libhvf weakly"
     return 1
   fi

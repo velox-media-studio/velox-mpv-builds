@@ -11,7 +11,7 @@ index 3143fa9..b3dedbc 100644
  
      FT_Long style_flags;
      int weight;           // TrueType scale, 100-900
-+    bool is_instance;     // named instance of a variable font
++    bool is_instance;     // from a variable font with named instances
  
      // how to access this face
      char *path;            // absolute path
@@ -19,7 +19,7 @@ index 3143fa9..b3dedbc 100644
  
      // calculate sensible weight
      info->weight = ass_face_get_weight(face);
-+    info->is_instance = face->face_index >> 16;
++    info->is_instance = face->style_flags >> 16; // has named instances
      info->style_flags = ass_face_get_style_flags(face);
  
      info->postscript_name = (char *)FT_Get_Postscript_Name(face);
@@ -36,7 +36,7 @@ index 3143fa9..b3dedbc 100644
  
      // Offset effective weight for faux-bold (only if font isn't flagged as bold)
 -    if ((req->weight > a->weight + 150) && !(a->style_flags & FT_STYLE_FLAG_BOLD))
-+    // Not for named instances: the family then has its real heavier weights,
++    // Not with named instances: the family then has its real heavier weights,
 +    // and an emboldened Medium must not win over the Semibold instance.
 +    if ((req->weight > a->weight + 150) && !(a->style_flags & FT_STYLE_FLAG_BOLD)
 +        && !a->is_instance)
@@ -51,7 +51,7 @@ index 9cd8cfe..ce3bae4 100644
       * Unused if the font provider has a check_postscript function.
       */
      bool is_postscript;
-+    bool is_instance;    // named instance of a variable font
++    bool is_instance;    // from a variable font with named instances
  };
  
  struct ass_font_stream {
