@@ -49,4 +49,12 @@ cat "${WORK}/table.tsv"
 total="$(wc -l < "${WORK}/table.tsv" | tr -d ' ')"
 failed="$(grep -c '^FAIL' "${WORK}/table.tsv" || true)"
 echo "formats: ${total} files, ${failed} failed"
+# A crash leaves no message, so run the first crashed file again under lldb.
+crashed="$(grep -m 1 'probe exited with' "${WORK}/table.tsv" | cut -f2 || true)"
+if [ -n "$crashed" ]; then
+  row="$(grep -m 1 "^${crashed}	" "${WORK}/media/list.tsv")"
+  lldb -b -o run -k "thread backtrace all" -k quit -- "$BIN" "${WORK}/media/${crashed}" \
+    "$(printf '%s' "$row" | cut -f2)" "$(printf '%s' "$row" | cut -f3)" "${TMP_ROOT}/crash.wav" 2>&1 |
+    grep -v -e 'VK_' -e 'mvk-' | tail -60 || true
+fi
 [ "$total" -eq "$(wc -l < "${WORK}/media/list.tsv")" ] && [ "$failed" -eq 0 ]
