@@ -202,6 +202,22 @@ config_section_lines() {
   ' "$file"
 }
 
+# Apply config/patches/<name> to the fetched mpv tree, in the order given. Sets
+# DEP_MPV_EXTRA_KEY so that a changed patch list rebuilds mpv.
+apply_mpv_patches() {
+  local name
+  local -a files
+  files=()
+  DEP_MPV_EXTRA_KEY="mpv-patches:"
+  for name in "$@"; do
+    files+=("${CONFIG_DIR}/patches/${name}")
+  done
+  apply_source_patches mpv "${files[@]}"
+  for name in "${files[@]}"; do
+    DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} $(sha256_file "$name")"
+  done
+}
+
 # Apply config/patches/<file> to the fetched tree of a source, in the order
 # given. Applied patches are recorded in the tree, so a second run is a no-op.
 # Usage: apply_source_patches <source name> <patch file>...

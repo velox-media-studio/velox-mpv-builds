@@ -2,9 +2,11 @@
 
 Generated from `sources.lock` by `scripts/gen-third-party.sh`; do not edit by hand.
 
+mpv is built from the upstream source below plus the patches in `config/patches/`.
+
 | Name | Version | License (SPDX) | Platform | Source |
 | --- | --- | --- | --- | --- |
-| mpv | 0.42.0 | LGPL-2.1-or-later | all | https://github.com/velox-media-studio/mpv.git |
+| mpv | 0.42.0 | LGPL-2.1-or-later | all | https://github.com/mpv-player/mpv.git |
 | ffmpeg | 9.1 | LGPL-2.1-or-later | all | https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz |
 | libplacebo | 7.387.0 | LGPL-2.1-or-later | all | https://github.com/haasn/libplacebo.git |
 | libass | 0.17.5 | ISC | all | https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz |
