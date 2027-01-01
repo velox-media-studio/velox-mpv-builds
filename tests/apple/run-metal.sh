@@ -40,10 +40,10 @@ build() {
     "${REPO_ROOT}/tests/apple/${name}.m" \
     -F "$FRAMEWORK_DIR" -framework Libmpv \
     -framework AppKit -framework Foundation -framework QuartzCore -framework Metal \
-    -framework IOSurface -lz \
+    -framework IOSurface -framework CoreGraphics -lz \
     -Wl,-rpath,"$FRAMEWORK_DIR" -o "${TMP_ROOT}/${name}"
 }
-for name in layers compare present switch; do
+for name in layers compare present switch layer_state; do
   build "$name"
 done
 
@@ -85,6 +85,11 @@ MTL_DEBUG_LAYER=1 COMPARE_A=metal COMPARE_B=metal "${TMP_ROOT}/compare" subtitle
 
 echo "== fallback and switching"
 "${TMP_ROOT}/switch" "${A}/h264-1080.mp4" || failed="${failed} switch"
+
+echo "== hidden layer, resize, display reports (moltenvk)"
+for mode in runloop norunloop; do
+  "${TMP_ROOT}/layer_state" "${A}/h264-1080.mp4" "$mode" || failed="${failed} layer-state-${mode}"
+done
 
 if [ -n "$failed" ]; then
   echo "metal tests: FAILED:${failed}" >&2

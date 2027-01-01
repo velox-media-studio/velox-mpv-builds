@@ -15,7 +15,7 @@
 
 #include "picture.h"
 
-#define IO_BUFFER (128 * 1024)
+#define IO_BUFFER (64 * 1024)
 #define OPEN_BYTES (64LL << 20)
 #define KEY_BYTES (32LL << 20)     /* one grab of a keyframe */
 #define KEY_BYTES_MAX (160LL << 20) /* the same in a stream of a high bit rate */

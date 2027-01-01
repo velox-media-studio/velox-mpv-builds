@@ -110,7 +110,7 @@ new file mode 100644
 index 0000000..c12a8e4
 --- /dev/null
 +++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,661 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -187,6 +187,7 @@ index 0000000..c12a8e4
 +    double scale;
 +    bool valid;
 +    bool dpi_changed;
++    bool exposed;
 +    bool hidden;
 +    bool in_background;
 +    bool detached;
@@ -205,6 +206,7 @@ index 0000000..c12a8e4
 +- (bool)copyWidth:(int *)width height:(int *)height dpiChanged:(bool *)out_dpi;
 +- (double)copyScale;
 +- (bool)isVisible;
++- (bool)takeExposed;
 +- (void)fillVsync:(struct vo_vsync_info *)info;
 +@end
 +
@@ -383,6 +385,7 @@ index 0000000..c12a8e4
 +    CADisplayLink *link = nil;
 +    pthread_mutex_lock(&lock);
 +    in_background = false;
++    exposed = true;
 +    if (display_link)
 +        link = [display_link retain];
 +    if (!detached && vo)
@@ -483,6 +486,8 @@ index 0000000..c12a8e4
 +        dpi_changed = true;
 +    }
 +    hidden = new_hidden;
++    if (became_visible)
++        exposed = true;
 +    if (!detached && (geom_changed || scale_changed || became_visible) && vo)
 +        vo_wakeup(vo);
 +    pthread_mutex_unlock(&lock);
@@ -518,6 +523,16 @@ index 0000000..c12a8e4
 +    bool vis = !hidden && !in_background;
 +    pthread_mutex_unlock(&lock);
 +    return vis;
++}
++
++// Nothing was drawn while out of sight, so a paused picture may be stale.
++- (bool)takeExposed
++{
++    pthread_mutex_lock(&lock);
++    bool ret = exposed;
++    exposed = false;
++    pthread_mutex_unlock(&lock);
++    return ret;
 +}
 +
 +- (void)fillVsync:(struct vo_vsync_info *)info
@@ -643,6 +658,8 @@ index 0000000..c12a8e4
 +        }
 +        if (dpi_changed)
 +            *events |= VO_EVENT_DPI;
++        if ([p->observer takeExposed])
++            *events |= VO_EVENT_EXPOSE;
 +        return VO_TRUE;
 +    }
 +    case VOCTRL_GET_DISPLAY_FPS: {
