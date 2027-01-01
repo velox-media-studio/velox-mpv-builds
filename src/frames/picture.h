@@ -32,6 +32,9 @@ struct vf_converter {
     int longest_side;
     struct SwsContext *sws;
     struct SwsContext *sws_configured;
+    int sws_src_w, sws_src_h;
+    int sws_dst_w, sws_dst_h;
+    enum AVPixelFormat sws_src_fmt, sws_dst_fmt;
     int sws_space;
     int sws_full_range;
     uint8_t *scaled; /* before turning */

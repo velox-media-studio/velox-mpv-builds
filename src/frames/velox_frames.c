@@ -26,6 +26,7 @@
 #define KEY_PACKETS 4000
 #define EXACT_PACKETS 6000
 #define EXACT_SKIP_MARGIN_MS 800   /* skip non-ref B-frames earlier than ms - margin */
+#define EXACT_CONT_MAX_MS 6000     /* max forward delta to continue without re-seeking */
 #define TIMED_SAMPLES 1000000 /* most MP4 samples walked for keyframe times */
 #define SENTINEL (INT64_MAX / 4)
 
@@ -1373,8 +1374,12 @@ static int fetch(velox_frames *f, int64_t ms, int exact, int64_t *time_ms, int64
         }
     } else if (f->mode == MODE_BYTES) {
         result = seek_bytes(f, ms);
+        if (exact)
+            keep_live = 1;
     } else {
         result = seek_time(f, ms);
+        if (exact)
+            keep_live = 1;
     }
     if (result)
         return result;
@@ -1478,16 +1483,24 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
         f->reopen = 0;
     }
 
-    /* Fast path for indexed containers: reuse the last picture when scrubbing
-     * stays on the same keyframe or advances within the same GOP. */
-    if (f->mode == MODE_TABLE && f->cache_valid && f->decoder && !f->hw_useless) {
-        const struct keyframe *k = table_entry(f, ms);
-        if (!want_exact && !f->cache_exact && k->pts == f->cache_key_pts) {
-            *out = f->cache_pic;
-            return VELOX_FRAMES_OK;
+    /* Fast path: reuse the last picture when scrubbing stays on the same frame
+     * or advances incrementally forward without needing a full re-seek. */
+    if (f->cache_valid && f->decoder && !f->hw_useless) {
+        int can_continue = 0;
+        if (f->mode == MODE_TABLE) {
+            const struct keyframe *k = table_entry(f, ms);
+            if (!want_exact && !f->cache_exact && k->pts == f->cache_key_pts) {
+                *out = f->cache_pic;
+                return VELOX_FRAMES_OK;
+            }
+            can_continue = want_exact && f->cache_exact && f->exact_live &&
+                           k->pts == f->exact_key_pts && ms >= f->cache_time_ms;
+        } else {
+            can_continue = want_exact && f->cache_exact && f->exact_live &&
+                           ms >= f->cache_time_ms &&
+                           (ms < f->cache_next_ms || ms - f->cache_time_ms <= EXACT_CONT_MAX_MS);
         }
-        if (want_exact && f->cache_exact && f->exact_live && k->pts == f->exact_key_pts &&
-            ms >= f->cache_time_ms) {
+        if (can_continue) {
             if (ms < f->cache_next_ms) {
                 *out = f->cache_pic;
                 return VELOX_FRAMES_OK;
@@ -1518,6 +1531,8 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
             }
             av_frame_unref(f->frame);
             if (f->stop) {
+                if (f->fragmented)
+                    f->reopen = 1;
                 invalidate_cache(f);
                 memset(out, 0, sizeof(*out));
                 return f->stop;
@@ -1567,7 +1582,8 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
         memset(out, 0, sizeof(*out));
     } else {
         out->time_ms = time_ms;
-        if (f->mode == MODE_TABLE && key_pts != AV_NOPTS_VALUE) {
+        if ((f->mode == MODE_TABLE && key_pts != AV_NOPTS_VALUE) ||
+            (f->mode != MODE_TABLE && want_exact && f->exact_live)) {
             f->cache_valid = 1;
             f->cache_exact = want_exact;
             f->cache_key_pts = key_pts;
