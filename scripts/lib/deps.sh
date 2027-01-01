@@ -538,6 +538,40 @@ build_glslang() {
   log_info "${name}: built in $((SECONDS - start))s"
 }
 
+build_xxhash() {
+  local start=$SECONDS
+  local name="xxhash"
+  local src="${SRC_DIR}/${name}"
+  _dep_require_toolchain
+  _dep_export_env
+  local key
+  key="$(_dep_key "$name" "$name" "header-only")"
+  if _dep_is_current "$name" "$key" \
+    "${DEP_PREFIX}/include/xxhash.h" "${DEP_PREFIX}/include/xxh3.h" \
+    "${DEP_PREFIX}/lib/pkgconfig/libxxhash.pc"; then
+    log_info "${name}: up to date ($((SECONDS - start))s)"
+    return 0
+  fi
+  log_info "${name}: installing headers"
+  [ -f "${src}/xxhash.h" ] || die "xxhash.h missing under ${src}"
+  [ -f "${src}/xxh3.h" ] || die "xxh3.h missing under ${src}"
+  local ver
+  ver="$(awk -F'\t' '$1 == "xxhash" { print $2; exit }' "$SOURCES_LOCK")"
+  [ -n "$ver" ] || ver="0.8.4"
+  mkdir -p "${DEP_PREFIX}/include" "${DEP_PREFIX}/lib/pkgconfig"
+  cp "${src}/xxhash.h" "${src}/xxh3.h" "${DEP_PREFIX}/include/"
+  cat > "${DEP_PREFIX}/lib/pkgconfig/libxxhash.pc" <<PC
+prefix=${DEP_PREFIX}
+includedir=\${prefix}/include
+Name: libxxhash
+Description: Extremely fast hash algorithm (header-only for libplacebo)
+Version: ${ver}
+Cflags: -I\${includedir}
+PC
+  _dep_mark "$name" "$key"
+  log_info "${name}: installed in $((SECONDS - start))s"
+}
+
 build_libplacebo() {
   local start=$SECONDS
   local name="libplacebo"
@@ -552,7 +586,7 @@ build_libplacebo() {
   opts=(-Dvulkan=enabled -Dglslang=enabled -Dshaderc=disabled
         -Dlcms=disabled -Dd3d11=disabled -Ddovi=enabled -Dlibdovi=disabled
         -Dunwind=disabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
-        "-Dopengl=${opengl}" -Dxxhash=disabled
+        "-Dopengl=${opengl}" -Dxxhash=enabled
         "-Dvulkan-sdk=${DEP_PREFIX}")
   local extra
   extra="$(_dep_join_args "${opts[@]}")"
