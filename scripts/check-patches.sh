@@ -13,8 +13,8 @@ unset _script_dir
 load_versions
 "${REPO_ROOT}/scripts/fetch-sources.sh" --platform all
 
-# Both platforms apply moltenvk and vulkan-dynamic-1.1; Android adds android-vulkan-zerocopy; Apple adds the rest.
-apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-android-vulkan-zerocopy.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
+# Both platforms apply moltenvk, vulkan-dynamic-1.1 and ass-full-picture-when-cropped; Android adds android-vulkan-zerocopy; Apple adds the rest.
+apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-android-vulkan-zerocopy.patch mpv-ass-full-picture-when-cropped.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
   mpv-metal-context.patch mpv-vt-metal-device.patch mpv-no-fstatfs-on-ios.patch
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch

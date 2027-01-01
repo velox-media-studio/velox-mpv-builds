@@ -1,0 +1,146 @@
+What: With video-crop, lay ASS/SSA subtitles out against the picture before the crop, so positioned events, clips and drawings stay on the picture and keep their size; other dialogue stays inside the window. Converted text subtitles (SRT and so on), bitmap subtitles and uncropped video are unchanged.
+Base: mpv 0.42.0
+License: LGPL-2.1-or-later (same as mpv)
+Upstream: none, written for this repository
+
+diff --git a/sub/osd.c b/sub/osd.c
+index 0a073bd..6cb6564 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -152,6 +152,7 @@ bool osd_res_equals(struct mp_osd_res a, struct mp_osd_res b)
+ {
+     return a.w == b.w && a.h == b.h && a.ml == b.ml && a.mt == b.mt
+         && a.mr == b.mr && a.mb == b.mb
++        && a.ct == b.ct && a.cb == b.cb && a.cl == b.cl && a.cr == b.cr
+         && a.display_par == b.display_par;
+ }
+ 
+diff --git a/sub/osd.h b/sub/osd.h
+index b62836e..219e411 100644
+--- a/sub/osd.h
++++ b/sub/osd.h
+@@ -119,6 +119,9 @@ struct mp_osd_res {
+     int w, h; // screen dimensions, including black borders
+     int mt, mb, ml, mr; // borders (top, bottom, left, right)
+     double display_par;
++    // How much of the picture video-crop removed on each side, in the same
++    // pixels as the borders above. All zero without a crop.
++    int ct, cb, cl, cr;
+ };
+ 
+ bool osd_res_equals(struct mp_osd_res a, struct mp_osd_res b);
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+index c329b61..eb89911 100644
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -58,6 +58,7 @@ struct sd_ass_priv {
+     struct mp_image_params video_params;
+     struct mp_image_params last_params;
+     struct mp_osd_res osd;
++    int shift_x, shift_y; // of the libass frame inside the window
+     struct seen_packet *seen_packets;
+     int num_seen_packets;
+     bool check_animated;
+@@ -540,9 +541,6 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
+     struct sd_ass_priv *ctx = sd->priv;
+     ASS_Renderer *priv = ctx->ass_renderer;
+ 
+-    ass_set_frame_size(priv, dim->w, dim->h);
+-    ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
+-
+     bool set_use_margins = false;
+     float set_sub_pos = 0.0f;
+     float set_line_spacing = 0;
+@@ -570,6 +568,38 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
+     if (total_override || shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_SCALE) {
+         set_font_scale = shared_opts->sub_scale[sd->order];
+     }
++
++    // ASS scripts are written against the whole picture, so with video-crop
++    // lay them out against the picture before the crop. The removed parts
++    // become (possibly negative) margins.
++    ctx->shift_x = ctx->shift_y = 0;
++    bool cropped = !ctx->is_converted && !converted &&
++                   (dim->ct || dim->cb || dim->cl || dim->cr);
++    if (cropped) {
++        dim->mt -= dim->ct;
++        dim->mb -= dim->cb;
++        dim->ml -= dim->cl;
++        dim->mr -= dim->cr;
++        // Unless dialogue may use the borders, end the frame where the whole
++        // picture ends, so it stays where it was without the crop.
++        if (!set_use_margins) {
++            int x0 = MPCLAMP(dim->ml, 0, dim->w - 1);
++            int x1 = MPCLAMP(dim->w - dim->mr, x0 + 1, dim->w);
++            int y0 = MPCLAMP(dim->mt, 0, dim->h - 1);
++            int y1 = MPCLAMP(dim->h - dim->mb, y0 + 1, dim->h);
++            dim->ml -= x0;
++            dim->mr -= dim->w - x1;
++            dim->mt -= y0;
++            dim->mb -= dim->h - y1;
++            dim->w = x1 - x0;
++            dim->h = y1 - y0;
++            ctx->shift_x = x0;
++            ctx->shift_y = y0;
++        }
++    }
++    ass_set_frame_size(priv, dim->w, dim->h);
++    ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
++
+     if (set_scale_with_window) {
+         set_font_scale *= dim->h / MPMAX(get_libass_scale_height(dim, set_use_margins), 1);
+     }
+@@ -578,7 +608,9 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
+         if (factor != 0.0)
+             set_font_scale /= factor;
+     }
+-    ass_set_use_margins(priv, set_use_margins);
++    // With a crop the whole picture can be larger than the window: lay out
++    // dialogue against what is visible, at the size it would have uncropped.
++    ass_set_use_margins(priv, set_use_margins || cropped);
+     ass_set_line_position(priv, set_sub_pos);
+     ass_set_shaper(priv, opts->sub_shaper);
+     int set_force_flags = 0;
+@@ -797,6 +829,13 @@ done:
+     // mangle_colors() modifies the color field, so copy the thing _before_.
+     res = sub_bitmaps_copy(&ctx->copy_cache, res);
+ 
++    if (res) {
++        for (int n = 0; n < res->num_parts; n++) {
++            res->parts[n].x += ctx->shift_x;
++            res->parts[n].y += ctx->shift_y;
++        }
++    }
++
+     if (!converted && res)
+         mangle_colors(sd, res);
+ 
+diff --git a/video/out/aspect.c b/video/out/aspect.c
+index 55c5950..e8b9fd7 100644
+--- a/video/out/aspect.c
++++ b/video/out/aspect.c
+@@ -162,6 +162,7 @@ void mp_get_src_dst_rects(struct mp_log *log, struct mp_vo_opts *opts,
+         }
+         mp_rect_rotate(&src, src_w, src_h, video->rotate);
+     }
++    struct mp_rect crop = src;
+ 
+     struct mp_osd_res osd = {
+         .w = window_w,
+@@ -198,6 +199,16 @@ void mp_get_src_dst_rects(struct mp_log *log, struct mp_vo_opts *opts,
+     osd.mt += margin_y[0];
+     osd.mb += margin_y[1];
+ 
++    if (mp_image_crop_valid(video)) {
++        // Window pixels per source pixel, from the size of the cropped picture.
++        double sx = (window_w - osd.ml - osd.mr) / (double)mp_rect_w(crop);
++        double sy = (window_h - osd.mt - osd.mb) / (double)mp_rect_h(crop);
++        osd.cl = lrint(crop.x0 * sx);
++        osd.cr = lrint((src_w - crop.x1) * sx);
++        osd.ct = lrint(crop.y0 * sy);
++        osd.cb = lrint((src_h - crop.y1) * sy);
++    }
++
+     *out_src = src;
+     *out_dst = dst;
+     *out_osd = osd;

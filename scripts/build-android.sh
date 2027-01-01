@@ -140,7 +140,7 @@ for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak d
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform android first)"
 done
 
-apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-android-vulkan-zerocopy.patch
+apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-android-vulkan-zerocopy.patch mpv-ass-full-picture-when-cropped.patch
 
 ABI_BUILD_DIR="${BUILD_DIR}/android/${ABI}"
 DEP_PREFIX="${ABI_BUILD_DIR}/prefix"
