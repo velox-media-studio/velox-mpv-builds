@@ -89,6 +89,11 @@ static void tag(CVPixelBufferRef buffer, const struct vf_color *color) {
     CVBufferRemoveAttachment(buffer, kCVImageBufferICCProfileKey);
 }
 
+int vf_apple_av1_hw_supported(void) {
+    /* 'av01' == kCMVideoCodecType_AV1 (named symbol requires macOS 14 / iOS 17 SDK). */
+    return VTIsHardwareDecodeSupported((CMVideoCodecType)0x61763031u) ? 1 : 0;
+}
+
 int vf_apple_transfer(struct vf_converter *c, const AVFrame *frame, const struct vf_color *color,
                       int width, int height, AVFrame *small) {
     if (!c->apple && !(c->apple = av_mallocz(sizeof(*c->apple))))
@@ -121,8 +126,13 @@ int vf_apple_transfer(struct vf_converter *c, const AVFrame *frame, const struct
     }
     const uint8_t *from = CVPixelBufferGetBaseAddress(t->target);
     size_t stride = CVPixelBufferGetBytesPerRow(t->target);
-    for (int y = 0; y < height; y++)
-        memcpy(c->scaled + (size_t)y * width * 4, from + y * stride, (size_t)width * 4);
+    for (int y = 0; y < height; y++) {
+        const uint8_t *src = from + (size_t)y * stride;
+        uint8_t *dst = c->scaled + (size_t)y * width * 4;
+        memcpy(dst, src, (size_t)width * 4);
+        for (int x = 0; x < width; x++)
+            dst[(size_t)x * 4 + 3] = 255;
+    }
     vf_apple_unmap(a);
     return 0;
 }

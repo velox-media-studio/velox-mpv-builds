@@ -31,6 +31,9 @@ struct vf_apple; /* VideoToolbox scaling state */
 struct vf_converter {
     int longest_side;
     struct SwsContext *sws;
+    struct SwsContext *sws_configured;
+    int sws_space;
+    int sws_full_range;
     uint8_t *scaled; /* before turning */
     size_t scaled_size;
     uint8_t *wide; /* 16-bit intermediate for HDR */
@@ -50,6 +53,8 @@ void vf_converter_free(struct vf_converter *c);
 int vf_needs_luma_only(const AVCodecParameters *par);
 
 #ifdef __APPLE__
+/* True when the current Apple device has a hardware AV1 decoder. */
+int vf_apple_av1_hw_supported(void);
 /* Scales and converts a VideoToolbox frame into c->scaled. With small set it
  * only scales, keeping the colours, and maps the result into that frame until
  * vf_apple_unmap. 0 on success. */
