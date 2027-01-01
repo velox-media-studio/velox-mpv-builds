@@ -1,0 +1,17 @@
+Do not call fstatfs() on iOS: Apple's privacy rules list it as a required
+reason API, and no listed reason covers detecting network filesystems.
+
+--- a/meson.build
++++ b/meson.build
+@@ -601,7 +601,10 @@
+                                                               prefix: '#include <pthread.h>\n#include <pthread_np.h>')}
+ endif
+ 
+-features += {'bsd-fstatfs': cc.has_function('fstatfs', prefix: '#include <sys/mount.h>\n#include <sys/param.h>')}
++# iOS has no approved reason for reading filesystem information.
++ios_target = cc.has_header('TargetConditionals.h') and cc.get_define(
++    'TARGET_OS_IPHONE', prefix: '#include <TargetConditionals.h>') == '1'
++features += {'bsd-fstatfs': not ios_target and cc.has_function('fstatfs', prefix: '#include <sys/mount.h>\n#include <sys/param.h>')}
+ 
+ features += {'linux-fstatfs': cc.has_function('fstatfs', prefix: '#include <sys/vfs.h>')}
+ 

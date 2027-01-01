@@ -72,8 +72,8 @@ Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
 `mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
-Android), then `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch` and
-`mpv-metal-context.patch` (Apple only).
+Android), then `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
+`mpv-metal-context.patch` and `mpv-no-fstatfs-on-ios.patch` (Apple only).
 
 The libplacebo patches are applied in the order of their numbers, to the Apple
 build only:
@@ -102,6 +102,11 @@ SPIRV-Cross is offered under Apache-2.0 or MIT (see the SPDX lines in its
 sources and its `LICENSES` directory); this build uses it under MIT.
 
 The Android build applies no libplacebo patch and has no Metal code.
+
+Both Apple frameworks carry a `PrivacyInfo.xcprivacy` (at the framework root
+on iOS, in `Resources` on macOS) from `config/privacy/`. `build-apple.sh` checks
+with `tests/apple/check-privacy.sh` that the declared categories match the
+system functions each library imports.
 
 Apple builds use VideoToolbox hardware decode and the LGPL configuration. The iOS build uses
 `audiounit` for audio. It turns off AppKit (`cocoa`), the CoreAudio HAL,

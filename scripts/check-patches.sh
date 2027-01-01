@@ -15,7 +15,7 @@ load_versions
 
 # Both platforms apply moltenvk and vulkan-dynamic-1.1; Apple applies the rest too.
 apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
-  mpv-metal-context.patch
+  mpv-metal-context.patch mpv-no-fstatfs-on-ios.patch
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
 apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch
