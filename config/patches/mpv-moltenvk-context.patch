@@ -110,7 +110,7 @@ new file mode 100644
 index 0000000..c12a8e4
 --- /dev/null
 +++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,976 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -128,15 +128,14 @@ index 0000000..c12a8e4
 + * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +
++#include <dispatch/dispatch.h>
 +#include <math.h>
 +#include <pthread.h>
 +
 +#include <TargetConditionals.h>
 +#import <Foundation/Foundation.h>
 +#import <QuartzCore/QuartzCore.h>
-+#if TARGET_OS_IPHONE
-+#include <dispatch/dispatch.h>
-+#else
++#if !TARGET_OS_IPHONE
 +#include <CoreGraphics/CoreGraphics.h>
 +#include <CoreVideo/CoreVideo.h>
 +#endif
@@ -176,19 +175,110 @@ index 0000000..c12a8e4
 +    return true;
 +}
 +
-+// Observes CAMetalLayer geometry, visibility, scale, and display vsync ticks
-+// without idle polling, per-frame CA reads, or UIKit/AppKit link dependencies.
++#if TARGET_OS_IPHONE
++static double get_ios_max_fps(void)
++{
++    Class screen_class = NSClassFromString(@"UIScreen");
++    if (screen_class && [screen_class respondsToSelector:@selector(mainScreen)]) {
++        id screen = [screen_class performSelector:@selector(mainScreen)];
++        if (screen) {
++            NSNumber *fps_num = [screen valueForKey:@"maximumFramesPerSecond"];
++            double fps = [fps_num doubleValue];
++            if (fps > 0.0)
++                return fps;
++        }
++    }
++    return 0.0;
++}
++#else
++// Main thread only. Walks up the CALayer tree so sublayers whose delegate is
++// intentionally nil still find their hosting NSWindow without linking AppKit.
++static id window_of_layer(CALayer *layer)
++{
++    SEL win_sel = NSSelectorFromString(@"window");
++    for (CALayer *l = layer; l; l = l.superlayer) {
++        id owner = l.delegate;
++        if (owner && [owner respondsToSelector:win_sel]) {
++            id window = [owner performSelector:win_sel];
++            if (window)
++                return window;
++        }
++    }
++    return nil;
++}
++
++// Main thread only.
++static CGDirectDisplayID resolve_layer_display_id(CAMetalLayer *layer,
++                                                  bool *out_from_window)
++{
++    if (out_from_window)
++        *out_from_window = false;
++
++    id window = window_of_layer(layer);
++    SEL screen_sel = NSSelectorFromString(@"screen");
++    if (window && [window respondsToSelector:screen_sel]) {
++        id screen = [window performSelector:screen_sel];
++        SEL desc_sel = NSSelectorFromString(@"deviceDescription");
++        if (screen && [screen respondsToSelector:desc_sel]) {
++            NSDictionary *desc = [screen performSelector:desc_sel];
++            NSNumber *num = [desc objectForKey:@"NSScreenNumber"];
++            if (num) {
++                CGDirectDisplayID did = (CGDirectDisplayID)[num unsignedIntValue];
++                if (did != kCGNullDirectDisplay) {
++                    if (out_from_window)
++                        *out_from_window = true;
++                    return did;
++                }
++            }
++        }
++    }
++    return CGMainDisplayID();
++}
++
++static double get_macos_display_fps(CGDirectDisplayID display)
++{
++    if (display == kCGNullDirectDisplay)
++        display = CGMainDisplayID();
++    double fps = 0.0;
++    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
++    if (mode) {
++        fps = CGDisplayModeGetRefreshRate(mode);
++        CGDisplayModeRelease(mode);
++    }
++    if (fps <= 0.0) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        CVDisplayLinkRef link = NULL;
++        if (CVDisplayLinkCreateWithCGDisplay(display, &link) == kCVReturnSuccess && link) {
++            CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
++            if (!(period.flags & kCVTimeIsIndefinite) && period.timeValue > 0)
++                fps = (double)period.timeScale / (double)period.timeValue;
++            CVDisplayLinkRelease(link);
++        }
++#pragma clang diagnostic pop
++    }
++    return fps;
++}
++#endif
++
++// Observes CAMetalLayer geometry, visibility, scale, and on-demand display
++// vsync ticks without idle polling, per-frame CA reads, or UIKit/AppKit link
++// dependencies.
 +@interface MpvMoltenVKLayerObserver : NSObject {
 +@public
 +    pthread_mutex_t lock;
 +    struct vo *vo;
++    struct mp_log *log;
++    CAMetalLayer *layer_ref;
 +    int width;
 +    int height;
 +    double scale;
 +    bool valid;
 +    bool dpi_changed;
++    bool screen_changed;
 +    bool hidden;
 +    bool in_background;
++    bool display_sync_enabled;
 +    bool detached;
 +
 +    int64_t last_display_time;
@@ -196,15 +286,26 @@ index 0000000..c12a8e4
 +#if TARGET_OS_IPHONE
 +    CADisplayLink *display_link;
 +#else
++    CGDirectDisplayID display_id;
++    bool display_resolved;
++    bool display_logged;
 +    CVDisplayLinkRef display_link;
 +    int64_t prev_host_ns;
 +#endif
 +}
-+- (instancetype)initWithVO:(struct vo *)vo layer:(CAMetalLayer *)layer;
++- (instancetype)initWithVO:(struct vo *)vo
++                       log:(struct mp_log *)log
++                     layer:(CAMetalLayer *)layer
++               displaySync:(bool)display_sync;
++- (void)setDisplaySyncEnabled:(bool)enabled;
 +- (void)detachFromLayer:(CAMetalLayer *)layer;
-+- (bool)copyWidth:(int *)width height:(int *)height dpiChanged:(bool *)out_dpi;
++- (bool)copyWidth:(int *)width
++           height:(int *)height
++       dpiChanged:(bool *)out_dpi
++    screenChanged:(bool *)out_screen;
 +- (double)copyScale;
 +- (bool)isVisible;
++- (double)currentDisplayFPS;
 +- (void)fillVsync:(struct vo_vsync_info *)info;
 +@end
 +
@@ -232,7 +333,7 @@ index 0000000..c12a8e4
 +    }
 +
 +    pthread_mutex_lock(&obs->lock);
-+    if (!obs->detached) {
++    if (!obs->detached && obs->display_sync_enabled) {
 +        int64_t dur_ns = nominal_ns;
 +        if (obs->prev_host_ns > 0 && out_ns > obs->prev_host_ns) {
 +            int64_t delta = out_ns - obs->prev_host_ns;
@@ -253,7 +354,10 @@ index 0000000..c12a8e4
 +
 +@implementation MpvMoltenVKLayerObserver
 +
-+- (instancetype)initWithVO:(struct vo *)vo layer:(CAMetalLayer *)layer
++- (instancetype)initWithVO:(struct vo *)vo
++                       log:(struct mp_log *)log
++                     layer:(CAMetalLayer *)layer
++               displaySync:(bool)display_sync
 +{
 +    self = [super init];
 +    if (!self)
@@ -261,9 +365,13 @@ index 0000000..c12a8e4
 +
 +    pthread_mutex_init(&lock, NULL);
 +    self->vo = vo;
++    self->log = log;
++    self->layer_ref = [layer retain];
 +    detached = false;
 +    dpi_changed = false;
++    screen_changed = false;
 +    in_background = false;
++    display_sync_enabled = false;
 +    hidden = layer.hidden;
 +    valid = compute_layer_geometry(layer, &width, &height, &scale);
 +
@@ -291,52 +399,96 @@ index 0000000..c12a8e4
 +           selector:@selector(onAppWillEnterForeground:)
 +               name:@"UIApplicationWillEnterForegroundNotification"
 +             object:nil];
-+
-+    // Attach CADisplayLink asynchronously on the main runloop without blocking
-+    // headless callers that do not pump the main queue.
-+    dispatch_async(dispatch_get_main_queue(), ^{
-+        pthread_mutex_lock(&self->lock);
-+        bool is_detached = self->detached;
-+        bool paused = self->in_background;
-+        pthread_mutex_unlock(&self->lock);
-+
-+        if (!is_detached) {
-+            CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self
-+                                                              selector:@selector(onDisplayLink:)];
-+            if (link) {
-+                link.paused = paused;
-+                [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-+                pthread_mutex_lock(&self->lock);
-+                if (self->detached) {
-+                    pthread_mutex_unlock(&self->lock);
-+                    [link invalidate];
-+                } else {
-+                    self->display_link = [link retain];
-+                    pthread_mutex_unlock(&self->lock);
-+                }
-+            }
-+        }
-+    });
 +#else
-+#pragma clang diagnostic push
-+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-+    CVDisplayLinkRef link = NULL;
-+    if (CVDisplayLinkCreateWithCGDisplay(CGMainDisplayID(), &link) == kCVReturnSuccess && link) {
-+        if (CVDisplayLinkSetOutputCallback(link, moltenvk_display_link_cb, self) == kCVReturnSuccess &&
-+            CVDisplayLinkStart(link) == kCVReturnSuccess)
-+        {
-+            display_link = link;
-+        } else {
-+            CVDisplayLinkRelease(link);
-+        }
-+    }
-+#pragma clang diagnostic pop
++    display_id = CGMainDisplayID();
++    display_resolved = false;
++    display_logged = false;
++    // Observe AppKit screen notifications by string name to avoid linking AppKit.
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++    [nc addObserver:self
++           selector:@selector(onWindowDidChangeScreen:)
++               name:@"NSWindowDidChangeScreenNotification"
++             object:nil];
++    [nc addObserver:self
++           selector:@selector(onScreenParametersDidChange:)
++               name:@"NSApplicationDidChangeScreenParametersNotification"
++             object:nil];
++
++    // Resolve the actual display for the layer asynchronously on the main queue
++    // without blocking headless callers that do not pump the main queue.
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [self refreshMacDisplayOnMainThread];
++    });
 +#endif
++
++    if (display_sync)
++        [self setDisplaySyncEnabled:true];
 +
 +    return self;
 +}
 +
 +#if TARGET_OS_IPHONE
++- (void)startIOSDisplayLink
++{
++    // Attach CADisplayLink asynchronously on the main runloop without blocking
++    // headless callers that do not pump the main queue.
++    dispatch_async(dispatch_get_main_queue(), ^{
++        pthread_mutex_lock(&self->lock);
++        bool should_run = !self->detached && self->display_sync_enabled && !self->display_link;
++        bool paused = self->in_background;
++        pthread_mutex_unlock(&self->lock);
++
++        if (!should_run)
++            return;
++
++        CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self
++                                                          selector:@selector(onDisplayLink:)];
++        if (!link)
++            return;
++
++        // Avoid pinning ProMotion displays to 120 Hz when lower cadence suffices.
++        double max_fps = get_ios_max_fps();
++        if (max_fps <= 0.0)
++            max_fps = 60.0;
++        float min_fps = max_fps < 24.0 ? (float)max_fps : 24.0f;
++        link.preferredFrameRateRange = CAFrameRateRangeMake(min_fps, (float)max_fps, 0.0f);
++        link.paused = paused;
++        [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
++
++        pthread_mutex_lock(&self->lock);
++        if (self->detached || !self->display_sync_enabled || self->display_link) {
++            pthread_mutex_unlock(&self->lock);
++            [link invalidate];
++        } else {
++            self->display_link = [link retain];
++            pthread_mutex_unlock(&self->lock);
++        }
++    });
++}
++
++- (void)stopIOSDisplayLink
++{
++    CADisplayLink *link = nil;
++    pthread_mutex_lock(&lock);
++    link = display_link;
++    display_link = nil;
++    last_display_time = 0;
++    vsync_duration = 0;
++    pthread_mutex_unlock(&lock);
++
++    if (link) {
++        if ([NSThread isMainThread]) {
++            [link invalidate];
++            [link release];
++        } else {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                [link invalidate];
++                [link release];
++            });
++        }
++    }
++}
++
 +- (void)onDisplayLink:(CADisplayLink *)link
 +{
 +    CFTimeInterval target_ts = link.targetTimestamp;
@@ -352,7 +504,7 @@ index 0000000..c12a8e4
 +        dur_ns = (int64_t)llround(link.duration * 1e9);
 +
 +    pthread_mutex_lock(&lock);
-+    if (!detached) {
++    if (!detached && display_sync_enabled) {
 +        if (out_ns > 0)
 +            last_display_time = out_ns;
 +        if (dur_ns >= MP_TIME_MS_TO_NS(2) && dur_ns <= MP_TIME_MS_TO_NS(100))
@@ -394,7 +546,190 @@ index 0000000..c12a8e4
 +        [link release];
 +    }
 +}
++#else
++- (void)startMacDisplayLink
++{
++    pthread_mutex_lock(&lock);
++    bool should_start = !detached && display_sync_enabled && !display_link;
++    CGDirectDisplayID target_display = display_id;
++    pthread_mutex_unlock(&lock);
++
++    if (!should_start)
++        return;
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    CVDisplayLinkRef link = NULL;
++    if (CVDisplayLinkCreateWithCGDisplay(target_display, &link) != kCVReturnSuccess || !link)
++        return;
++    if (CVDisplayLinkSetOutputCallback(link, moltenvk_display_link_cb, self) != kCVReturnSuccess ||
++        CVDisplayLinkStart(link) != kCVReturnSuccess)
++    {
++        CVDisplayLinkRelease(link);
++        return;
++    }
++
++    CVDisplayLinkRef update_link = NULL;
++    CGDirectDisplayID update_display = kCGNullDirectDisplay;
++
++    pthread_mutex_lock(&lock);
++    if (detached || !display_sync_enabled || display_link) {
++        pthread_mutex_unlock(&lock);
++        CVDisplayLinkStop(link);
++        CVDisplayLinkRelease(link);
++        return;
++    }
++    display_link = link;
++    if (display_id != target_display) {
++        update_link = CVDisplayLinkRetain(link);
++        update_display = display_id;
++    }
++    pthread_mutex_unlock(&lock);
++
++    if (update_link) {
++        CVDisplayLinkSetCurrentCGDisplay(update_link, update_display);
++        CVDisplayLinkRelease(update_link);
++    }
++#pragma clang diagnostic pop
++}
++
++- (void)stopMacDisplayLink
++{
++    CVDisplayLinkRef link = NULL;
++    pthread_mutex_lock(&lock);
++    link = display_link;
++    display_link = NULL;
++    prev_host_ns = 0;
++    last_display_time = 0;
++    vsync_duration = 0;
++    pthread_mutex_unlock(&lock);
++
++    if (link) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        CVDisplayLinkStop(link);
++        CVDisplayLinkRelease(link);
++#pragma clang diagnostic pop
++    }
++}
++
++- (void)refreshMacDisplayOnMainThread
++{
++    CAMetalLayer *layer = nil;
++    pthread_mutex_lock(&lock);
++    if (!detached && layer_ref)
++        layer = [layer_ref retain];
++    pthread_mutex_unlock(&lock);
++
++    if (!layer)
++        return;
++
++    bool from_window = false;
++    CGDirectDisplayID new_id = resolve_layer_display_id(layer, &from_window);
++    [layer release];
++
++    CVDisplayLinkRef link = NULL;
++    pthread_mutex_lock(&lock);
++    if (!detached) {
++        bool resolved_now = from_window && !display_resolved;
++        bool should_log = false;
++        if (from_window)
++            display_resolved = true;
++        if (new_id != display_id) {
++            display_id = new_id;
++            screen_changed = true;
++            prev_host_ns = 0;
++            last_display_time = 0;
++            vsync_duration = 0;
++            if (display_link) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                link = CVDisplayLinkRetain(display_link);
++#pragma clang diagnostic pop
++            }
++            if (vo)
++                vo_wakeup(vo);
++            should_log = true;
++        } else if (resolved_now || !display_logged) {
++            should_log = true;
++        }
++        if (should_log && log) {
++            display_logged = true;
++            mp_verbose(log, "Using display 0x%x (%s)\n", (unsigned)new_id,
++                       from_window ? "window screen" : "main display fallback");
++        }
++    }
++    pthread_mutex_unlock(&lock);
++
++    if (link) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        CVDisplayLinkSetCurrentCGDisplay(link, new_id);
++        CVDisplayLinkRelease(link);
++#pragma clang diagnostic pop
++    }
++}
++
++- (void)onWindowDidChangeScreen:(NSNotification *)note
++{
++    CAMetalLayer *layer = nil;
++    pthread_mutex_lock(&lock);
++    if (!detached && layer_ref)
++        layer = [layer_ref retain];
++    pthread_mutex_unlock(&lock);
++
++    if (!layer)
++        return;
++
++    id layer_win = window_of_layer(layer);
++    [layer release];
++
++    if (layer_win && note.object && note.object != layer_win)
++        return;
++
++    [self refreshMacDisplayOnMainThread];
++}
++
++- (void)onScreenParametersDidChange:(NSNotification *)note
++{
++    (void)note;
++    [self refreshMacDisplayOnMainThread];
++
++    pthread_mutex_lock(&lock);
++    if (!detached) {
++        screen_changed = true;
++        prev_host_ns = 0;
++        last_display_time = 0;
++        vsync_duration = 0;
++        if (vo)
++            vo_wakeup(vo);
++    }
++    pthread_mutex_unlock(&lock);
++}
 +#endif
++
++- (void)setDisplaySyncEnabled:(bool)enabled
++{
++    pthread_mutex_lock(&lock);
++    if (detached || display_sync_enabled == enabled) {
++        pthread_mutex_unlock(&lock);
++        return;
++    }
++    display_sync_enabled = enabled;
++    pthread_mutex_unlock(&lock);
++
++#if TARGET_OS_IPHONE
++    if (enabled)
++        [self startIOSDisplayLink];
++    else
++        [self stopIOSDisplayLink];
++#else
++    if (enabled)
++        [self startMacDisplayLink];
++    else
++        [self stopMacDisplayLink];
++#endif
++}
 +
 +- (void)detachFromLayer:(CAMetalLayer *)layer
 +{
@@ -410,43 +745,25 @@ index 0000000..c12a8e4
 +                      context:kMpvMoltenVKLayerContext];
 +    }
 +
-+#if TARGET_OS_IPHONE
 +    [[NSNotificationCenter defaultCenter] removeObserver:self];
-+    CADisplayLink *link = nil;
++
++    CAMetalLayer *old_layer = nil;
 +    pthread_mutex_lock(&lock);
 +    detached = true;
++    display_sync_enabled = false;
 +    vo = NULL;
-+    link = display_link;
-+    display_link = nil;
++    log = NULL;
++    old_layer = layer_ref;
++    layer_ref = nil;
 +    pthread_mutex_unlock(&lock);
 +
-+    if (link) {
-+        if ([NSThread isMainThread]) {
-+            [link invalidate];
-+            [link release];
-+        } else {
-+            dispatch_async(dispatch_get_main_queue(), ^{
-+                [link invalidate];
-+                [link release];
-+            });
-+        }
-+    }
++    if (old_layer)
++        [old_layer release];
++
++#if TARGET_OS_IPHONE
++    [self stopIOSDisplayLink];
 +#else
-+    CVDisplayLinkRef link = NULL;
-+    pthread_mutex_lock(&lock);
-+    detached = true;
-+    vo = NULL;
-+    link = display_link;
-+    display_link = NULL;
-+    pthread_mutex_unlock(&lock);
-+
-+    if (link) {
-+#pragma clang diagnostic push
-+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-+        CVDisplayLinkStop(link);
-+        CVDisplayLinkRelease(link);
-+#pragma clang diagnostic pop
-+    }
++    [self stopMacDisplayLink];
 +#endif
 +}
 +
@@ -468,6 +785,7 @@ index 0000000..c12a8e4
 +    double new_scale = 0.0;
 +    bool ok = compute_layer_geometry(layer, &w, &h, &new_scale);
 +    bool new_hidden = layer.hidden;
++    bool need_display_refresh = false;
 +
 +    pthread_mutex_lock(&lock);
 +    bool geom_changed = ok && (!valid || w != width || h != height);
@@ -483,12 +801,32 @@ index 0000000..c12a8e4
 +        dpi_changed = true;
 +    }
 +    hidden = new_hidden;
++#if !TARGET_OS_IPHONE
++    need_display_refresh = !detached && (!display_resolved || scale_changed);
++#endif
 +    if (!detached && (geom_changed || scale_changed || became_visible) && vo)
 +        vo_wakeup(vo);
 +    pthread_mutex_unlock(&lock);
++
++#if !TARGET_OS_IPHONE
++    if (need_display_refresh) {
++        if ([NSThread isMainThread]) {
++            [self refreshMacDisplayOnMainThread];
++        } else {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                [self refreshMacDisplayOnMainThread];
++            });
++        }
++    }
++#else
++    (void)need_display_refresh;
++#endif
 +}
 +
-+- (bool)copyWidth:(int *)out_width height:(int *)out_height dpiChanged:(bool *)out_dpi
++- (bool)copyWidth:(int *)out_width
++           height:(int *)out_height
++       dpiChanged:(bool *)out_dpi
++    screenChanged:(bool *)out_screen
 +{
 +    pthread_mutex_lock(&lock);
 +    bool ok = valid && width > 0 && height > 0;
@@ -499,6 +837,10 @@ index 0000000..c12a8e4
 +    if (out_dpi) {
 +        *out_dpi = dpi_changed;
 +        dpi_changed = false;
++    }
++    if (out_screen) {
++        *out_screen = screen_changed;
++        screen_changed = false;
 +    }
 +    pthread_mutex_unlock(&lock);
 +    return ok;
@@ -520,17 +862,31 @@ index 0000000..c12a8e4
 +    return vis;
 +}
 +
++- (double)currentDisplayFPS
++{
++#if TARGET_OS_IPHONE
++    return get_ios_max_fps();
++#else
++    pthread_mutex_lock(&lock);
++    CGDirectDisplayID did = display_id;
++    pthread_mutex_unlock(&lock);
++    return get_macos_display_fps(did);
++#endif
++}
++
 +- (void)fillVsync:(struct vo_vsync_info *)info
 +{
 +    int64_t display_time = 0;
 +    int64_t duration = 0;
++    bool active = false;
 +
 +    pthread_mutex_lock(&lock);
++    active = display_sync_enabled && !detached;
 +    display_time = last_display_time;
 +    duration = vsync_duration;
 +    pthread_mutex_unlock(&lock);
 +
-+    if (display_time <= 0 || duration <= 0)
++    if (!active || display_time <= 0 || duration <= 0)
 +        return;
 +
 +    int64_t now = mp_time_ns();
@@ -562,44 +918,6 @@ index 0000000..c12a8e4
 +    MpvMoltenVKLayerObserver *observer;
 +};
 +
-+static double get_display_fps(void)
-+{
-+#if TARGET_OS_IPHONE
-+    Class screen_class = NSClassFromString(@"UIScreen");
-+    if (screen_class && [screen_class respondsToSelector:@selector(mainScreen)]) {
-+        id screen = [screen_class performSelector:@selector(mainScreen)];
-+        if (screen) {
-+            NSNumber *fps_num = [screen valueForKey:@"maximumFramesPerSecond"];
-+            double fps = [fps_num doubleValue];
-+            if (fps > 0.0)
-+                return fps;
-+        }
-+    }
-+    return 0.0;
-+#else
-+    CGDirectDisplayID display = CGMainDisplayID();
-+    double fps = 0.0;
-+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
-+    if (mode) {
-+        fps = CGDisplayModeGetRefreshRate(mode);
-+        CGDisplayModeRelease(mode);
-+    }
-+    if (fps <= 0.0) {
-+#pragma clang diagnostic push
-+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-+        CVDisplayLinkRef link = NULL;
-+        if (CVDisplayLinkCreateWithCGDisplay(display, &link) == kCVReturnSuccess && link) {
-+            CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
-+            if (!(period.flags & kCVTimeIsIndefinite) && period.timeValue > 0)
-+                fps = (double)period.timeScale / (double)period.timeValue;
-+            CVDisplayLinkRelease(link);
-+        }
-+#pragma clang diagnostic pop
-+    }
-+    return fps;
-+#endif
-+}
-+
 +static bool moltenvk_check_visible(struct ra_ctx *ctx)
 +{
 +    struct priv *p = ctx->priv;
@@ -619,7 +937,7 @@ index 0000000..c12a8e4
 +    struct priv *p = ctx->priv;
 +    int w, h;
 +
-+    if ([p->observer copyWidth:&w height:&h dpiChanged:NULL])
++    if ([p->observer copyWidth:&w height:&h dpiChanged:NULL screenChanged:NULL])
 +        ra_vk_ctx_resize(ctx, w, h);
 +
 +    return true;
@@ -634,7 +952,11 @@ index 0000000..c12a8e4
 +    case VOCTRL_CHECK_EVENTS: {
 +        int w, h;
 +        bool dpi_changed = false;
-+        if ([p->observer copyWidth:&w height:&h dpiChanged:&dpi_changed] &&
++        bool screen_changed = false;
++        if ([p->observer copyWidth:&w
++                            height:&h
++                        dpiChanged:&dpi_changed
++                     screenChanged:&screen_changed] &&
 +            (w != ctx->vo->dwidth || h != ctx->vo->dheight))
 +        {
 +            if (!ra_vk_ctx_resize(ctx, w, h))
@@ -643,10 +965,17 @@ index 0000000..c12a8e4
 +        }
 +        if (dpi_changed)
 +            *events |= VO_EVENT_DPI;
++        if (screen_changed)
++            *events |= VO_EVENT_WIN_STATE;
++        return VO_TRUE;
++    }
++    case VOCTRL_VO_OPTS_CHANGED: {
++        bool want_disp = VS_IS_DISP(ctx->vo->opts->video_sync);
++        [p->observer setDisplaySyncEnabled:want_disp];
 +        return VO_TRUE;
 +    }
 +    case VOCTRL_GET_DISPLAY_FPS: {
-+        double fps = get_display_fps();
++        double fps = [p->observer currentDisplayFPS];
 +        if (fps > 0.0) {
 +            *(double *)arg = fps;
 +            return VO_TRUE;
@@ -711,8 +1040,11 @@ index 0000000..c12a8e4
 +
 +    // mpv builds .m files without ARC, so keep an explicit strong reference.
 +    p->layer = [(CAMetalLayer *)obj retain];
++    bool want_disp = VS_IS_DISP(ctx->vo->opts->video_sync);
 +    p->observer = [[MpvMoltenVKLayerObserver alloc] initWithVO:ctx->vo
-+                                                         layer:p->layer];
++                                                           log:ctx->log
++                                                         layer:p->layer
++                                                   displaySync:want_disp];
 +    if (!p->observer)
 +        goto error;
 +
