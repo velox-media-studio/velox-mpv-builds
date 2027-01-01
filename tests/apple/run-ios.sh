@@ -51,7 +51,13 @@ SCREENSHOT_DIR="$(cd "$SCREENSHOT_DIR" && pwd)"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/velox-ios-test.XXXXXX")"
 SERVER_PID=""
 DEVICE_UDID=""
+BOOT_PID=""
+BOOT_TIMEOUT="${VELOX_SIM_BOOT_TIMEOUT:-300}"
 cleanup() {
+  if [ -n "$BOOT_PID" ]; then
+    kill "$BOOT_PID" 2>/dev/null || true
+    wait "$BOOT_PID" 2>/dev/null || true
+  fi
   if [ -n "$SERVER_PID" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -63,6 +69,47 @@ cleanup() {
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT INT TERM
+
+# `simctl bootstatus` has no time limit of its own. Returns 124 after
+# BOOT_TIMEOUT seconds, otherwise the status of bootstatus.
+wait_for_boot() {
+  local deadline status=0
+  deadline=$((SECONDS + BOOT_TIMEOUT))
+  xcrun simctl bootstatus "$1" -b &
+  BOOT_PID=$!
+  while kill -0 "$BOOT_PID" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      # Stop waiting before the caller shuts the device down: a shutdown makes
+      # bootstatus return as if the boot had finished.
+      kill "$BOOT_PID" 2>/dev/null || true
+      wait "$BOOT_PID" 2>/dev/null || true
+      BOOT_PID=""
+      return 124
+    fi
+    sleep 1
+  done
+  wait "$BOOT_PID" || status=$?
+  BOOT_PID=""
+  return "$status"
+}
+
+# Boots the device, restarting it once if the boot does not finish in time.
+boot_simulator() {
+  local attempt status
+  for attempt in 1 2; do
+    status=0
+    wait_for_boot "$1" || status=$?
+    [ "$status" -ne 0 ] || return 0
+    if [ "$status" -ne 124 ]; then
+      echo "simulator $1 failed to boot (bootstatus exit ${status})" >&2
+      return 1
+    fi
+    echo "simulator $1 did not boot within ${BOOT_TIMEOUT}s (attempt ${attempt} of 2)" >&2
+    xcrun simctl shutdown "$1" >/dev/null 2>&1 || true
+  done
+  echo "simulator $1 did not boot after a restart; giving up" >&2
+  return 1
+}
 
 SMOKE_ASSETS="${TMP_ROOT}/smoke-assets"
 RENDER_ASSETS="${TMP_ROOT}/render-assets"
@@ -127,8 +174,7 @@ for runtime_version in $RUNTIMES; do
   DEVICE_UDID="$(xcrun simctl create "$DEVICE_NAME" "$DEVICE_TYPE" "$runtime_id")"
   echo "== iOS ${runtime_version} (${DEVICE_UDID}) =="
   echo "boot: $(date '+%H:%M:%S')"
-  xcrun simctl boot "$DEVICE_UDID"
-  xcrun simctl bootstatus "$DEVICE_UDID" -b
+  boot_simulator "$DEVICE_UDID"
 
   LOG="${TMP_ROOT}/ios-${runtime_version}.log"
   echo "smoke: $(date '+%H:%M:%S')"
