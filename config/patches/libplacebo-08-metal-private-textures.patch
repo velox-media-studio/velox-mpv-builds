@@ -1,0 +1,31 @@
+What: Use MTLStorageModePrivate for GPU-only Metal textures (render targets, FBOs, and storage images without host_writable/host_readable/initial_data) so Apple TBDR GPUs can enable lossless compression and tile memory optimizations.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/gpu_tex.m b/src/metal/gpu_tex.m
+index 95a1c90..23b808d 100644
+--- a/src/metal/gpu_tex.m
++++ b/src/metal/gpu_tex.m
+@@ -109,12 +109,17 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
+         desc.sampleCount = 1;
+         desc.arrayLength = 1;
+ 
+-        MTLStorageMode storage = MTLStorageModeShared;
++        MTLStorageMode storage;
++        if (!params->host_writable && !params->host_readable && !params->initial_data) {
++            storage = MTLStorageModePrivate;
++        } else {
++            storage = MTLStorageModeShared;
+ #if TARGET_OS_OSX
+-        // Discrete-GPU Macs cannot allocate shared-storage textures
+-        if (!ctx->dev.hasUnifiedMemory)
+-            storage = MTLStorageModeManaged;
++            // Discrete-GPU Macs cannot allocate shared-storage textures
++            if (!ctx->dev.hasUnifiedMemory)
++                storage = MTLStorageModeManaged;
+ #endif
++        }
+         desc.storageMode = storage;
+ 
+         MTLTextureUsage usage = 0;

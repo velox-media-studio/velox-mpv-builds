@@ -1,17 +1,19 @@
 What: Add Android AImageReader/AHardwareBuffer zero-copy Vulkan interop
-(hwdec_aimagereader_pl.c), enable optional AHB/foreign-queue Vulkan device
-extensions in context.c, and implement dynamic Surface resize (VOCTRL_CHECK_EVENTS)
-in context_android.c. All Vulkan 1.1+ and MediaNDK symbols are resolved dynamically
-at runtime to preserve Android minSdk 26 compatibility.
+(hwdec_aimagereader_pl.c) with an LRU AHardwareBuffer Vulkan import cache,
+double-buffered asynchronous resolve ring, and stream color-space calibration,
+enable optional AHB/foreign-queue Vulkan device extensions in context.c, and
+implement dynamic Surface resize (VOCTRL_CHECK_EVENTS) in context_android.c.
+All Vulkan 1.1+ and MediaNDK symbols are resolved dynamically at runtime to
+preserve Android minSdk 26 compatibility.
 Base: mpv 0.42.0 (applied after mpv-moltenvk-context.patch and mpv-vulkan-dynamic-1.1.patch)
 License: LGPL-2.1-or-later (same as mpv)
 Upstream: none, written for this repository
 
 diff --git a/meson.build b/meson.build
-index a5af887..1e4aec1 100644
+index 66fab49..9a0bf3b 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -1439,6 +1439,9 @@ features += {'android-media-ndk': android_media_ndk.allowed()}
+@@ -1440,6 +1440,9 @@ features += {'android-media-ndk': android_media_ndk.allowed()}
  if features['android-media-ndk']
      # header only, library is dynamically loaded
      sources += files('video/out/hwdec/hwdec_aimagereader.c')
@@ -45,10 +47,10 @@ index 7212078..bac6c9c 100644
      &ra_hwdec_vulkan,
 diff --git a/video/out/hwdec/hwdec_aimagereader_pl.c b/video/out/hwdec/hwdec_aimagereader_pl.c
 new file mode 100644
-index 0000000..7b21cb6
+index 0000000..76f2077
 --- /dev/null
 +++ b/video/out/hwdec/hwdec_aimagereader_pl.c
-@@ -0,0 +1,1569 @@
+@@ -0,0 +1,1989 @@
 +/*
 + * Android AImageReader / AHardwareBuffer zero-copy Vulkan interop for mpv.
 + *
@@ -238,6 +240,9 @@ index 0000000..7b21cb6
 +    PFN_vkQueueSubmit QueueSubmit;
 +};
 +
++#define AHB_CACHE_SIZE 8
++#define RESOLVE_SLOTS 2
++
 +struct priv_owner {
 +    struct mp_hwdec_ctx hwctx;
 +    pl_gpu gpu;
@@ -261,6 +266,9 @@ index 0000000..7b21cb6
 +    media_status_t (*AImage_getHardwareBuffer)(const AImage *, AHardwareBuffer **);
 +    void (*AImage_delete)(AImage *);
 +    void (*AHardwareBuffer_describe)(const AHardwareBuffer *, AHardwareBuffer_Desc *);
++    void (*AHardwareBuffer_acquire)(AHardwareBuffer *);
++    void (*AHardwareBuffer_release)(AHardwareBuffer *);
++    int (*AHardwareBuffer_getId)(const AHardwareBuffer *, uint64_t *);
 +    jobject (*ANativeWindow_toSurface)(JNIEnv *, ANativeWindow *);
 +};
 +
@@ -276,21 +284,25 @@ index 0000000..7b21cb6
 +    VkFilter chroma_filter;
 +};
 +
-+struct priv {
-+    struct mp_log *log;
++// Cached Vulkan import for a recycled AHardwareBuffer from AImageReader's
++// BufferQueue, avoiding per-frame vkCreateImage/vkAllocateMemory/UpdateDescriptorSets.
++struct ahb_cache_entry {
++    bool valid;
++    AHardwareBuffer *hwbuf; // retained via AHardwareBuffer_acquire
++    uint64_t ahb_id;
++    uint32_t width, height;
++    VkFormat format;
++    uint64_t external_format;
++    VkImage img;
++    VkDeviceMemory mem;
++    VkImageView view;
++    VkDescriptorSet desc_set;
++    uint64_t last_used;
++    int active_slot; // -1 when idle, else index into priv.slots[]
++};
 +
-+    mp_mutex lock;
-+    mp_cond cond;
-+    bool image_available;
-+
-+    // Current source AImage + imported VkImage
-+    AImage *image;
-+    VkImage src_img;
-+    VkDeviceMemory src_mem;
-+    VkImageView src_view;
-+
-+    // Output format & target GPU texture
-+    VkFormat dst_vk_fmt;
++// One ring-buffer slot for asynchronous YCbCr resolve -> libplacebo handoff.
++struct resolve_slot {
 +    VkImage dst_img;
 +    VkDeviceMemory dst_mem;
 +    VkImageView dst_view;
@@ -301,22 +313,54 @@ index 0000000..7b21cb6
 +    VkImageLayout dst_layout;
 +    bool dst_valid;
 +
++    VkCommandBuffer cmd;
++    VkFence fence;
++    VkSemaphore resolve_sem;
++    VkSemaphore hold_sem;
++    bool fence_pending;
++    bool resolve_sem_pending;
++    bool hold_sem_pending;
++
++    // AImage kept alive until this slot's resolve fence completes on recycle.
++    AImage *image;
++    int cache_idx; // index into priv.ahb_cache[], or -1
++};
++
++struct priv {
++    struct mp_log *log;
++
++    mp_mutex lock;
++    mp_cond cond;
++    bool image_available;
++
++    // Output format & multi-buffered resolve ring
++    VkFormat dst_vk_fmt;
++    struct resolve_slot slots[RESOLVE_SLOTS];
++    int cur_slot;  // slot currently mapped for mapper_begin/end_access
++    int last_slot; // last valid slot for fallback when no new frame arrived
++    int next_slot; // next ring slot to submit into
++
++    // Cached imported AHardwareBuffers
++    struct ahb_cache_entry ahb_cache[AHB_CACHE_SIZE];
++    uint64_t ahb_use_seq;
++
 +    // Direct zero-copy wrap state (used when AHB format already matches dst_vk_fmt)
 +    bool direct_wrap;
++    AImage *direct_image;
++    VkImage direct_img;
++    VkDeviceMemory direct_mem;
 +    pl_tex direct_pl_tex;
 +    VkImageLayout direct_layout;
++    VkSemaphore direct_hold_sem;
++    bool direct_hold_sem_pending;
 +
 +    // Persistent Vulkan resolve pass resources
 +    VkQueue queue;
 +    VkCommandPool cmd_pool;
-+    VkCommandBuffer cmd;
 +    VkDescriptorPool desc_pool;
 +    VkRenderPass render_pass;
 +    VkShaderModule vert_mod;
 +    VkShaderModule frag_mod;
-+    VkFence fence;
-+    VkSemaphore resolve_sem;
-+    VkSemaphore hold_sem;
 +
 +    // Cached YCbCr conversion + pipeline keyed by AHB format properties
 +    bool ycbcr_valid;
@@ -324,15 +368,10 @@ index 0000000..7b21cb6
 +    VkSamplerYcbcrConversion ycbcr_conv;
 +    VkSampler ycbcr_sampler;
 +    VkDescriptorSetLayout desc_layout;
-+    VkDescriptorSet desc_set;
 +    VkPipelineLayout pipe_layout;
 +    VkPipeline pipeline;
 +
-+    // Synchronization flags
 +    bool accessed;
-+    bool fence_pending;
-+    bool resolve_sem_pending;
-+    bool hold_sem_pending;
 +};
 +
 +static const struct { const char *symbol; size_t offset; } ndk_functions[] = {
@@ -344,6 +383,8 @@ index 0000000..7b21cb6
 +    { "AImage_getHardwareBuffer", offsetof(struct priv_owner, AImage_getHardwareBuffer) },
 +    { "AImage_delete", offsetof(struct priv_owner, AImage_delete) },
 +    { "AHardwareBuffer_describe", offsetof(struct priv_owner, AHardwareBuffer_describe) },
++    { "AHardwareBuffer_acquire", offsetof(struct priv_owner, AHardwareBuffer_acquire) },
++    { "AHardwareBuffer_release", offsetof(struct priv_owner, AHardwareBuffer_release) },
 +    { "ANativeWindow_toSurface", offsetof(struct priv_owner, ANativeWindow_toSurface) },
 +    { NULL, 0 },
 +};
@@ -489,6 +530,8 @@ index 0000000..7b21cb6
 +        }
 +        *(void **)((uint8_t *)p + ndk_functions[i].offset) = fun;
 +    }
++    // Optional (API 31+): globally unique buffer ID for cache lookups.
++    p->AHardwareBuffer_getId = dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId");
 +    return true;
 +}
 +
@@ -561,7 +604,7 @@ index 0000000..7b21cb6
 +    if (!load_ndk_functions(p, hw->log))
 +        return -1;
 +
-+    const int max_images = 3;
++    const int max_images = 4;
 +    media_status_t ret = p->AImageReader_newWithUsage(16, 16,
 +        AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
 +        max_images, &p->reader);
@@ -636,9 +679,97 @@ index 0000000..7b21cb6
 +    mp_mutex_unlock(&p->lock);
 +}
 +
++static void drain_slot(struct priv_owner *o, struct priv *p, int sidx)
++{
++    struct resolve_slot *s = &p->slots[sidx];
++    VkDevice dev = o->vk->device;
++
++    if (s->fence_pending) {
++        o->fn.WaitForFences(dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
++        s->fence_pending = false;
++    }
++    if (s->cache_idx >= 0) {
++        if (p->ahb_cache[s->cache_idx].active_slot == sidx)
++            p->ahb_cache[s->cache_idx].active_slot = -1;
++        s->cache_idx = -1;
++    }
++    if (s->image) {
++        o->AImage_delete(s->image);
++        s->image = NULL;
++    }
++}
++
++static void drain_all_slots(struct priv_owner *o, struct priv *p)
++{
++    for (int i = 0; i < RESOLVE_SLOTS; i++)
++        drain_slot(o, p, i);
++}
++
++static void destroy_ahb_cache_entry(struct priv_owner *o, struct priv *p,
++                                    struct ahb_cache_entry *e)
++{
++    VkDevice dev = o->vk->device;
++    if (e->active_slot >= 0)
++        drain_slot(o, p, e->active_slot);
++    if (e->view) {
++        o->fn.DestroyImageView(dev, e->view, NULL);
++        e->view = VK_NULL_HANDLE;
++    }
++    if (e->img) {
++        o->fn.DestroyImage(dev, e->img, NULL);
++        e->img = VK_NULL_HANDLE;
++    }
++    if (e->mem) {
++        o->fn.FreeMemory(dev, e->mem, NULL);
++        e->mem = VK_NULL_HANDLE;
++    }
++    if (e->hwbuf) {
++        o->AHardwareBuffer_release(e->hwbuf);
++        e->hwbuf = NULL;
++    }
++    e->desc_set = VK_NULL_HANDLE;
++    e->ahb_id = 0;
++    e->width = 0;
++    e->height = 0;
++    e->format = VK_FORMAT_UNDEFINED;
++    e->external_format = 0;
++    e->last_used = 0;
++    e->active_slot = -1;
++    e->valid = false;
++}
++
++static void clear_ahb_cache(struct priv_owner *o, struct priv *p)
++{
++    drain_all_slots(o, p);
++    for (int i = 0; i < AHB_CACHE_SIZE; i++) {
++        if (p->ahb_cache[i].valid || p->ahb_cache[i].hwbuf)
++            destroy_ahb_cache_entry(o, p, &p->ahb_cache[i]);
++    }
++    if (p->desc_pool)
++        o->fn.ResetDescriptorPool(o->vk->device, p->desc_pool, 0);
++}
++
++static void destroy_direct_src(struct priv_owner *o, struct priv *p)
++{
++    VkDevice dev = o->vk->device;
++    if (p->direct_img) {
++        o->fn.DestroyImage(dev, p->direct_img, NULL);
++        p->direct_img = VK_NULL_HANDLE;
++    }
++    if (p->direct_mem) {
++        o->fn.FreeMemory(dev, p->direct_mem, NULL);
++        p->direct_mem = VK_NULL_HANDLE;
++    }
++    if (p->direct_image) {
++        o->AImage_delete(p->direct_image);
++        p->direct_image = NULL;
++    }
++}
++
 +static void destroy_ycbcr_pipeline(struct priv_owner *o, struct priv *p)
 +{
 +    VkDevice dev = o->vk->device;
++    clear_ahb_cache(o, p);
 +    if (p->pipeline) {
 +        o->fn.DestroyPipeline(dev, p->pipeline, NULL);
 +        p->pipeline = VK_NULL_HANDLE;
@@ -646,10 +777,6 @@ index 0000000..7b21cb6
 +    if (p->pipe_layout) {
 +        o->fn.DestroyPipelineLayout(dev, p->pipe_layout, NULL);
 +        p->pipe_layout = VK_NULL_HANDLE;
-+    }
-+    if (p->desc_pool) {
-+        o->fn.ResetDescriptorPool(dev, p->desc_pool, 0);
-+        p->desc_set = VK_NULL_HANDLE;
 +    }
 +    if (p->desc_layout) {
 +        o->fn.DestroyDescriptorSetLayout(dev, p->desc_layout, NULL);
@@ -666,78 +793,64 @@ index 0000000..7b21cb6
 +    p->ycbcr_valid = false;
 +}
 +
-+static void destroy_dst_image(struct ra_hwdec_mapper *mapper)
++static void destroy_slot_dst(struct ra_hwdec_mapper *mapper, int sidx)
 +{
 +    struct priv_owner *o = mapper->owner->priv;
 +    struct priv *p = mapper->priv;
++    struct resolve_slot *s = &p->slots[sidx];
 +    VkDevice dev = o->vk->device;
 +
-+    if (p->dst_ra_tex) {
-+        if (mapper->tex[0] == p->dst_ra_tex)
++    if (s->dst_ra_tex) {
++        if (mapper->tex[0] == s->dst_ra_tex)
 +            mapper->tex[0] = NULL;
-+        ra_tex_free(mapper->ra, &p->dst_ra_tex);
-+        p->dst_pl_tex = NULL;
-+    } else if (p->dst_pl_tex) {
-+        pl_tex_destroy(o->gpu, &p->dst_pl_tex);
++        ra_tex_free(mapper->ra, &s->dst_ra_tex);
++        s->dst_pl_tex = NULL;
++    } else if (s->dst_pl_tex) {
++        pl_tex_destroy(o->gpu, &s->dst_pl_tex);
 +    }
 +
-+    if (p->dst_fb) {
-+        o->fn.DestroyFramebuffer(dev, p->dst_fb, NULL);
-+        p->dst_fb = VK_NULL_HANDLE;
++    if (s->dst_fb) {
++        o->fn.DestroyFramebuffer(dev, s->dst_fb, NULL);
++        s->dst_fb = VK_NULL_HANDLE;
 +    }
-+    if (p->dst_view) {
-+        o->fn.DestroyImageView(dev, p->dst_view, NULL);
-+        p->dst_view = VK_NULL_HANDLE;
++    if (s->dst_view) {
++        o->fn.DestroyImageView(dev, s->dst_view, NULL);
++        s->dst_view = VK_NULL_HANDLE;
 +    }
-+    if (p->dst_img) {
-+        o->fn.DestroyImage(dev, p->dst_img, NULL);
-+        p->dst_img = VK_NULL_HANDLE;
++    if (s->dst_img) {
++        o->fn.DestroyImage(dev, s->dst_img, NULL);
++        s->dst_img = VK_NULL_HANDLE;
 +    }
-+    if (p->dst_mem) {
-+        o->fn.FreeMemory(dev, p->dst_mem, NULL);
-+        p->dst_mem = VK_NULL_HANDLE;
++    if (s->dst_mem) {
++        o->fn.FreeMemory(dev, s->dst_mem, NULL);
++        s->dst_mem = VK_NULL_HANDLE;
 +    }
-+    p->dst_w = 0;
-+    p->dst_h = 0;
-+    p->dst_valid = false;
++    s->dst_w = 0;
++    s->dst_h = 0;
++    s->dst_valid = false;
++    if (p->last_slot == sidx)
++        p->last_slot = -1;
 +}
 +
-+static void destroy_src_image(struct priv_owner *o, struct priv *p)
-+{
-+    VkDevice dev = o->vk->device;
-+    if (p->src_view) {
-+        o->fn.DestroyImageView(dev, p->src_view, NULL);
-+        p->src_view = VK_NULL_HANDLE;
-+    }
-+    if (p->src_img) {
-+        o->fn.DestroyImage(dev, p->src_img, NULL);
-+        p->src_img = VK_NULL_HANDLE;
-+    }
-+    if (p->src_mem) {
-+        o->fn.FreeMemory(dev, p->src_mem, NULL);
-+        p->src_mem = VK_NULL_HANDLE;
-+    }
-+    if (p->image) {
-+        o->AImage_delete(p->image);
-+        p->image = NULL;
-+    }
-+}
-+
-+static bool ensure_dst_image(struct ra_hwdec_mapper *mapper, int w, int h)
++static bool ensure_slot_dst(struct ra_hwdec_mapper *mapper, int sidx, int w, int h)
 +{
 +    struct priv_owner *o = mapper->owner->priv;
 +    struct priv *p = mapper->priv;
++    struct resolve_slot *s = &p->slots[sidx];
 +    VkDevice dev = o->vk->device;
 +
-+    if (p->dst_img && p->dst_w == w && p->dst_h == h)
++    if (s->dst_img && s->dst_w == w && s->dst_h == h)
 +        return true;
 +
-+    if (p->hold_sem_pending || p->resolve_sem_pending) {
++    drain_slot(o, p, sidx);
++    if (s->hold_sem_pending || s->resolve_sem_pending) {
 +        pl_gpu_finish(o->gpu);
-+        p->hold_sem_pending = false;
-+        p->resolve_sem_pending = false;
++        for (int i = 0; i < RESOLVE_SLOTS; i++) {
++            p->slots[i].hold_sem_pending = false;
++            p->slots[i].resolve_sem_pending = false;
++        }
 +    }
-+    destroy_dst_image(mapper);
++    destroy_slot_dst(mapper, sidx);
 +
 +    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 +                              VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -754,11 +867,11 @@ index 0000000..7b21cb6
 +        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 +        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 +    };
-+    if (o->fn.CreateImage(dev, &ici, NULL, &p->dst_img) != VK_SUCCESS)
++    if (o->fn.CreateImage(dev, &ici, NULL, &s->dst_img) != VK_SUCCESS)
 +        goto error;
 +
 +    VkMemoryRequirements req;
-+    o->fn.GetImageMemoryRequirements(dev, p->dst_img, &req);
++    o->fn.GetImageMemoryRequirements(dev, s->dst_img, &req);
 +    int mem_idx = find_memory_type(&o->mem_props, req.memoryTypeBits,
 +                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 +    if (mem_idx < 0)
@@ -766,7 +879,7 @@ index 0000000..7b21cb6
 +
 +    VkMemoryDedicatedAllocateInfo ded = {
 +        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-+        .image = p->dst_img,
++        .image = s->dst_img,
 +    };
 +    VkMemoryAllocateInfo mai = {
 +        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -774,14 +887,14 @@ index 0000000..7b21cb6
 +        .allocationSize = req.size,
 +        .memoryTypeIndex = (uint32_t)mem_idx,
 +    };
-+    if (o->fn.AllocateMemory(dev, &mai, NULL, &p->dst_mem) != VK_SUCCESS)
++    if (o->fn.AllocateMemory(dev, &mai, NULL, &s->dst_mem) != VK_SUCCESS)
 +        goto error;
-+    if (o->fn.BindImageMemory(dev, p->dst_img, p->dst_mem, 0) != VK_SUCCESS)
++    if (o->fn.BindImageMemory(dev, s->dst_img, s->dst_mem, 0) != VK_SUCCESS)
 +        goto error;
 +
 +    VkImageViewCreateInfo vci = {
 +        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-+        .image = p->dst_img,
++        .image = s->dst_img,
 +        .viewType = VK_IMAGE_VIEW_TYPE_2D,
 +        .format = p->dst_vk_fmt,
 +        .subresourceRange = {
@@ -790,45 +903,45 @@ index 0000000..7b21cb6
 +            .layerCount = 1,
 +        },
 +    };
-+    if (o->fn.CreateImageView(dev, &vci, NULL, &p->dst_view) != VK_SUCCESS)
++    if (o->fn.CreateImageView(dev, &vci, NULL, &s->dst_view) != VK_SUCCESS)
 +        goto error;
 +
 +    VkFramebufferCreateInfo fci = {
 +        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
 +        .renderPass = p->render_pass,
 +        .attachmentCount = 1,
-+        .pAttachments = &p->dst_view,
++        .pAttachments = &s->dst_view,
 +        .width = (uint32_t)w,
 +        .height = (uint32_t)h,
 +        .layers = 1,
 +    };
-+    if (o->fn.CreateFramebuffer(dev, &fci, NULL, &p->dst_fb) != VK_SUCCESS)
++    if (o->fn.CreateFramebuffer(dev, &fci, NULL, &s->dst_fb) != VK_SUCCESS)
 +        goto error;
 +
-+    p->dst_pl_tex = pl_vulkan_wrap(o->gpu, pl_vulkan_wrap_params(
-+        .image = p->dst_img,
++    s->dst_pl_tex = pl_vulkan_wrap(o->gpu, pl_vulkan_wrap_params(
++        .image = s->dst_img,
 +        .width = w,
 +        .height = h,
 +        .format = p->dst_vk_fmt,
 +        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
 +    ));
-+    if (!p->dst_pl_tex)
++    if (!s->dst_pl_tex)
 +        goto error;
 +
 +    struct ra_tex *ratex = talloc_ptrtype(NULL, ratex);
-+    if (!mppl_wrap_tex(mapper->ra, p->dst_pl_tex, ratex)) {
++    if (!mppl_wrap_tex(mapper->ra, s->dst_pl_tex, ratex)) {
 +        talloc_free(ratex);
 +        goto error;
 +    }
 +
-+    p->dst_ra_tex = ratex;
-+    p->dst_w = w;
-+    p->dst_h = h;
-+    p->dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++    s->dst_ra_tex = ratex;
++    s->dst_w = w;
++    s->dst_h = h;
++    s->dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 +    return true;
 +
 +error:
-+    destroy_dst_image(mapper);
++    destroy_slot_dst(mapper, sidx);
 +    return false;
 +}
 +
@@ -907,15 +1020,6 @@ index 0000000..7b21cb6
 +        .pBindings = &binding,
 +    };
 +    if (o->fn.CreateDescriptorSetLayout(dev, &dslci, NULL, &p->desc_layout) != VK_SUCCESS)
-+        goto error;
-+
-+    VkDescriptorSetAllocateInfo dsai = {
-+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-+        .descriptorPool = p->desc_pool,
-+        .descriptorSetCount = 1,
-+        .pSetLayouts = &p->desc_layout,
-+    };
-+    if (o->fn.AllocateDescriptorSets(dev, &dsai, &p->desc_set) != VK_SUCCESS)
 +        goto error;
 +
 +    VkPipelineLayoutCreateInfo plci = {
@@ -1016,6 +1120,14 @@ index 0000000..7b21cb6
 +    VkDevice dev = o->vk->device;
 +
 +    p->log = mapper->log;
++    p->cur_slot = -1;
++    p->last_slot = -1;
++    p->next_slot = 0;
++    for (int i = 0; i < RESOLVE_SLOTS; i++)
++        p->slots[i].cache_idx = -1;
++    for (int i = 0; i < AHB_CACHE_SIZE; i++)
++        p->ahb_cache[i].active_slot = -1;
++
 +    mp_mutex_init(&p->lock);
 +    mp_cond_init(&p->cond);
 +
@@ -1057,22 +1169,25 @@ index 0000000..7b21cb6
 +    if (o->fn.CreateCommandPool(dev, &cpci, NULL, &p->cmd_pool) != VK_SUCCESS)
 +        return -1;
 +
++    VkCommandBuffer cmds[RESOLVE_SLOTS] = {0};
 +    VkCommandBufferAllocateInfo cbai = {
 +        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
 +        .commandPool = p->cmd_pool,
 +        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-+        .commandBufferCount = 1,
++        .commandBufferCount = RESOLVE_SLOTS,
 +    };
-+    if (o->fn.AllocateCommandBuffers(dev, &cbai, &p->cmd) != VK_SUCCESS)
++    if (o->fn.AllocateCommandBuffers(dev, &cbai, cmds) != VK_SUCCESS)
 +        return -1;
++    for (int i = 0; i < RESOLVE_SLOTS; i++)
++        p->slots[i].cmd = cmds[i];
 +
 +    VkDescriptorPoolSize dps = {
 +        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-+        .descriptorCount = 1,
++        .descriptorCount = AHB_CACHE_SIZE,
 +    };
 +    VkDescriptorPoolCreateInfo dpci = {
 +        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-+        .maxSets = 1,
++        .maxSets = AHB_CACHE_SIZE,
 +        .poolSizeCount = 1,
 +        .pPoolSizes = &dps,
 +    };
@@ -1151,9 +1266,13 @@ index 0000000..7b21cb6
 +    VkSemaphoreCreateInfo sci = {
 +        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
 +    };
-+    if (o->fn.CreateFence(dev, &fci, NULL, &p->fence) != VK_SUCCESS ||
-+        o->fn.CreateSemaphore(dev, &sci, NULL, &p->resolve_sem) != VK_SUCCESS ||
-+        o->fn.CreateSemaphore(dev, &sci, NULL, &p->hold_sem) != VK_SUCCESS)
++    for (int i = 0; i < RESOLVE_SLOTS; i++) {
++        if (o->fn.CreateFence(dev, &fci, NULL, &p->slots[i].fence) != VK_SUCCESS ||
++            o->fn.CreateSemaphore(dev, &sci, NULL, &p->slots[i].resolve_sem) != VK_SUCCESS ||
++            o->fn.CreateSemaphore(dev, &sci, NULL, &p->slots[i].hold_sem) != VK_SUCCESS)
++            return -1;
++    }
++    if (o->fn.CreateSemaphore(dev, &sci, NULL, &p->direct_hold_sem) != VK_SUCCESS)
 +        return -1;
 +
 +    AImageReader_ImageListener listener = {
@@ -1169,25 +1288,36 @@ index 0000000..7b21cb6
 +{
 +    struct priv *p = mapper->priv;
 +    struct priv_owner *o = mapper->owner->priv;
-+    pl_tex tex = p->direct_wrap ? p->direct_pl_tex : p->dst_pl_tex;
-+    if (!tex)
++
++    if (p->direct_wrap) {
++        if (!p->direct_pl_tex)
++            return -1;
++        uint32_t qf = VK_QUEUE_FAMILY_IGNORED;
++        if (o->has_foreign_queue && p->direct_layout == VK_IMAGE_LAYOUT_UNDEFINED)
++            qf = VK_QUEUE_FAMILY_FOREIGN_EXT;
++        pl_vulkan_release_ex(o->gpu, pl_vulkan_release_params(
++            .tex = p->direct_pl_tex,
++            .layout = p->direct_layout,
++            .qf = qf,
++        ));
++        p->accessed = true;
++        return 0;
++    }
++
++    if (p->cur_slot < 0 || !p->slots[p->cur_slot].dst_pl_tex)
 +        return -1;
 +
-+    VkImageLayout layout = p->direct_wrap ? p->direct_layout : p->dst_layout;
-+    uint32_t qf = VK_QUEUE_FAMILY_IGNORED;
-+    if (p->direct_wrap && o->has_foreign_queue && layout == VK_IMAGE_LAYOUT_UNDEFINED)
-+        qf = VK_QUEUE_FAMILY_FOREIGN_EXT;
-+
++    struct resolve_slot *s = &p->slots[p->cur_slot];
 +    pl_vulkan_sem sem = {0};
-+    if (!p->direct_wrap && p->resolve_sem_pending) {
-+        sem.sem = p->resolve_sem;
-+        p->resolve_sem_pending = false;
++    if (s->resolve_sem_pending) {
++        sem.sem = s->resolve_sem;
++        s->resolve_sem_pending = false;
 +    }
 +
 +    pl_vulkan_release_ex(o->gpu, pl_vulkan_release_params(
-+        .tex = tex,
-+        .layout = layout,
-+        .qf = qf,
++        .tex = s->dst_pl_tex,
++        .layout = s->dst_layout,
++        .qf = VK_QUEUE_FAMILY_IGNORED,
 +        .semaphore = sem,
 +    ));
 +
@@ -1202,19 +1332,37 @@ index 0000000..7b21cb6
 +    if (!p->accessed)
 +        return;
 +
-+    pl_tex tex = p->direct_wrap ? p->direct_pl_tex : p->dst_pl_tex;
-+    VkImageLayout *out_layout = p->direct_wrap ? &p->direct_layout : &p->dst_layout;
-+    if (tex) {
-+        bool ok = pl_vulkan_hold_ex(o->gpu, pl_vulkan_hold_params(
-+            .tex = tex,
-+            .out_layout = out_layout,
-+            .qf = VK_QUEUE_FAMILY_IGNORED,
-+            .semaphore = (pl_vulkan_sem) {
-+                .sem = p->hold_sem,
-+                .value = 0,
-+            },
-+        ));
-+        p->hold_sem_pending = ok;
++    if (p->direct_wrap) {
++        if (p->direct_pl_tex) {
++            bool ok = pl_vulkan_hold_ex(o->gpu, pl_vulkan_hold_params(
++                .tex = p->direct_pl_tex,
++                .out_layout = &p->direct_layout,
++                .qf = VK_QUEUE_FAMILY_IGNORED,
++                .semaphore = (pl_vulkan_sem) {
++                    .sem = p->direct_hold_sem,
++                    .value = 0,
++                },
++            ));
++            p->direct_hold_sem_pending = ok;
++        }
++        p->accessed = false;
++        return;
++    }
++
++    if (p->cur_slot >= 0) {
++        struct resolve_slot *s = &p->slots[p->cur_slot];
++        if (s->dst_pl_tex) {
++            bool ok = pl_vulkan_hold_ex(o->gpu, pl_vulkan_hold_params(
++                .tex = s->dst_pl_tex,
++                .out_layout = &s->dst_layout,
++                .qf = VK_QUEUE_FAMILY_IGNORED,
++                .semaphore = (pl_vulkan_sem) {
++                    .sem = s->hold_sem,
++                    .value = 0,
++                },
++            ));
++            s->hold_sem_pending = ok;
++        }
 +    }
 +    p->accessed = false;
 +}
@@ -1223,26 +1371,25 @@ index 0000000..7b21cb6
 +{
 +    struct priv *p = mapper->priv;
 +    struct priv_owner *o = mapper->owner->priv;
-+    VkDevice dev = o->vk->device;
 +
 +    mapper_end_access(mapper);
 +
-+    if (p->fence_pending) {
-+        o->fn.WaitForFences(dev, 1, &p->fence, VK_TRUE, UINT64_MAX);
-+        p->fence_pending = false;
-+    }
-+
++    // Direct wrap path holds a one-shot AHB image; finish and release cleanly.
 +    if (p->direct_wrap) {
-+        if (p->hold_sem_pending) {
++        if (p->direct_hold_sem_pending) {
 +            pl_gpu_finish(o->gpu);
-+            p->hold_sem_pending = false;
++            p->direct_hold_sem_pending = false;
 +        }
 +        ra_tex_free(mapper->ra, &mapper->tex[0]);
 +        p->direct_pl_tex = NULL;
 +        p->direct_wrap = false;
++        destroy_direct_src(o, p);
 +    }
 +
-+    destroy_src_image(o, p);
++    // For the multi-buffered YCbCr resolve path, avoid blocking on vkWaitForFences
++    // here: the slot's fence and AImage are drained lazily when that slot is
++    // recycled on a subsequent frame (or on mapper_uninit), overlapping GPU
++    // resolve/rendering with CPU frame preparation.
 +}
 +
 +static void mapper_uninit(struct ra_hwdec_mapper *mapper)
@@ -1253,24 +1400,27 @@ index 0000000..7b21cb6
 +
 +    o->AImageReader_setImageListener(o->reader, NULL);
 +
-+    if (p->fence_pending) {
-+        o->fn.WaitForFences(dev, 1, &p->fence, VK_TRUE, UINT64_MAX);
-+        p->fence_pending = false;
-+    }
++    drain_all_slots(o, p);
 +    pl_gpu_finish(o->gpu);
-+    p->hold_sem_pending = false;
-+    p->resolve_sem_pending = false;
++    for (int i = 0; i < RESOLVE_SLOTS; i++) {
++        p->slots[i].hold_sem_pending = false;
++        p->slots[i].resolve_sem_pending = false;
++    }
++    p->direct_hold_sem_pending = false;
 +
-+    destroy_src_image(o, p);
-+    destroy_dst_image(mapper);
++    destroy_direct_src(o, p);
 +    destroy_ycbcr_pipeline(o, p);
-+
-+    if (p->hold_sem)
-+        o->fn.DestroySemaphore(dev, p->hold_sem, NULL);
-+    if (p->resolve_sem)
-+        o->fn.DestroySemaphore(dev, p->resolve_sem, NULL);
-+    if (p->fence)
-+        o->fn.DestroyFence(dev, p->fence, NULL);
++    for (int i = 0; i < RESOLVE_SLOTS; i++) {
++        destroy_slot_dst(mapper, i);
++        if (p->slots[i].hold_sem)
++            o->fn.DestroySemaphore(dev, p->slots[i].hold_sem, NULL);
++        if (p->slots[i].resolve_sem)
++            o->fn.DestroySemaphore(dev, p->slots[i].resolve_sem, NULL);
++        if (p->slots[i].fence)
++            o->fn.DestroyFence(dev, p->slots[i].fence, NULL);
++    }
++    if (p->direct_hold_sem)
++        o->fn.DestroySemaphore(dev, p->direct_hold_sem, NULL);
 +    if (p->frag_mod)
 +        o->fn.DestroyShaderModule(dev, p->frag_mod, NULL);
 +    if (p->vert_mod)
@@ -1300,6 +1450,251 @@ index 0000000..7b21cb6
 +    return loc;
 +}
 +
++static VkSamplerYcbcrModelConversion pick_ycbcr_model(
++    const struct mp_image_params *params, VkSamplerYcbcrModelConversion suggested,
++    bool use_external_fmt)
++{
++    // Vulkan spec guarantees suggestedYcbcrModel for opaque externalFormat.
++    if (use_external_fmt)
++        return suggested;
++    switch (params->repr.sys) {
++    case PL_COLOR_SYSTEM_BT_601:
++    case PL_COLOR_SYSTEM_SMPTE_240M:
++        return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
++    case PL_COLOR_SYSTEM_BT_709:
++        return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
++    case PL_COLOR_SYSTEM_BT_2020_NC:
++    case PL_COLOR_SYSTEM_BT_2020_C:
++        return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020;
++    default:
++        return suggested;
++    }
++}
++
++static VkSamplerYcbcrRange pick_ycbcr_range(
++    const struct mp_image_params *params, VkSamplerYcbcrRange suggested,
++    bool use_external_fmt)
++{
++    if (use_external_fmt)
++        return suggested;
++    switch (params->repr.levels) {
++    case PL_COLOR_LEVELS_LIMITED:
++        return VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
++    case PL_COLOR_LEVELS_FULL:
++        return VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
++    default:
++        return suggested;
++    }
++}
++
++static uint64_t get_ahb_id(struct priv_owner *o, AHardwareBuffer *hwbuf)
++{
++    uint64_t id = 0;
++    if (o->AHardwareBuffer_getId && o->AHardwareBuffer_getId(hwbuf, &id) == 0 && id != 0)
++        return id;
++    return (uint64_t)(uintptr_t)hwbuf;
++}
++
++static int find_ahb_cache_entry(struct priv *p, uint64_t ahb_id,
++                                uint32_t w, uint32_t h)
++{
++    for (int i = 0; i < AHB_CACHE_SIZE; i++) {
++        struct ahb_cache_entry *e = &p->ahb_cache[i];
++        if (e->valid && e->ahb_id == ahb_id && e->width == w && e->height == h)
++            return i;
++    }
++    return -1;
++}
++
++static int pick_ahb_cache_slot(struct priv *p)
++{
++    for (int i = 0; i < AHB_CACHE_SIZE; i++) {
++        if (!p->ahb_cache[i].valid)
++            return i;
++    }
++    int best = 0;
++    uint64_t oldest = UINT64_MAX;
++    for (int i = 0; i < AHB_CACHE_SIZE; i++) {
++        // Prefer evicting an idle entry over one still referenced by a slot.
++        if (p->ahb_cache[i].active_slot < 0 && p->ahb_cache[i].last_used < oldest) {
++            oldest = p->ahb_cache[i].last_used;
++            best = i;
++        }
++    }
++    if (oldest != UINT64_MAX)
++        return best;
++    for (int i = 0; i < AHB_CACHE_SIZE; i++) {
++        if (p->ahb_cache[i].last_used < oldest) {
++            oldest = p->ahb_cache[i].last_used;
++            best = i;
++        }
++    }
++    return best;
++}
++
++static int import_ahb_into_cache(struct priv_owner *o, struct priv *p,
++                                 AHardwareBuffer *hwbuf, uint64_t ahb_id,
++                                 const AHardwareBuffer_Desc *d,
++                                 const VkAndroidHardwareBufferPropertiesANDROID *ahb_props,
++                                 const VkAndroidHardwareBufferFormatPropertiesANDROID *fmt_props,
++                                 bool use_external_fmt)
++{
++    VkDevice dev = o->vk->device;
++    int idx = pick_ahb_cache_slot(p);
++    struct ahb_cache_entry *e = &p->ahb_cache[idx];
++    VkDescriptorSet reused_set = e->desc_set;
++
++    // Drain any in-flight resolve slot using this cache entry before destroying it.
++    if (e->valid || e->hwbuf) {
++        if (e->active_slot >= 0)
++            drain_slot(o, p, e->active_slot);
++        if (e->view) {
++            o->fn.DestroyImageView(dev, e->view, NULL);
++            e->view = VK_NULL_HANDLE;
++        }
++        if (e->img) {
++            o->fn.DestroyImage(dev, e->img, NULL);
++            e->img = VK_NULL_HANDLE;
++        }
++        if (e->mem) {
++            o->fn.FreeMemory(dev, e->mem, NULL);
++            e->mem = VK_NULL_HANDLE;
++        }
++        if (e->hwbuf) {
++            o->AHardwareBuffer_release(e->hwbuf);
++            e->hwbuf = NULL;
++        }
++        e->valid = false;
++    }
++
++    VkExternalFormatANDROID ext_fmt = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
++        .externalFormat = fmt_props->externalFormat,
++    };
++    VkExternalMemoryImageCreateInfo emici = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++        .pNext = use_external_fmt ? &ext_fmt : NULL,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++    };
++    VkImageCreateInfo ici = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .pNext = &emici,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = fmt_props->format,
++        .extent = { .width = d->width, .height = d->height, .depth = 1 },
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++    };
++    if (o->fn.CreateImage(dev, &ici, NULL, &e->img) != VK_SUCCESS) {
++        MP_ERR(p, "Failed creating Vulkan image for AHardwareBuffer\n");
++        goto error;
++    }
++
++    int mem_idx = find_memory_type(&o->mem_props, ahb_props->memoryTypeBits, 0);
++    if (mem_idx < 0)
++        goto error;
++
++    VkImportAndroidHardwareBufferInfoANDROID import_info = {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++        .buffer = hwbuf,
++    };
++    VkMemoryDedicatedAllocateInfo ded_info = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++        .pNext = &import_info,
++        .image = e->img,
++    };
++    VkMemoryAllocateInfo mai = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .pNext = &ded_info,
++        .allocationSize = ahb_props->allocationSize,
++        .memoryTypeIndex = (uint32_t)mem_idx,
++    };
++    if (o->fn.AllocateMemory(dev, &mai, NULL, &e->mem) != VK_SUCCESS) {
++        MP_ERR(p, "Failed importing AHardwareBuffer memory\n");
++        goto error;
++    }
++    if (o->fn.BindImageMemory(dev, e->img, e->mem, 0) != VK_SUCCESS)
++        goto error;
++
++    VkSamplerYcbcrConversionInfo conv_info = {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
++        .conversion = p->ycbcr_conv,
++    };
++    VkImageViewCreateInfo vci = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++        .pNext = &conv_info,
++        .image = e->img,
++        .viewType = VK_IMAGE_VIEW_TYPE_2D,
++        .format = fmt_props->format,
++        .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .levelCount = 1,
++            .layerCount = 1,
++        },
++    };
++    if (o->fn.CreateImageView(dev, &vci, NULL, &e->view) != VK_SUCCESS)
++        goto error;
++
++    if (!reused_set) {
++        VkDescriptorSetAllocateInfo dsai = {
++            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++            .descriptorPool = p->desc_pool,
++            .descriptorSetCount = 1,
++            .pSetLayouts = &p->desc_layout,
++        };
++        if (o->fn.AllocateDescriptorSets(dev, &dsai, &reused_set) != VK_SUCCESS)
++            goto error;
++    }
++
++    VkDescriptorImageInfo dii = {
++        .imageView = e->view,
++        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++    };
++    VkWriteDescriptorSet wds = {
++        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++        .dstSet = reused_set,
++        .dstBinding = 0,
++        .descriptorCount = 1,
++        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++        .pImageInfo = &dii,
++    };
++    o->fn.UpdateDescriptorSets(dev, 1, &wds, 0, NULL);
++
++    o->AHardwareBuffer_acquire(hwbuf);
++    e->hwbuf = hwbuf;
++    e->ahb_id = ahb_id;
++    e->width = d->width;
++    e->height = d->height;
++    e->format = fmt_props->format;
++    e->external_format = use_external_fmt ? fmt_props->externalFormat : 0;
++    e->desc_set = reused_set;
++    e->active_slot = -1;
++    e->valid = true;
++    return idx;
++
++error:
++    if (e->view) {
++        o->fn.DestroyImageView(dev, e->view, NULL);
++        e->view = VK_NULL_HANDLE;
++    }
++    if (e->img) {
++        o->fn.DestroyImage(dev, e->img, NULL);
++        e->img = VK_NULL_HANDLE;
++    }
++    if (e->mem) {
++        o->fn.FreeMemory(dev, e->mem, NULL);
++        e->mem = VK_NULL_HANDLE;
++    }
++    e->desc_set = reused_set;
++    e->valid = false;
++    return -1;
++}
++
 +static int mapper_map(struct ra_hwdec_mapper *mapper)
 +{
 +    struct priv *p = mapper->priv;
@@ -1313,14 +1708,22 @@ index 0000000..7b21cb6
 +    if (mapper->src->imgfmt != IMGFMT_MEDIACODEC)
 +        return -1;
 +
++    // Recycle the next ring slot now so its previous AImage is returned to
++    // AImageReader before MediaCodec renders the new frame into the Surface.
++    int sidx = p->next_slot;
++    drain_slot(o, p, sidx);
++
 +    AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)mapper->src->planes[3];
 +    int err = av_mediacodec_release_buffer(buffer, 1);
 +    if (err != 0) {
 +        char errstr[80];
 +        av_strerror(err, errstr, sizeof(errstr));
 +        MP_ERR(p, "Failed to render MediaCodec buffer: %s\n", errstr);
-+        if (err == AVERROR(ENOENT) && p->dst_valid && p->dst_ra_tex) {
-+            mapper->tex[0] = p->dst_ra_tex;
++        if (err == AVERROR(ENOENT) && p->last_slot >= 0 &&
++            p->slots[p->last_slot].dst_valid && p->slots[p->last_slot].dst_ra_tex)
++        {
++            p->cur_slot = p->last_slot;
++            mapper->tex[0] = p->slots[p->last_slot].dst_ra_tex;
 +            return 0;
 +        }
 +        return -1;
@@ -1335,187 +1738,194 @@ index 0000000..7b21cb6
 +    if (!image_available)
 +        MP_WARN(p, "Waiting for AImageReader frame timed out!\n");
 +
-+    media_status_t ret = o->AImageReader_acquireLatestImage(o->reader, &p->image);
-+    if (ret != AMEDIA_OK) {
++    AImage *new_image = NULL;
++    media_status_t ret = o->AImageReader_acquireLatestImage(o->reader, &new_image);
++    if (ret != AMEDIA_OK || !new_image) {
 +        MP_ERR(p, "AImageReader_acquireLatestImage failed: %d\n", ret);
 +        if (ret == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE && !image_available &&
-+            p->dst_valid && p->dst_ra_tex)
++            p->last_slot >= 0 && p->slots[p->last_slot].dst_valid &&
++            p->slots[p->last_slot].dst_ra_tex)
 +        {
-+            mapper->tex[0] = p->dst_ra_tex;
++            p->cur_slot = p->last_slot;
++            mapper->tex[0] = p->slots[p->last_slot].dst_ra_tex;
 +            return 0;
 +        }
 +        return -1;
 +    }
 +
 +    AHardwareBuffer *hwbuf = NULL;
-+    ret = o->AImage_getHardwareBuffer(p->image, &hwbuf);
++    ret = o->AImage_getHardwareBuffer(new_image, &hwbuf);
 +    if (ret != AMEDIA_OK || !hwbuf) {
 +        MP_ERR(p, "AImage_getHardwareBuffer failed: %d\n", ret);
++        o->AImage_delete(new_image);
 +        return -1;
 +    }
 +
 +    AHardwareBuffer_Desc d;
 +    o->AHardwareBuffer_describe(hwbuf, &d);
-+    if (d.width == 0 || d.height == 0)
-+        return -1;
-+
-+    VkAndroidHardwareBufferFormatPropertiesANDROID fmt_props = {
-+        .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
-+    };
-+    VkAndroidHardwareBufferPropertiesANDROID ahb_props = {
-+        .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
-+        .pNext = &fmt_props,
-+    };
-+    if (o->fn.GetAndroidHardwareBufferPropertiesANDROID(dev, hwbuf, &ahb_props) != VK_SUCCESS) {
-+        MP_ERR(p, "vkGetAndroidHardwareBufferPropertiesANDROID failed\n");
++    if (d.width == 0 || d.height == 0) {
++        o->AImage_delete(new_image);
 +        return -1;
 +    }
 +
-+    bool use_external_fmt = (fmt_props.format == VK_FORMAT_UNDEFINED);
-+    if (use_external_fmt && fmt_props.externalFormat == 0) {
-+        MP_ERR(p, "AHardwareBuffer returned neither VkFormat nor externalFormat\n");
-+        return -1;
-+    }
++    uint64_t ahb_id = get_ahb_id(o, hwbuf);
++    int cache_idx = p->ycbcr_valid ? find_ahb_cache_entry(p, ahb_id, d.width, d.height) : -1;
 +
-+    VkExternalFormatANDROID ext_fmt = {
-+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
-+        .externalFormat = fmt_props.externalFormat,
-+    };
-+    VkExternalMemoryImageCreateInfo emici = {
-+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-+        .pNext = use_external_fmt ? &ext_fmt : NULL,
-+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
-+    };
-+    VkImageCreateInfo ici = {
-+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-+        .pNext = &emici,
-+        .imageType = VK_IMAGE_TYPE_2D,
-+        .format = fmt_props.format,
-+        .extent = { .width = d.width, .height = d.height, .depth = 1 },
-+        .mipLevels = 1,
-+        .arrayLayers = 1,
-+        .samples = VK_SAMPLE_COUNT_1_BIT,
-+        .tiling = VK_IMAGE_TILING_OPTIMAL,
-+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
-+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-+    };
-+    if (o->fn.CreateImage(dev, &ici, NULL, &p->src_img) != VK_SUCCESS) {
-+        MP_ERR(p, "Failed creating Vulkan image for AHardwareBuffer\n");
-+        return -1;
-+    }
-+
-+    int mem_idx = find_memory_type(&o->mem_props, ahb_props.memoryTypeBits, 0);
-+    if (mem_idx < 0)
-+        return -1;
-+
-+    VkImportAndroidHardwareBufferInfoANDROID import_info = {
-+        .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
-+        .buffer = hwbuf,
-+    };
-+    VkMemoryDedicatedAllocateInfo ded_info = {
-+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-+        .pNext = &import_info,
-+        .image = p->src_img,
-+    };
-+    VkMemoryAllocateInfo mai = {
-+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-+        .pNext = &ded_info,
-+        .allocationSize = ahb_props.allocationSize,
-+        .memoryTypeIndex = (uint32_t)mem_idx,
-+    };
-+    if (o->fn.AllocateMemory(dev, &mai, NULL, &p->src_mem) != VK_SUCCESS) {
-+        MP_ERR(p, "Failed importing AHardwareBuffer memory\n");
-+        return -1;
-+    }
-+    if (o->fn.BindImageMemory(dev, p->src_img, p->src_mem, 0) != VK_SUCCESS)
-+        return -1;
-+
-+    // Direct zero-copy wrap when the AHB format already matches our target RGB format.
-+    if (!use_external_fmt && fmt_props.format == p->dst_vk_fmt) {
-+        p->direct_pl_tex = pl_vulkan_wrap(o->gpu, pl_vulkan_wrap_params(
-+            .image = p->src_img,
-+            .width = (int)d.width,
-+            .height = (int)d.height,
-+            .format = fmt_props.format,
-+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
-+        ));
-+        if (!p->direct_pl_tex)
-+            return -1;
-+
-+        struct ra_tex *ratex = talloc_ptrtype(NULL, ratex);
-+        if (!mppl_wrap_tex(mapper->ra, p->direct_pl_tex, ratex)) {
-+            pl_tex_destroy(o->gpu, &p->direct_pl_tex);
-+            talloc_free(ratex);
++    if (cache_idx < 0) {
++        VkAndroidHardwareBufferFormatPropertiesANDROID fmt_props = {
++            .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
++        };
++        VkAndroidHardwareBufferPropertiesANDROID ahb_props = {
++            .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++            .pNext = &fmt_props,
++        };
++        if (o->fn.GetAndroidHardwareBufferPropertiesANDROID(dev, hwbuf, &ahb_props) != VK_SUCCESS) {
++            MP_ERR(p, "vkGetAndroidHardwareBufferPropertiesANDROID failed\n");
++            o->AImage_delete(new_image);
 +            return -1;
 +        }
-+        mapper->tex[0] = ratex;
-+        p->direct_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-+        p->direct_wrap = true;
-+        return 0;
++
++        bool use_external_fmt = (fmt_props.format == VK_FORMAT_UNDEFINED);
++        if (use_external_fmt && fmt_props.externalFormat == 0) {
++            MP_ERR(p, "AHardwareBuffer returned neither VkFormat nor externalFormat\n");
++            o->AImage_delete(new_image);
++            return -1;
++        }
++
++        // Direct zero-copy wrap when the AHB format already matches our target RGB format.
++        if (!use_external_fmt && fmt_props.format == p->dst_vk_fmt) {
++            destroy_direct_src(o, p);
++            VkExternalMemoryImageCreateInfo emici = {
++                .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++                .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++            };
++            VkImageCreateInfo ici = {
++                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++                .pNext = &emici,
++                .imageType = VK_IMAGE_TYPE_2D,
++                .format = fmt_props.format,
++                .extent = { .width = d.width, .height = d.height, .depth = 1 },
++                .mipLevels = 1,
++                .arrayLayers = 1,
++                .samples = VK_SAMPLE_COUNT_1_BIT,
++                .tiling = VK_IMAGE_TILING_OPTIMAL,
++                .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++            };
++            if (o->fn.CreateImage(dev, &ici, NULL, &p->direct_img) != VK_SUCCESS) {
++                o->AImage_delete(new_image);
++                return -1;
++            }
++            int mem_idx = find_memory_type(&o->mem_props, ahb_props.memoryTypeBits, 0);
++            if (mem_idx < 0) {
++                o->AImage_delete(new_image);
++                destroy_direct_src(o, p);
++                return -1;
++            }
++            VkImportAndroidHardwareBufferInfoANDROID import_info = {
++                .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++                .buffer = hwbuf,
++            };
++            VkMemoryDedicatedAllocateInfo ded_info = {
++                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++                .pNext = &import_info,
++                .image = p->direct_img,
++            };
++            VkMemoryAllocateInfo mai = {
++                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++                .pNext = &ded_info,
++                .allocationSize = ahb_props.allocationSize,
++                .memoryTypeIndex = (uint32_t)mem_idx,
++            };
++            if (o->fn.AllocateMemory(dev, &mai, NULL, &p->direct_mem) != VK_SUCCESS ||
++                o->fn.BindImageMemory(dev, p->direct_img, p->direct_mem, 0) != VK_SUCCESS)
++            {
++                o->AImage_delete(new_image);
++                destroy_direct_src(o, p);
++                return -1;
++            }
++
++            p->direct_pl_tex = pl_vulkan_wrap(o->gpu, pl_vulkan_wrap_params(
++                .image = p->direct_img,
++                .width = (int)d.width,
++                .height = (int)d.height,
++                .format = fmt_props.format,
++                .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++            ));
++            if (!p->direct_pl_tex) {
++                o->AImage_delete(new_image);
++                destroy_direct_src(o, p);
++                return -1;
++            }
++
++            struct ra_tex *ratex = talloc_ptrtype(NULL, ratex);
++            if (!mppl_wrap_tex(mapper->ra, p->direct_pl_tex, ratex)) {
++                pl_tex_destroy(o->gpu, &p->direct_pl_tex);
++                talloc_free(ratex);
++                o->AImage_delete(new_image);
++                destroy_direct_src(o, p);
++                return -1;
++            }
++            p->direct_image = new_image;
++            mapper->tex[0] = ratex;
++            p->direct_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++            p->direct_wrap = true;
++            return 0;
++        }
++
++        struct ycbcr_key key = {
++            .format = fmt_props.format,
++            .external_format = use_external_fmt ? fmt_props.externalFormat : 0,
++            .model = pick_ycbcr_model(&mapper->src_params,
++                                      fmt_props.suggestedYcbcrModel,
++                                      use_external_fmt),
++            .range = pick_ycbcr_range(&mapper->src_params,
++                                      fmt_props.suggestedYcbcrRange,
++                                      use_external_fmt),
++            .x_chroma = sanitize_chroma_loc(fmt_props.suggestedXChromaOffset,
++                                            fmt_props.formatFeatures),
++            .y_chroma = sanitize_chroma_loc(fmt_props.suggestedYChromaOffset,
++                                            fmt_props.formatFeatures),
++            .components = fmt_props.samplerYcbcrConversionComponents,
++            .filter = (fmt_props.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
++                      ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
++            .chroma_filter = (fmt_props.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
++                             ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
++        };
++        if (!ensure_ycbcr_pipeline(o, p, &key)) {
++            o->AImage_delete(new_image);
++            return -1;
++        }
++
++        cache_idx = import_ahb_into_cache(o, p, hwbuf, ahb_id, &d,
++                                          &ahb_props, &fmt_props, use_external_fmt);
++        if (cache_idx < 0) {
++            o->AImage_delete(new_image);
++            return -1;
++        }
 +    }
 +
-+    // GPU-resident YCbCr resolve pass (handles externalFormat UBWC/AFBC and YUV VkFormats).
-+    if (!ensure_dst_image(mapper, (int)d.width, (int)d.height))
++    struct ahb_cache_entry *entry = &p->ahb_cache[cache_idx];
++    if (entry->active_slot >= 0)
++        drain_slot(o, p, entry->active_slot);
++    entry->last_used = ++p->ahb_use_seq;
++
++    // GPU-resident YCbCr resolve pass into ring slot `sidx`.
++    if (!ensure_slot_dst(mapper, sidx, (int)d.width, (int)d.height)) {
++        o->AImage_delete(new_image);
 +        return -1;
++    }
 +
-+    struct ycbcr_key key = {
-+        .format = fmt_props.format,
-+        .external_format = use_external_fmt ? fmt_props.externalFormat : 0,
-+        .model = fmt_props.suggestedYcbcrModel,
-+        .range = fmt_props.suggestedYcbcrRange,
-+        .x_chroma = sanitize_chroma_loc(fmt_props.suggestedXChromaOffset,
-+                                        fmt_props.formatFeatures),
-+        .y_chroma = sanitize_chroma_loc(fmt_props.suggestedYChromaOffset,
-+                                        fmt_props.formatFeatures),
-+        .components = fmt_props.samplerYcbcrConversionComponents,
-+        .filter = (fmt_props.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-+                  ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-+        .chroma_filter = (fmt_props.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
-+                         ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-+    };
-+    if (!ensure_ycbcr_pipeline(o, p, &key))
-+        return -1;
-+
-+    VkSamplerYcbcrConversionInfo conv_info = {
-+        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
-+        .conversion = p->ycbcr_conv,
-+    };
-+    VkImageViewCreateInfo vci = {
-+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-+        .pNext = &conv_info,
-+        .image = p->src_img,
-+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-+        .format = fmt_props.format,
-+        .subresourceRange = {
-+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-+            .levelCount = 1,
-+            .layerCount = 1,
-+        },
-+    };
-+    if (o->fn.CreateImageView(dev, &vci, NULL, &p->src_view) != VK_SUCCESS)
-+        return -1;
-+
-+    VkDescriptorImageInfo dii = {
-+        .imageView = p->src_view,
-+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-+    };
-+    VkWriteDescriptorSet wds = {
-+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-+        .dstSet = p->desc_set,
-+        .dstBinding = 0,
-+        .descriptorCount = 1,
-+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-+        .pImageInfo = &dii,
-+    };
-+    o->fn.UpdateDescriptorSets(dev, 1, &wds, 0, NULL);
-+
++    struct resolve_slot *s = &p->slots[sidx];
 +    VkCommandBufferBeginInfo cbbi = {
 +        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
 +        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 +    };
-+    if (o->fn.BeginCommandBuffer(p->cmd, &cbbi) != VK_SUCCESS)
++    if (o->fn.BeginCommandBuffer(s->cmd, &cbbi) != VK_SUCCESS) {
++        o->AImage_delete(new_image);
 +        return -1;
++    }
 +
 +    VkImageMemoryBarrier barrier = {
 +        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1529,14 +1939,14 @@ index 0000000..7b21cb6
 +        .dstQueueFamilyIndex = o->has_foreign_queue
 +                               ? o->vk->queue_graphics.index
 +                               : VK_QUEUE_FAMILY_IGNORED,
-+        .image = p->src_img,
++        .image = entry->img,
 +        .subresourceRange = {
 +            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
 +            .levelCount = 1,
 +            .layerCount = 1,
 +        },
 +    };
-+    o->fn.CmdPipelineBarrier(p->cmd,
++    o->fn.CmdPipelineBarrier(s->cmd,
 +        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 +        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 +        0, 0, NULL, 0, NULL, 1, &barrier);
@@ -1544,13 +1954,13 @@ index 0000000..7b21cb6
 +    VkRenderPassBeginInfo rpbi = {
 +        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
 +        .renderPass = p->render_pass,
-+        .framebuffer = p->dst_fb,
++        .framebuffer = s->dst_fb,
 +        .renderArea = { .extent = { .width = d.width, .height = d.height } },
 +    };
-+    o->fn.CmdBeginRenderPass(p->cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-+    o->fn.CmdBindPipeline(p->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
-+    o->fn.CmdBindDescriptorSets(p->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-+                                p->pipe_layout, 0, 1, &p->desc_set, 0, NULL);
++    o->fn.CmdBeginRenderPass(s->cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
++    o->fn.CmdBindPipeline(s->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
++    o->fn.CmdBindDescriptorSets(s->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                                p->pipe_layout, 0, 1, &entry->desc_set, 0, NULL);
 +
 +    VkViewport viewport = {
 +        .width = (float)d.width,
@@ -1561,43 +1971,55 @@ index 0000000..7b21cb6
 +    VkRect2D scissor = {
 +        .extent = { .width = d.width, .height = d.height },
 +    };
-+    o->fn.CmdSetViewport(p->cmd, 0, 1, &viewport);
-+    o->fn.CmdSetScissor(p->cmd, 0, 1, &scissor);
-+    o->fn.CmdDraw(p->cmd, 3, 1, 0, 0);
-+    o->fn.CmdEndRenderPass(p->cmd);
++    o->fn.CmdSetViewport(s->cmd, 0, 1, &viewport);
++    o->fn.CmdSetScissor(s->cmd, 0, 1, &scissor);
++    o->fn.CmdDraw(s->cmd, 3, 1, 0, 0);
++    o->fn.CmdEndRenderPass(s->cmd);
 +
-+    if (o->fn.EndCommandBuffer(p->cmd) != VK_SUCCESS)
++    if (o->fn.EndCommandBuffer(s->cmd) != VK_SUCCESS) {
++        o->AImage_delete(new_image);
 +        return -1;
++    }
 +
-+    if (o->fn.ResetFences(dev, 1, &p->fence) != VK_SUCCESS)
++    if (o->fn.ResetFences(dev, 1, &s->fence) != VK_SUCCESS) {
++        o->AImage_delete(new_image);
 +        return -1;
++    }
 +
 +    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 +    VkSubmitInfo submit = {
 +        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-+        .waitSemaphoreCount = p->hold_sem_pending ? 1 : 0,
-+        .pWaitSemaphores = p->hold_sem_pending ? &p->hold_sem : NULL,
-+        .pWaitDstStageMask = p->hold_sem_pending ? &wait_stage : NULL,
++        .waitSemaphoreCount = s->hold_sem_pending ? 1 : 0,
++        .pWaitSemaphores = s->hold_sem_pending ? &s->hold_sem : NULL,
++        .pWaitDstStageMask = s->hold_sem_pending ? &wait_stage : NULL,
 +        .commandBufferCount = 1,
-+        .pCommandBuffers = &p->cmd,
++        .pCommandBuffers = &s->cmd,
 +        .signalSemaphoreCount = 1,
-+        .pSignalSemaphores = &p->resolve_sem,
++        .pSignalSemaphores = &s->resolve_sem,
 +    };
 +
 +    o->vk->lock_queue(o->vk, o->vk->queue_graphics.index, 0);
-+    VkResult sub_res = o->fn.QueueSubmit(p->queue, 1, &submit, p->fence);
++    VkResult sub_res = o->fn.QueueSubmit(p->queue, 1, &submit, s->fence);
 +    o->vk->unlock_queue(o->vk, o->vk->queue_graphics.index, 0);
 +    if (sub_res != VK_SUCCESS) {
 +        MP_ERR(p, "vkQueueSubmit for AHB resolve pass failed: %d\n", sub_res);
++        o->AImage_delete(new_image);
 +        return -1;
 +    }
 +
-+    p->hold_sem_pending = false;
-+    p->resolve_sem_pending = true;
-+    p->fence_pending = true;
-+    p->dst_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-+    p->dst_valid = true;
-+    mapper->tex[0] = p->dst_ra_tex;
++    s->image = new_image;
++    s->cache_idx = cache_idx;
++    entry->active_slot = sidx;
++    s->hold_sem_pending = false;
++    s->resolve_sem_pending = true;
++    s->fence_pending = true;
++    s->dst_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    s->dst_valid = true;
++
++    p->cur_slot = sidx;
++    p->last_slot = sidx;
++    p->next_slot = (sidx + 1) % RESOLVE_SLOTS;
++    mapper->tex[0] = s->dst_ra_tex;
 +    return 0;
 +}
 +

@@ -127,11 +127,10 @@ int vf_apple_transfer(struct vf_converter *c, const AVFrame *frame, const struct
     const uint8_t *from = CVPixelBufferGetBaseAddress(t->target);
     size_t stride = CVPixelBufferGetBytesPerRow(t->target);
     for (int y = 0; y < height; y++) {
-        const uint8_t *src = from + (size_t)y * stride;
-        uint8_t *dst = c->scaled + (size_t)y * width * 4;
-        memcpy(dst, src, (size_t)width * 4);
+        const uint32_t *src = (const uint32_t *)(from + (size_t)y * stride);
+        uint32_t *dst = (uint32_t *)(c->scaled + (size_t)y * width * 4);
         for (int x = 0; x < width; x++)
-            dst[(size_t)x * 4 + 3] = 255;
+            dst[x] = src[x] | 0xFF000000u;
     }
     vf_apple_unmap(a);
     return 0;

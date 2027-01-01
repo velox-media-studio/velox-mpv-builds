@@ -363,20 +363,28 @@ static void tone_map(const struct vf_converter *c, const struct vf_color *color,
 static void tone_map_luma(const struct vf_converter *c, const struct vf_color *color, int width,
                           int height, int wide_stride) {
     float inv_xp2 = compress_inv_xp2(color->peak_nits / VF_WHITE_NITS);
+    uint8_t lut[VF_EOTF_SIZE];
+    for (int i = 0; i < VF_EOTF_SIZE; i++)
+        lut[i] = encode(c->tables, compress(c->tables->eotf[i], inv_xp2));
     for (int y = 0; y < height; y++) {
         const uint16_t *in = (const uint16_t *)(c->wide + (size_t)y * wide_stride);
-        uint8_t *out = c->scaled + (size_t)y * width * 4;
-        for (int x = 0; x < width; x++, out += 4) {
-            out[0] = out[1] = out[2] =
-                encode(c->tables, compress(c->tables->eotf[in[x] >> 4], inv_xp2));
-            out[3] = 255;
+        uint32_t *out = (uint32_t *)(c->scaled + (size_t)y * width * 4);
+        for (int x = 0; x < width; x++) {
+            uint32_t v = lut[in[x] >> 4];
+            out[x] = 0xFF000000u | (v << 16) | (v << 8) | v;
         }
     }
 }
 
 static void set_opaque(uint8_t *bgra, size_t pixels) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint32_t *p = (uint32_t *)bgra;
+    for (size_t i = 0; i < pixels; i++)
+        p[i] |= 0xFF000000u;
+#else
     for (size_t i = 0; i < pixels; i++)
         bgra[i * 4 + 3] = 255;
+#endif
 }
 
 /* Fills c->scaled with opaque BGRA of width x height. */

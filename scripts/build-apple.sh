@@ -186,8 +186,8 @@ if [ "$SLICE_OS" = "ios" ]; then
   DEP_HOST="aarch64-apple-darwin"
 fi
 if [ "$SLICE_OS" = "macos" ]; then
-  DEP_CFLAGS="-arch arm64 -mcpu=apple-m1 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -O3 -g -ffunction-sections -fdata-sections"
-  DEP_LDFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -lc++"
+  DEP_CFLAGS="-arch arm64 -mcpu=apple-m1 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -O3 -g -flto=thin -fvisibility=hidden -ffunction-sections -fdata-sections"
+  DEP_LDFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -flto=thin -lc++"
   DEP_CMAKE_ARGS=(
     "-DCMAKE_OSX_ARCHITECTURES=arm64"
     "-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_MIN_VERSION}"
@@ -197,8 +197,8 @@ else
   # Disable the mpv subprocess backend (fork/exec) on iOS. The macro is only
   # consumed by mpv's cc.has_function('fork') probe and subprocess-posix.c is
   # not compiled when the probe fails.
-  DEP_CFLAGS="-O3 -g -fPIC -ffunction-sections -fdata-sections"
-  DEP_LDFLAGS="-lc++"
+  DEP_CFLAGS="-mcpu=apple-a11 -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections"
+  DEP_LDFLAGS="-flto=thin -lc++"
   DEP_CMAKE_ARGS=(
     "-DCMAKE_SYSTEM_NAME=iOS"
     "-DCMAKE_OSX_ARCHITECTURES=arm64"
@@ -221,7 +221,7 @@ if [ "$SLICE_OS" = "ios" ]; then
   )
 fi
 DEP_MPV_SECTIONS=("${SLICE_MPV_SECTIONS[@]}")
-DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." "-Wl,-weak-lhvf" "-Wl,-dead_strip" -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+DEP_MPV_LINK_ARGS=("-flto=thin" "-Wl,-object_path_lto,${DEP_BUILD_ROOT}/mpv/lto-objects" "-Wl,-rpath,@loader_path/../../.." "-Wl,-weak-lhvf" "-Wl,-dead_strip" -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
 if [ "$SLICE_OS" = "ios" ]; then
   DEP_MPV_LINK_ARGS+=(-framework AVFoundation)
 fi
@@ -281,7 +281,7 @@ _write_meson_arg_list() {
 _generate_ios_meson_cross_file() {
   local cross="${SLICE_BUILD_DIR}/meson-cross.ini"
   local -a args
-  args=(-O3 -g -fPIC -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
+  args=(-mcpu=apple-a11 -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
   local flag
   for flag in $(_dep_prefix_map_flags); do
     [ -n "$flag" ] || continue
@@ -315,8 +315,8 @@ endian = 'little'
 prefer_static = true
 c_args = [${arg_list}]
 cpp_args = [${arg_list}]
-c_link_args = ['-L${DEP_PREFIX}/lib']
-cpp_link_args = ['-L${DEP_PREFIX}/lib']
+c_link_args = ['-flto=thin', '-L${DEP_PREFIX}/lib']
+cpp_link_args = ['-flto=thin', '-L${DEP_PREFIX}/lib']
 EOF
   DEP_MESON_CROSS="$cross"
   log_info "generated Meson cross file: ${DEP_MESON_CROSS}"
@@ -824,17 +824,9 @@ check_license() {
 
 setup_moltenvk
 
-build_dav1d
-build_freetype
-build_fribidi
-build_harfbuzz
-build_libunibreak
-build_libass
-build_xxhash
-build_glslang
-build_spirv_cross
-build_libplacebo
-build_ffmpeg
+_dep_run_parallel build_dav1d build_freetype build_fribidi build_harfbuzz \
+  build_libunibreak build_xxhash build_glslang build_spirv_cross
+_dep_run_parallel build_libass build_libplacebo build_ffmpeg
 build_frames
 build_mpv
 if ! awk '/^build libmpv[^ ]*\.dylib:/{inblock=1} inblock{print} inblock && /^$/{exit}' "${DEP_BUILD_ROOT}/mpv/build.ninja" | grep -Fq -- "-exported_symbols_list"; then
