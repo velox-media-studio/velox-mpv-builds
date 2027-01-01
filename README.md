@@ -72,8 +72,8 @@ Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
 `mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
-Android), then `mpv-no-subprocess.patch` and `mpv-utils-mac-without-cocoa.patch`
-(Apple only).
+Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
+`mpv-no-subprocess.patch` and `mpv-utils-mac-without-cocoa.patch` (Apple only).
 
 Apple builds use MoltenVK (`gpu-context=moltenvk` with a `CAMetalLayer`),
 VideoToolbox hardware decode and the LGPL configuration. The iOS build uses
