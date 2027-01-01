@@ -16,6 +16,9 @@
 #include "picture.h"
 
 #define IO_BUFFER (64 * 1024)
+#define PROBE_BUF_SIZE (16 * 1024)
+#define EXACT_CACHE_SLOTS 12
+#define EXACT_CACHE_MAX_ENTRY_BYTES (2u << 20)
 #define OPEN_BYTES (64LL << 20)
 #define KEY_BYTES (32LL << 20)     /* one grab of a keyframe */
 #define KEY_BYTES_MAX (160LL << 20) /* the same in a stream of a high bit rate */
@@ -51,6 +54,16 @@ struct patch {
     uint8_t bytes[9];
 };
 
+struct exact_cache_entry {
+    int valid;
+    int64_t time_ms;
+    int64_t next_ms;
+    uint64_t seq;
+    velox_frames_picture pic;
+    uint8_t *bgra;
+    size_t cap;
+};
+
 struct velox_frames {
     velox_frames_source source;
     int hardware;
@@ -72,6 +85,12 @@ struct velox_frames {
     struct patch patches[2]; /* hide Matroska attachments */
     int patch_count;
 
+    /* Short-lived read-ahead window used during open_file to coalesce small
+     * container header probes (EBML / MP4 boxes) and initial AVIO reads. */
+    uint8_t *probe_buf;
+    int64_t probe_pos;
+    int64_t probe_len;
+
     enum mode mode;
     int mov, matroska, avi, fragmented;
     struct keyframe *keys;
@@ -90,6 +109,10 @@ struct velox_frames {
     int64_t cache_time_ms;
     int64_t cache_next_ms;
     velox_frames_picture cache_pic;
+
+    /* Small LRU cache of exact-scrubbed thumbnails for fast backward/oscillating scrubs. */
+    struct exact_cache_entry exact_lru[EXACT_CACHE_SLOTS];
+    uint64_t exact_lru_seq;
 
     int exact_live;
     int exact_has_held;
@@ -136,14 +159,22 @@ static int io_read(void *opaque, uint8_t *buffer, int length) {
         f->stop = VELOX_FRAMES_NO_PICTURE;
         return AVERROR_EXIT;
     }
-    int64_t got = f->source.read(f->source.opaque, f->position, buffer, length);
-    if (interrupted(f))
-        return AVERROR_EXIT;
-    if (got == 0)
-        return AVERROR_EOF;
-    if (got < 0 || got > length) {
-        f->stop = VELOX_FRAMES_READ_FAILED;
-        return AVERROR(EIO);
+    int64_t got = 0;
+    if (f->probe_buf && f->probe_len > 0 && f->position >= f->probe_pos &&
+        f->position < f->probe_pos + f->probe_len) {
+        int64_t avail = f->probe_pos + f->probe_len - f->position;
+        got = avail < length ? avail : length;
+        memcpy(buffer, f->probe_buf + (f->position - f->probe_pos), (size_t)got);
+    } else {
+        got = f->source.read(f->source.opaque, f->position, buffer, length);
+        if (interrupted(f))
+            return AVERROR_EXIT;
+        if (got == 0)
+            return AVERROR_EOF;
+        if (got < 0 || got > length) {
+            f->stop = VELOX_FRAMES_READ_FAILED;
+            return AVERROR(EIO);
+        }
     }
     for (int i = 0; i < f->patch_count; i++) {
         const struct patch *p = &f->patches[i];
@@ -198,6 +229,12 @@ static void io_drop_buffer(velox_frames *f) {
     f->io->error = 0;
 }
 
+static void probe_drop(velox_frames *f) {
+    av_freep(&f->probe_buf);
+    f->probe_pos = 0;
+    f->probe_len = 0;
+}
+
 static void begin(velox_frames *f, int64_t byte_limit) {
     f->stop = 0;
     f->bytes = 0;
@@ -215,8 +252,48 @@ static int failure(const velox_frames *f, int otherwise) {
 }
 
 /* Reads from the source until length is there or the file ends; the callback
- * may return less than asked. -1 when reading stopped. */
+ * may return less than asked. -1 when reading stopped. Uses a small read-ahead
+ * window during open to coalesce repeated 12-16 byte container header probes. */
 static int64_t read_full(velox_frames *f, int64_t offset, uint8_t *buffer, int64_t length) {
+    if (interrupted(f))
+        return -1;
+    if (f->probe_buf && length > 0 && length <= PROBE_BUF_SIZE) {
+        if (offset >= f->probe_pos && offset + length <= f->probe_pos + f->probe_len) {
+            memcpy(buffer, f->probe_buf + (offset - f->probe_pos), (size_t)length);
+            return length;
+        }
+        int64_t want = PROBE_BUF_SIZE;
+        if (f->source.size >= 0) {
+            if (offset >= f->source.size)
+                return 0;
+            if (want > f->source.size - offset)
+                want = f->source.size - offset;
+        }
+        if (want < length)
+            want = length;
+        int64_t total = 0;
+        while (total < length) {
+            if (interrupted(f))
+                return -1;
+            int64_t got = f->source.read(f->source.opaque, offset + total,
+                                         f->probe_buf + total, want - total);
+            if (interrupted(f))
+                return -1;
+            if (got < 0 || got > want - total) {
+                f->stop = VELOX_FRAMES_READ_FAILED;
+                return -1;
+            }
+            if (!got)
+                break;
+            total += got;
+        }
+        f->probe_pos = offset;
+        f->probe_len = total;
+        int64_t take = total < length ? total : length;
+        if (take > 0)
+            memcpy(buffer, f->probe_buf, (size_t)take);
+        return take;
+    }
     int64_t total = 0;
     while (total < length) {
         if (interrupted(f))
@@ -602,20 +679,37 @@ static void time_mov_keys(velox_frames *f) {
     int samples = avformat_index_get_entries_count(f->stream);
     if (!f->key_count || samples > TIMED_SAMPLES)
         return;
+    const AVCodecDescriptor *desc = avcodec_descriptor_get(f->stream->codecpar->codec_id);
+    int intra_only = desc && (desc->props & AV_CODEC_PROP_INTRA_ONLY);
     int flags = f->format->flags;
     f->format->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
     if (av_seek_frame(f->format, f->stream->index, f->keys[0].index,
                       AVSEEK_FLAG_BACKWARD) >= 0) {
         f->dry = 1;
-        size_t at = 0;
-        int packets = samples + 16;
-        while (at < f->key_count && next_video(f, &packets) == 0) {
-            int64_t dts = f->packet->dts;
-            while (at < f->key_count && f->keys[at].index < dts)
-                at++;
-            if (at < f->key_count && f->keys[at].index == dts && f->packet->pts != AV_NOPTS_VALUE)
-                f->keys[at++].pts = f->packet->pts;
-            av_packet_unref(f->packet);
+        if (intra_only) {
+            /* Intra-only codecs have no frame reordering, so any PTS-DTS delta
+             * from an edit list is uniform across all keyframes. */
+            int packets = 16;
+            if (next_video(f, &packets) == 0) {
+                if (f->packet->pts != AV_NOPTS_VALUE && f->packet->dts != AV_NOPTS_VALUE) {
+                    int64_t delta = subtract(f->packet->pts, f->packet->dts);
+                    for (size_t i = 0; i < f->key_count; i++)
+                        f->keys[i].pts = add(f->keys[i].index, delta);
+                }
+                av_packet_unref(f->packet);
+            }
+        } else {
+            size_t at = 0;
+            int packets = samples + 16;
+            while (at < f->key_count && next_video(f, &packets) == 0) {
+                int64_t dts = f->packet->dts;
+                while (at < f->key_count && f->keys[at].index < dts)
+                    at++;
+                if (at < f->key_count && f->keys[at].index == dts &&
+                    f->packet->pts != AV_NOPTS_VALUE)
+                    f->keys[at++].pts = f->packet->pts;
+                av_packet_unref(f->packet);
+            }
         }
         f->dry = 0;
         io_drop_buffer(f);
@@ -1393,6 +1487,73 @@ static int fetch(velox_frames *f, int64_t ms, int exact, int64_t *time_ms, int64
     return 0;
 }
 
+static int exact_lru_find(velox_frames *f, int64_t ms, velox_frames_picture *out) {
+    for (int i = 0; i < EXACT_CACHE_SLOTS; i++) {
+        struct exact_cache_entry *e = &f->exact_lru[i];
+        if (e->valid && ms >= e->time_ms && ms < e->next_ms) {
+            e->seq = ++f->exact_lru_seq;
+            *out = e->pic;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void exact_lru_put(velox_frames *f, int64_t ms, int64_t time_ms, int64_t next_ms,
+                          const velox_frames_picture *pic) {
+    if (!pic->bgra || pic->width <= 0 || pic->height <= 0 || pic->stride < pic->width * 4)
+        return;
+    if (next_ms <= time_ms || ms < time_ms || ms >= next_ms)
+        return;
+    size_t bytes = (size_t)pic->stride * (size_t)pic->height;
+    if (bytes == 0 || bytes > EXACT_CACHE_MAX_ENTRY_BYTES)
+        return;
+
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < EXACT_CACHE_SLOTS; i++) {
+        struct exact_cache_entry *e = &f->exact_lru[i];
+        if (e->valid && e->time_ms == time_ms && e->next_ms == next_ms) {
+            slot = i;
+            break;
+        }
+        if (!e->valid) {
+            slot = i;
+            oldest = 0;
+        } else if (oldest > 0 && e->seq < oldest) {
+            oldest = e->seq;
+            slot = i;
+        }
+    }
+    if (slot < 0)
+        return;
+
+    struct exact_cache_entry *e = &f->exact_lru[slot];
+    if (e->cap < bytes) {
+        uint8_t *buf = av_malloc(bytes);
+        if (!buf)
+            return;
+        av_free(e->bgra);
+        e->bgra = buf;
+        e->cap = bytes;
+    }
+    memcpy(e->bgra, pic->bgra, bytes);
+    e->pic = *pic;
+    e->pic.bgra = e->bgra;
+    e->time_ms = time_ms;
+    e->next_ms = next_ms;
+    e->seq = ++f->exact_lru_seq;
+    e->valid = 1;
+}
+
+static void exact_lru_free(velox_frames *f) {
+    for (int i = 0; i < EXACT_CACHE_SLOTS; i++) {
+        av_freep(&f->exact_lru[i].bgra);
+        f->exact_lru[i].cap = 0;
+        f->exact_lru[i].valid = 0;
+    }
+}
+
 /* ---- Public functions ------------------------------------------------- */
 
 uint32_t velox_frames_version(void) {
@@ -1406,13 +1567,19 @@ static int open_file(velox_frames *f) {
     f->held = av_frame_alloc();
     if (!f->packet || !f->key || !f->frame || !f->held)
         return VELOX_FRAMES_FAILED;
+    f->probe_buf = av_malloc(PROBE_BUF_SIZE);
     begin(f, OPEN_BYTES);
-    if (interrupted(f))
+    if (interrupted(f)) {
+        probe_drop(f);
         return f->stop;
+    }
     int result = open_demuxer(f);
-    if (result)
+    if (result) {
+        probe_drop(f);
         return result;
+    }
     result = index_file(f);
+    probe_drop(f);
     if (result)
         return failure(f, result);
     result = open_decoder(f);
@@ -1467,6 +1634,8 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
     begin(f, want_exact ? EXACT_BYTES : key_limit(f));
     if (interrupted(f))
         return f->stop;
+    if (want_exact && exact_lru_find(f, ms, out))
+        return VELOX_FRAMES_OK;
     if (f->reopen) {
         /* Fragment headers cut off half way cannot be read again in place. */
         invalidate_cache(f);
@@ -1519,6 +1688,8 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
                     out->time_ms = cont_ms;
                     f->cache_time_ms = cont_ms;
                     f->cache_pic = *out;
+                    if (f->exact_live)
+                        exact_lru_put(f, ms, cont_ms, f->cache_next_ms, out);
                     if (f->hw_useless && f->decoder && f->decoder->hw_device_ctx) {
                         avcodec_free_context(&f->decoder);
                         f->using_hw = 0;
@@ -1582,6 +1753,8 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
         memset(out, 0, sizeof(*out));
     } else {
         out->time_ms = time_ms;
+        if (want_exact && f->exact_live)
+            exact_lru_put(f, ms, time_ms, f->cache_next_ms, out);
         if ((f->mode == MODE_TABLE && key_pts != AV_NOPTS_VALUE) ||
             (f->mode != MODE_TABLE && want_exact && f->exact_live)) {
             f->cache_valid = 1;
@@ -1597,6 +1770,8 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
 void velox_frames_close(velox_frames *f) {
     if (!f)
         return;
+    probe_drop(f);
+    exact_lru_free(f);
     avcodec_free_context(&f->decoder);
     close_demuxer(f);
     av_packet_free(&f->packet);

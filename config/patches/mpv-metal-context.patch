@@ -1,20 +1,22 @@
 Add the metal GPU context (--gpu-api=metal, --gpu-context=metal): vo=gpu and
 vo=gpu-next render through libplacebo's Metal backend into an externally owned
-CAMetalLayer passed through --wid. The default stays moltenvk.
+CAMetalLayer passed through --wid, sharing the event-driven CAMetalLayer
+observer with moltenvk (no idle polling, visibility checks, HiDPI scale, and
+on-demand display-sync vsync timing). The default stays moltenvk.
 Based on mpv v0.42.0 (b0841e8c4d156b8403dc1876c4cbd9011eb583f3), apply after
 mpv-moltenvk-context.patch, mpv-no-subprocess.patch and
 mpv-utils-mac-without-cocoa.patch.
-Source: window handling follows video/out/vulkan/context_moltenvk.m from
+Source: window handling shares video/out/apple_layer_observer.m with
 mpv-moltenvk-context.patch; the libplacebo wiring follows github.com/quventv/mpv,
 branch quven/metal-context, commit 48a502b.
 License: LGPL-2.1-or-later.
 
 diff --git a/meson.build b/meson.build
-index 1cdbc62..b1d3218 100644
+index 585e3d5..4c05a33 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -1396,6 +1396,18 @@ if features['moltenvk']
-     sources += files('video/out/vulkan/context_moltenvk.m')
+@@ -1397,6 +1397,22 @@ if features['moltenvk']
+                      'video/out/vulkan/context_moltenvk.m')
  endif
  
 +metal = get_option('metal').require(
@@ -23,10 +25,14 @@ index 1cdbc62..b1d3218 100644
 +)
 +features += {'metal': metal.allowed()}
 +if features['metal']
-+    metal_dep = dependency('appleframeworks', modules: ['Metal', 'QuartzCore'],
++    metal_dep = dependency('appleframeworks',
++                           modules: ['Metal', 'QuartzCore', 'CoreGraphics', 'CoreVideo'],
 +                           required: true)
 +    dependencies += metal_dep
 +    sources += files('video/out/metal/context.m')
++    if not features['moltenvk']
++        sources += files('video/out/apple_layer_observer.m')
++    endif
 +endif
 +
  features += {'vk-khr-display': vulkan.type_name() == 'internal' or
@@ -168,10 +174,10 @@ index 0000000..9a8ce33
 +struct mpmtl_ctx *ra_mtl_ctx_get(struct ra_ctx *ctx);
 diff --git a/video/out/metal/context.m b/video/out/metal/context.m
 new file mode 100644
-index 0000000..e602271
+index 0000000..fbe00cb
 --- /dev/null
 +++ b/video/out/metal/context.m
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,304 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -189,27 +195,31 @@ index 0000000..e602271
 + * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +
-+// Native Metal context for an external CAMetalLayer (--wid). The window
-+// handling follows vulkan/context_moltenvk.m; the libplacebo wiring follows
-+// quventv/mpv (branch quven/metal-context).
++// Native Metal context for an external CAMetalLayer (--wid). Shares the
++// CAMetalLayer observer with vulkan/context_moltenvk.m so both contexts have
++// identical event-driven resize, visibility, HiDPI, and on-demand vsync
++// handling without idle polling.
 +
-+#include <math.h>
++#include <dispatch/dispatch.h>
 +
++#import <Foundation/Foundation.h>
 +#import <QuartzCore/QuartzCore.h>
 +
 +#include <libplacebo/metal.h>
 +
 +#include "options/options.h"
-+#include "osdep/timer.h"
++#include "video/out/apple_layer_observer.h"
 +#include "video/out/gpu/context.h"
 +#include "video/out/placebo/ra_pl.h"
 +#include "video/out/placebo/utils.h"
++#include "video/out/vo.h"
 +
 +#include "context.h"
 +
 +struct priv {
 +    struct mpmtl_ctx mtl;
 +    CAMetalLayer *layer;
++    MpvMoltenVKLayerObserver *observer;
 +    struct ra_tex proxy_tex;
 +};
 +
@@ -224,19 +234,12 @@ index 0000000..e602271
 +    return &p->mtl;
 +}
 +
-+static bool get_layer_size(struct priv *p, int *width, int *height)
++static bool metal_check_visible(struct ra_ctx *ctx)
 +{
-+    CGSize size = p->layer.bounds.size;
-+    double scale = p->layer.contentsScale;
-+    int w = (int)(size.width * scale - remainder(size.width * scale, 1.0));
-+    int h = (int)(size.height * scale - remainder(size.height * scale, 1.0));
-+
-+    if (w <= 0 || h <= 0)
-+        return false;
-+
-+    *width = w;
-+    *height = h;
-+    return true;
++    struct priv *p = ctx->priv;
++    if (ctx->vo->opts->force_render)
++        return true;
++    return [p->observer isVisible];
 +}
 +
 +static bool metal_resize(struct ra_ctx *ctx, int w, int h)
@@ -254,7 +257,7 @@ index 0000000..e602271
 +    struct priv *p = ctx->priv;
 +    int w, h;
 +
-+    if (get_layer_size(p, &w, &h))
++    if ([p->observer copyWidth:&w height:&h dpiChanged:NULL screenChanged:NULL])
 +        metal_resize(ctx, w, h);
 +
 +    return true;
@@ -265,25 +268,58 @@ index 0000000..e602271
 +{
 +    struct priv *p = ctx->priv;
 +
-+    if (request != VOCTRL_CHECK_EVENTS)
-+        return VO_NOTIMPL;
-+
-+    int w, h;
-+    if (get_layer_size(p, &w, &h) &&
-+        (w != ctx->vo->dwidth || h != ctx->vo->dheight))
-+    {
-+        if (!metal_resize(ctx, w, h))
-+            return VO_ERROR;
-+        *events |= VO_EVENT_RESIZE;
++    switch (request) {
++    case VOCTRL_CHECK_EVENTS: {
++        int w, h;
++        bool dpi_changed = false;
++        bool screen_changed = false;
++        if ([p->observer copyWidth:&w
++                            height:&h
++                        dpiChanged:&dpi_changed
++                     screenChanged:&screen_changed] &&
++            (w != ctx->vo->dwidth || h != ctx->vo->dheight))
++        {
++            if (!metal_resize(ctx, w, h))
++                return VO_ERROR;
++            *events |= VO_EVENT_RESIZE;
++        }
++        if (dpi_changed)
++            *events |= VO_EVENT_DPI;
++        if ([p->observer takeExposed])
++            *events |= VO_EVENT_EXPOSE;
++        if (screen_changed)
++            *events |= VO_EVENT_WIN_STATE;
++        return VO_TRUE;
 +    }
-+
-+    return VO_TRUE;
++    case VOCTRL_VO_OPTS_CHANGED: {
++        bool want_disp = VS_IS_DISP(ctx->vo->opts->video_sync);
++        [p->observer setDisplaySyncEnabled:want_disp];
++        return VO_TRUE;
++    }
++    case VOCTRL_GET_DISPLAY_FPS: {
++        double fps = [p->observer currentDisplayFPS];
++        if (fps > 0.0) {
++            *(double *)arg = fps;
++            return VO_TRUE;
++        }
++        return VO_NOTIMPL;
++    }
++    case VOCTRL_GET_HIDPI_SCALE: {
++        double scale = [p->observer copyScale];
++        if (scale > 0.0) {
++            *(double *)arg = scale;
++            return VO_TRUE;
++        }
++        return VO_NOTIMPL;
++    }
++    default:
++        return VO_NOTIMPL;
++    }
 +}
 +
 +static void metal_wait_events(struct ra_ctx *ctx, int64_t until_time_ns)
 +{
-+    int64_t deadline = mp_time_ns() + MP_TIME_MS_TO_NS(100);
-+    vo_wait_default(ctx->vo, MPMIN(until_time_ns, deadline));
++    vo_wait_default(ctx->vo, until_time_ns);
 +}
 +
 +static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
@@ -291,9 +327,14 @@ index 0000000..e602271
 +    struct priv *p = sw->priv;
 +    struct pl_swapchain_frame frame;
 +
-+    // If out_fbo is NULL, this was called from vo_gpu_next. Bail out.
++    bool visible = metal_check_visible(sw->ctx);
++
++    // If out_fbo is NULL, this was called from vo_gpu_next for visibility.
 +    if (out_fbo == NULL)
-+        return true;
++        return visible;
++
++    if (!visible)
++        return false;
 +
 +    if (!pl_swapchain_start_frame(p->mtl.swapchain, &frame))
 +        return false;
@@ -320,15 +361,34 @@ index 0000000..e602271
 +    pl_swapchain_swap_buffers(p->mtl.swapchain);
 +}
 +
++static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
++{
++    struct priv *p = sw->priv;
++    [p->observer fillVsync:info];
++}
++
 +static const struct ra_swapchain_fns metal_swapchain = {
 +    .start_frame  = start_frame,
 +    .submit_frame = submit_frame,
 +    .swap_buffers = swap_buffers,
++    .get_vsync    = get_vsync,
 +};
 +
 +static void metal_uninit(struct ra_ctx *ctx)
 +{
 +    struct priv *p = ctx->priv;
++
++    if (p->observer) {
++        [p->observer detachFromLayer:p->layer];
++        // The main thread may still be inside a KVO or notification callback,
++        // and neither keeps the observer alive: release it a little later.
++        MpvMoltenVKLayerObserver *observer = p->observer;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
++                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
++            [observer release];
++        });
++        p->observer = nil;
++    }
 +
 +    if (ctx->ra) {
 +        pl_gpu_finish(p->mtl.gpu);
@@ -368,6 +428,13 @@ index 0000000..e602271
 +
 +    // mpv builds .m files without ARC, so keep an explicit strong reference.
 +    p->layer = [(CAMetalLayer *)obj retain];
++    bool want_disp = VS_IS_DISP(ctx->vo->opts->video_sync);
++    p->observer = [[MpvMoltenVKLayerObserver alloc] initWithVO:ctx->vo
++                                                           log:ctx->log
++                                                         layer:p->layer
++                                                   displaySync:want_disp];
++    if (!p->observer)
++        goto error;
 +
 +    mtl->pllog = mppl_log_create(ctx, ctx->log);
 +    if (!mtl->pllog)

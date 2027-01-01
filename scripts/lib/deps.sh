@@ -54,13 +54,49 @@ _dep_jobs() {
   case "$jobs" in
     ''|*[!0-9]*) jobs=4 ;;
   esac
-  if [ "$jobs" -gt 8 ]; then
-    jobs=8
+  if [ "$jobs" -gt 16 ]; then
+    jobs=16
   fi
   if [ "$jobs" -lt 1 ]; then
     jobs=1
   fi
   printf '%s\n' "$jobs"
+}
+
+# Run independent dependency builder functions concurrently in one wave.
+# Divides CPU jobs across the wave to avoid oversubscription while overlapping
+# single-threaded configure/cmake phases. Compatible with macOS bash 3.2.
+_dep_run_parallel() {
+  local count="$#"
+  [ "$count" -gt 0 ] || return 0
+  if [ "$count" -eq 1 ]; then
+    "$1"
+    return $?
+  fi
+  _dep_require_toolchain
+  _dep_export_env
+  local total per_job
+  total="$(_dep_jobs)"
+  per_job=$((total / count))
+  if [ "$per_job" -lt 2 ]; then
+    per_job=2
+  fi
+  local -a pids
+  pids=()
+  local fn
+  for fn in "$@"; do
+    (
+      VELOX_JOBS="$per_job" "$fn"
+    ) &
+    pids+=("$!")
+  done
+  local failed=0 pid
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+      failed=1
+    fi
+  done
+  return "$failed"
 }
 
 _dep_require_toolchain() {
@@ -97,6 +133,7 @@ _dep_write_cxx_wrapper() {
 import os
 import shlex
 import sys
+import tempfile
 
 wrapper, real_cxx, libdir = sys.argv[1], sys.argv[2], sys.argv[3]
 text = f"""#!/bin/sh
@@ -114,9 +151,25 @@ if [ "$search" -eq 1 ]; then
 fi
 exec {shlex.quote(real_cxx)} "$@"
 """
-with open(wrapper, "w", encoding="utf-8") as handle:
-    handle.write(text)
-os.chmod(wrapper, 0o755)
+if os.path.exists(wrapper):
+    try:
+        with open(wrapper, "r", encoding="utf-8") as existing:
+            if existing.read() == text:
+                sys.exit(0)
+    except OSError:
+        pass
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(wrapper), prefix=".cxx.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, wrapper)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 PY
   printf '%s\n' "$wrapper"
 }
@@ -141,8 +194,12 @@ _dep_export_env() {
     fi
     _DEP_ENV_READY=1
   fi
+  local cxx_extra=""
+  case " ${DEP_CFLAGS:-} " in
+    *" -fvisibility=hidden "*) cxx_extra=" -fvisibility-inlines-hidden" ;;
+  esac
   export CFLAGS="${DEP_CFLAGS:-} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS} -fPIC"
-  export CXXFLAGS="${DEP_CFLAGS:-} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS} -fPIC"
+  export CXXFLAGS="${DEP_CFLAGS:-}${cxx_extra} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS} -fPIC"
   export OBJCFLAGS="${DEP_CFLAGS:-} -I${DEP_PREFIX}/include${_DEP_MAP_CFLAGS}"
   export LDFLAGS="${DEP_LDFLAGS:-} -L${DEP_PREFIX}/lib"
   export CPPFLAGS=""
@@ -504,6 +561,7 @@ build_glslang() {
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON
         -DBUILD_SHARED_LIBS=OFF
         -DENABLE_OPT=OFF
+        -DENABLE_HLSL=OFF
         -DENABLE_GLSLANG_BINARIES=OFF
         -DGLSLANG_TESTS=OFF
         -DBUILD_TESTING=OFF
@@ -666,6 +724,13 @@ build_ffmpeg() {
   log="$(_dep_log_path "$name")"
   _dep_require_toolchain
   _dep_export_env
+  if [ "$DEP_PLATFORM" = "android" ]; then
+    # av_jni_set_java_vm is unannotated in FFmpeg and must remain exportable
+    # through config/libmpv-android.map.
+    CFLAGS="$(printf '%s\n' "$CFLAGS" | sed 's/-fvisibility=hidden//g')"
+    CXXFLAGS="$(printf '%s\n' "$CXXFLAGS" | sed 's/-fvisibility=hidden//g')"
+    export CFLAGS CXXFLAGS
+  fi
   local -a opts
   opts=()
   local line

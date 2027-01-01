@@ -44,22 +44,26 @@ jobs:
         id: cache-key
         run: |
           set -euo pipefail
-          hash="$({
+          deps_hash="$({
             sha256sum sources.lock versions.env \
               scripts/lib/deps.sh scripts/lib/deps-fontconfig.sh scripts/build-android.sh \
-              config/mpv-options.txt config/android-fonts.conf config/libmpv-android.map \
-              config/ffmpeg-components.txt config/ffmpeg-flags.txt \
+              config/android-fonts.conf config/ffmpeg-components.txt config/ffmpeg-flags.txt
+          } | sha256sum | awk '{ print $1 }')"
+          mpv_hash="$({
+            sha256sum config/patches/* config/mpv-options.txt config/libmpv-android.map \
               scripts/lib/frames.sh src/frames/*
           } | sha256sum | awk '{ print $1 }')"
-          echo "hash=${hash}" >> "$GITHUB_OUTPUT"
+          echo "deps_hash=${deps_hash}" >> "$GITHUB_OUTPUT"
+          echo "mpv_hash=${mpv_hash}" >> "$GITHUB_OUTPUT"
       - name: Cache sources and dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             build/src
             build/android/${{ matrix.abi }}
-          key: android-deps-${{ matrix.abi }}-${{ steps.cache-key.outputs.hash }}
+          key: android-deps-${{ matrix.abi }}-${{ steps.cache-key.outputs.deps_hash }}-${{ steps.cache-key.outputs.mpv_hash }}
           restore-keys: |
+            android-deps-${{ matrix.abi }}-${{ steps.cache-key.outputs.deps_hash }}-
             android-deps-${{ matrix.abi }}-
       - name: Install build tools
         run: |

@@ -1,5 +1,7 @@
 Add the moltenvk Vulkan GPU context: vo/vulkan renders into an externally
-owned CAMetalLayer passed through --wid.
+owned CAMetalLayer passed through --wid, with a shared CAMetalLayer observer
+(video/out/apple_layer_observer.m) for KVO geometry, visibility, HiDPI scale,
+and on-demand display-sync timing.
 Based on mpv v0.42.0. License: LGPL-2.1-or-later.
 Author: seiko
 Date: Tue, 29 Dec 2026 19:44:57 +0800
@@ -36,10 +38,10 @@ index dddff27..365ba92 100644
      This is an object settings list option. See `List Options`_ for details.
  
 diff --git a/meson.build b/meson.build
-index b15f310..bc8b3f3 100644
+index b15f310..66fab49 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -1375,6 +1375,18 @@ if features['vulkan'] and features['x11']
+@@ -1375,6 +1375,19 @@ if features['vulkan'] and features['x11']
       sources += files('video/out/vulkan/context_xlib.c')
  endif
  
@@ -52,7 +54,8 @@ index b15f310..bc8b3f3 100644
 +    moltenvk_dep = dependency('appleframeworks', modules: ['QuartzCore', 'CoreGraphics', 'CoreVideo'],
 +                              required: true)
 +    dependencies += moltenvk_dep
-+    sources += files('video/out/vulkan/context_moltenvk.m')
++    sources += files('video/out/apple_layer_observer.m',
++                     'video/out/vulkan/context_moltenvk.m')
 +endif
 +
  features += {'vk-khr-display': vulkan.type_name() == 'internal' or
@@ -70,47 +73,102 @@ index 3211082..d5a2f7d 100644
  option('sdl2-video', type: 'feature', value: 'disabled', description: 'SDL2 video output')
  option('shaderc', type: 'feature', value: 'auto', description: 'libshaderc SPIR-V compiler')
  option('sixel', type: 'feature', value:'auto', description: 'Sixel video output')
-diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
-index 60c0641..c705a98 100644
---- a/video/out/gpu/context.c
-+++ b/video/out/gpu/context.c
-@@ -50,6 +50,7 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_xlib;
- extern const struct ra_ctx_fns ra_ctx_vulkan_android;
- extern const struct ra_ctx_fns ra_ctx_vulkan_display;
- extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
-+extern const struct ra_ctx_fns ra_ctx_vulkan_moltenvk;
- 
- /* Direct3D 11 */
- extern const struct ra_ctx_fns ra_ctx_d3d11;
-@@ -96,6 +97,9 @@ static const struct ra_ctx_fns *const contexts[] = {
- #if HAVE_COCOA && HAVE_SWIFT
-     &ra_ctx_vulkan_mac,
- #endif
-+#if HAVE_MOLTENVK
-+    &ra_ctx_vulkan_moltenvk,
-+#endif
- #endif
- 
- // OpenGL contexts:
-diff --git a/video/out/vulkan/common.h b/video/out/vulkan/common.h
-index e75cb22..276dfd2 100644
---- a/video/out/vulkan/common.h
-+++ b/video/out/vulkan/common.h
-@@ -22,7 +22,7 @@
- #if HAVE_WIN32_DESKTOP
- #define VK_USE_PLATFORM_WIN32_KHR
- #endif
--#if HAVE_COCOA
-+#if HAVE_COCOA || HAVE_MOLTENVK
- #define VK_USE_PLATFORM_METAL_EXT
- #endif
- 
-diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_moltenvk.m
+diff --git a/video/out/apple_layer_observer.h b/video/out/apple_layer_observer.h
 new file mode 100644
-index 0000000..c12a8e4
+index 0000000..ee816db
 --- /dev/null
-+++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,999 @@
++++ b/video/out/apple_layer_observer.h
+@@ -0,0 +1,84 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <TargetConditionals.h>
++#import <Foundation/Foundation.h>
++#import <QuartzCore/QuartzCore.h>
++#if !TARGET_OS_IPHONE
++#include <CoreGraphics/CoreGraphics.h>
++#include <CoreVideo/CoreVideo.h>
++#endif
++
++#include "video/out/vo.h"
++
++struct mp_log;
++
++// Observes CAMetalLayer geometry, visibility, scale, and on-demand display
++// vsync ticks without idle polling, per-frame CA reads, or UIKit/AppKit link
++// dependencies. Shared by both the MoltenVK and native Metal contexts.
++@interface MpvMoltenVKLayerObserver : NSObject {
++@public
++    pthread_mutex_t lock;
++    struct vo *vo;
++    struct mp_log *log;
++    CAMetalLayer *layer_ref;
++    int width;
++    int height;
++    double scale;
++    bool valid;
++    bool dpi_changed;
++    bool exposed;
++    bool screen_changed;
++    bool hidden;
++    bool in_background;
++    bool display_sync_enabled;
++    bool detached;
++
++    int64_t last_display_time;
++    int64_t vsync_duration;
++#if TARGET_OS_IPHONE
++    CADisplayLink *display_link;
++#else
++    CGDirectDisplayID display_id;
++    bool display_resolved;
++    bool display_logged;
++    CVDisplayLinkRef display_link;
++    int64_t prev_host_ns;
++#endif
++}
++- (instancetype)initWithVO:(struct vo *)vo
++                       log:(struct mp_log *)log
++                     layer:(CAMetalLayer *)layer
++               displaySync:(bool)display_sync;
++- (void)setDisplaySyncEnabled:(bool)enabled;
++- (void)detachFromLayer:(CAMetalLayer *)layer;
++- (bool)copyWidth:(int *)width
++           height:(int *)height
++       dpiChanged:(bool *)out_dpi
++    screenChanged:(bool *)out_screen;
++- (double)copyScale;
++- (bool)isVisible;
++- (bool)takeExposed;
++- (double)currentDisplayFPS;
++- (void)fillVsync:(struct vo_vsync_info *)info;
++@end
+diff --git a/video/out/apple_layer_observer.m b/video/out/apple_layer_observer.m
+new file mode 100644
+index 0000000..a499b94
+--- /dev/null
++++ b/video/out/apple_layer_observer.m
+@@ -0,0 +1,753 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -132,21 +190,9 @@ index 0000000..c12a8e4
 +#include <math.h>
 +#include <pthread.h>
 +
-+#include <TargetConditionals.h>
-+#import <Foundation/Foundation.h>
-+#import <QuartzCore/QuartzCore.h>
-+#if !TARGET_OS_IPHONE
-+#include <CoreGraphics/CoreGraphics.h>
-+#include <CoreVideo/CoreVideo.h>
-+#endif
-+
-+#include "video/out/gpu/context.h"
-+#include "video/out/vo.h"
++#include "common/msg.h"
 +#include "osdep/timer.h"
-+
-+#include "common.h"
-+#include "context.h"
-+#include "utils.h"
++#include "video/out/apple_layer_observer.h"
 +
 +static void *const kMpvMoltenVKLayerContext = (void *)&kMpvMoltenVKLayerContext;
 +
@@ -260,56 +306,6 @@ index 0000000..c12a8e4
 +    return fps;
 +}
 +#endif
-+
-+// Observes CAMetalLayer geometry, visibility, scale, and on-demand display
-+// vsync ticks without idle polling, per-frame CA reads, or UIKit/AppKit link
-+// dependencies.
-+@interface MpvMoltenVKLayerObserver : NSObject {
-+@public
-+    pthread_mutex_t lock;
-+    struct vo *vo;
-+    struct mp_log *log;
-+    CAMetalLayer *layer_ref;
-+    int width;
-+    int height;
-+    double scale;
-+    bool valid;
-+    bool dpi_changed;
-+    bool exposed;
-+    bool screen_changed;
-+    bool hidden;
-+    bool in_background;
-+    bool display_sync_enabled;
-+    bool detached;
-+
-+    int64_t last_display_time;
-+    int64_t vsync_duration;
-+#if TARGET_OS_IPHONE
-+    CADisplayLink *display_link;
-+#else
-+    CGDirectDisplayID display_id;
-+    bool display_resolved;
-+    bool display_logged;
-+    CVDisplayLinkRef display_link;
-+    int64_t prev_host_ns;
-+#endif
-+}
-+- (instancetype)initWithVO:(struct vo *)vo
-+                       log:(struct mp_log *)log
-+                     layer:(CAMetalLayer *)layer
-+               displaySync:(bool)display_sync;
-+- (void)setDisplaySyncEnabled:(bool)enabled;
-+- (void)detachFromLayer:(CAMetalLayer *)layer;
-+- (bool)copyWidth:(int *)width
-+           height:(int *)height
-+       dpiChanged:(bool *)out_dpi
-+    screenChanged:(bool *)out_screen;
-+- (double)copyScale;
-+- (bool)isVisible;
-+- (bool)takeExposed;
-+- (double)currentDisplayFPS;
-+- (void)fillVsync:(struct vo_vsync_info *)info;
-+@end
 +
 +#if !TARGET_OS_IPHONE
 +#pragma clang diagnostic push
@@ -926,6 +922,76 @@ index 0000000..c12a8e4
 +}
 +
 +@end
+diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
+index 60c0641..c705a98 100644
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -50,6 +50,7 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_xlib;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_android;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_display;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
++extern const struct ra_ctx_fns ra_ctx_vulkan_moltenvk;
+ 
+ /* Direct3D 11 */
+ extern const struct ra_ctx_fns ra_ctx_d3d11;
+@@ -96,6 +97,9 @@ static const struct ra_ctx_fns *const contexts[] = {
+ #if HAVE_COCOA && HAVE_SWIFT
+     &ra_ctx_vulkan_mac,
+ #endif
++#if HAVE_MOLTENVK
++    &ra_ctx_vulkan_moltenvk,
++#endif
+ #endif
+ 
+ // OpenGL contexts:
+diff --git a/video/out/vulkan/common.h b/video/out/vulkan/common.h
+index e75cb22..276dfd2 100644
+--- a/video/out/vulkan/common.h
++++ b/video/out/vulkan/common.h
+@@ -22,7 +22,7 @@
+ #if HAVE_WIN32_DESKTOP
+ #define VK_USE_PLATFORM_WIN32_KHR
+ #endif
+-#if HAVE_COCOA
++#if HAVE_COCOA || HAVE_MOLTENVK
+ #define VK_USE_PLATFORM_METAL_EXT
+ #endif
+ 
+diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_moltenvk.m
+new file mode 100644
+index 0000000..15c2687
+--- /dev/null
++++ b/video/out/vulkan/context_moltenvk.m
+@@ -0,0 +1,213 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <dispatch/dispatch.h>
++
++#import <Foundation/Foundation.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include "video/out/apple_layer_observer.h"
++#include "video/out/gpu/context.h"
++#include "video/out/vo.h"
++
++#include "common.h"
++#include "context.h"
++#include "utils.h"
 +
 +struct priv {
 +    struct mpvk_ctx vk;

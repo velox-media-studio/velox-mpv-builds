@@ -184,7 +184,7 @@ DEP_PLATFORM="android"
 DEP_FONT_BACKEND="fontconfig"
 DEP_MESON_CROSS="${ABI_BUILD_DIR}/meson-cross.ini"
 DEP_HOST="$CLANG_TRIPLE"
-DEP_CFLAGS="-O3 -flto=thin -fPIC -ffunction-sections -fdata-sections -DXML_STATIC${_map_cflags}"
+DEP_CFLAGS="-O3 -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -DXML_STATIC${_map_cflags}"
 DEP_LDFLAGS="-O3 -flto=thin -fPIC"
 DEP_CMAKE_ARGS=(
   "-DCMAKE_TOOLCHAIN_FILE=${NDK_ROOT}/build/cmake/android.toolchain.cmake"
@@ -225,7 +225,7 @@ _write_meson_arg_list() {
 
 _generate_meson_cross_file() {
   local -a args
-  args=(-O3 -flto=thin -fPIC -ffunction-sections -fdata-sections -DXML_STATIC "-I${DEP_PREFIX}/include")
+  args=(-O3 -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -DXML_STATIC "-I${DEP_PREFIX}/include")
   local flag
   while IFS= read -r flag; do
     [ -n "$flag" ] || continue
@@ -396,19 +396,10 @@ _generate_pc_files
 _build_link_args_array
 
 log_info "${ABI}: building dependencies"
-build_dav1d
-build_expat
-build_freetype
-build_fribidi
-build_harfbuzz
-build_libunibreak
-build_fontconfig
-build_libass
-build_xxhash
-build_glslang
-build_libplacebo
-build_ffmpeg
-build_frames
+_dep_run_parallel build_dav1d build_expat build_freetype build_fribidi \
+  build_harfbuzz build_libunibreak build_xxhash build_glslang
+_dep_run_parallel build_fontconfig build_libplacebo build_ffmpeg
+_dep_run_parallel build_libass build_frames
 build_mpv
 
 _find_built_libmpv() {

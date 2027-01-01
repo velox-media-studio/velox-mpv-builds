@@ -1,0 +1,127 @@
+What: Cache translated MSL shaders, entry points, and compute local sizes in libplacebo's pl_cache (pl_gpu_cache) so repeated launches with --gpu-shader-cache-dir skip GLSL->SPIR-V->MSL compilation.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/gpu_pass.m b/src/metal/gpu_pass.m
+index 6d1dcb9..7ce3bc4 100644
+--- a/src/metal/gpu_pass.m
++++ b/src/metal/gpu_pass.m
+@@ -18,6 +18,17 @@
+ #include <spirv_cross_c.h>
+ 
+ #include "common.h"
++#include "../cache.h"
++
++#define CACHE_KEY_MTL_MSL UINT64_C(0x7c8e2b914d5a3f19)
++
++struct __attribute__((packed)) mtl_shader_cache_header {
++    uint32_t msl_len;
++    uint32_t entry_len;
++    uint32_t group_x;
++    uint32_t group_y;
++    uint32_t group_z;
++};
+ 
+ static SpvExecutionModel stage_to_spv(enum glsl_shader_stage stage)
+ {
+@@ -46,6 +57,38 @@ struct mtl_shader {
+     MTLSize group_size;
+ };
+ 
++static uint64_t mtl_shader_cache_key(pl_gpu gpu,
++                                     const struct pl_pass_params *params,
++                                     enum glsl_shader_stage stage,
++                                     const char *glsl)
++{
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    uint64_t hash = CACHE_KEY_MTL_MSL;
++
++    pl_hash_merge(&hash, (uint64_t) stage);
++    pl_hash_merge(&hash, pl_str0_hash(glsl));
++    pl_hash_merge(&hash, p->spirv->signature);
++
++    unsigned spvc_major = 0, spvc_minor = 0, spvc_patch = 0;
++    spvc_get_version(&spvc_major, &spvc_minor, &spvc_patch);
++    pl_hash_merge(&hash, spvc_major);
++    pl_hash_merge(&hash, spvc_minor);
++    pl_hash_merge(&hash, spvc_patch);
++
++    pl_hash_merge(&hash, SPVC_MAKE_MSL_VERSION(2, 2, 0));
++#if TARGET_OS_IPHONE
++    pl_hash_merge(&hash, 1);
++#else
++    pl_hash_merge(&hash, 0);
++#endif
++    pl_hash_merge(&hash, params->push_constants_size != 0 ? 1 : 0);
++    pl_hash_merge(&hash, (uint64_t) params->num_descriptors);
++    for (int i = 0; i < params->num_descriptors; i++)
++        pl_hash_merge(&hash, (uint64_t) params->descriptors[i].binding);
++
++    return hash;
++}
++
+ // GLSL -> SPIR-V -> MSL, with all pass descriptors remapped 1:1 onto the
+ // matching Metal argument-table indices
+ static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
+@@ -54,6 +97,32 @@ static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
+                                struct mtl_shader *out)
+ {
+     struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    const pl_cache cache = pl_gpu_cache(gpu);
++    uint64_t cache_key = 0;
++
++    if (cache) {
++        cache_key = mtl_shader_cache_key(gpu, params, stage, glsl);
++        pl_cache_obj obj = { .key = cache_key };
++        if (pl_cache_get(cache, &obj)) {
++            if (obj.size >= sizeof(struct mtl_shader_cache_header)) {
++                struct mtl_shader_cache_header hdr;
++                memcpy(&hdr, obj.data, sizeof(hdr));
++                if (hdr.msl_len > 0 && hdr.entry_len > 0 &&
++                    obj.size - sizeof(hdr) == (size_t) hdr.msl_len + (size_t) hdr.entry_len)
++                {
++                    pl_str data = pl_str_drop((pl_str) { obj.data, obj.size }, sizeof(hdr));
++                    out->msl = pl_strdup0(alloc, pl_str_take(data, hdr.msl_len));
++                    data = pl_str_drop(data, hdr.msl_len);
++                    out->entrypoint = pl_strdup0(alloc, pl_str_take(data, hdr.entry_len));
++                    out->group_size = MTLSizeMake(hdr.group_x, hdr.group_y, hdr.group_z);
++                    pl_cache_obj_free(&obj);
++                    return true;
++                }
++            }
++            pl_cache_obj_free(&obj);
++        }
++    }
++
+     spvc_context sc = NULL;
+     void *tmp = pl_tmp(NULL);
+ 
+@@ -128,6 +197,27 @@ static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
+                 SpvExecutionModeLocalSize, 2));
+     }
+ 
++    if (cache) {
++        const size_t msl_len = strlen(out->msl);
++        const size_t entry_len = strlen(out->entrypoint);
++        if (msl_len > 0 && msl_len <= UINT32_MAX &&
++            entry_len > 0 && entry_len <= UINT32_MAX)
++        {
++            struct mtl_shader_cache_header hdr = {
++                .msl_len   = (uint32_t) msl_len,
++                .entry_len = (uint32_t) entry_len,
++                .group_x   = (uint32_t) out->group_size.width,
++                .group_y   = (uint32_t) out->group_size.height,
++                .group_z   = (uint32_t) out->group_size.depth,
++            };
++            pl_str blob = {0};
++            pl_str_append_raw(NULL, &blob, &hdr, sizeof(hdr));
++            pl_str_append_raw(NULL, &blob, out->msl, msl_len);
++            pl_str_append_raw(NULL, &blob, out->entrypoint, entry_len);
++            pl_cache_str(cache, cache_key, &blob);
++        }
++    }
++
+     spvc_context_destroy(sc);
+     pl_free(tmp);
+     return true;

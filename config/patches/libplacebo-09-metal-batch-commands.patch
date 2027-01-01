@@ -1,0 +1,382 @@
+What: Batch Metal render, compute, clear, blit, and present commands into a single active MTLCommandBuffer per frame and implement pl_gpu_fns.gpu_flush, flushing lazily on gpu_flush, swapchain submit, timed passes, CPU waits/polls, and destroy.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/common.h b/src/metal/common.h
+index bee3b75..c44375e 100644
+--- a/src/metal/common.h
++++ b/src/metal/common.h
+@@ -55,6 +55,11 @@ struct mtl_ctx {
+     id<MTLSharedEvent> event;
+     uint64_t event_value;
+ 
++    // Active batched command buffer, lazily allocated on first encode and
++    // committed on gpu_flush, swapchain submit, CPU wait/poll, or destroy
++    id<MTLCommandBuffer> cur_cmd; // retained
++    uint64_t cur_event_value;
++
+     struct mtl_pending last_committed; // most recent commit on `queue`
+ 
+     // Recent submissions, swept for execution errors on every commit
+@@ -128,6 +133,15 @@ void mtl_setup_formats(struct pl_gpu_t *gpu, id<MTLDevice> dev);
+ // resource carries a `pending` slot referencing the last submission that
+ // used it on the GPU: CPU access waits on it, polls query it.
+ 
++// Returns the active batched command buffer, creating one lazily if needed
++id<MTLCommandBuffer> mtl_cmd_begin(struct mtl_ctx *ctx);
++
++// Returns a retained (+1) pending handle for the active batched command buffer
++struct mtl_pending mtl_cmd_pending(struct mtl_ctx *ctx);
++
++// Commits the active batched command buffer, if any
++void mtl_flush(struct mtl_ctx *ctx);
++
+ // Encodes the shared-event signal, commits `cmdbuf`, and tracks it as the
+ // most recent commit. Returns the submission, retained (+1)
+ struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf);
+@@ -149,9 +163,10 @@ void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot);
+ bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
+                               uint64_t timeout);
+ 
+-// Encodes `block` into a one-shot blit command buffer and commits it without
+-// waiting. Returns the submission, retained (+1)
+-struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx,
++// Encodes `block` into the batched command buffer (or a dedicated immediately
++// committed command buffer when `immediate` is true, e.g. for GPU timers).
++// Returns the submission, retained (+1)
++struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx, bool immediate,
+                                    void (^block)(id<MTLBlitCommandEncoder> enc));
+ 
+ // Logs an error if the completed command buffer failed to execute
+diff --git a/src/metal/gpu.m b/src/metal/gpu.m
+index 50366f6..3b5971b 100644
+--- a/src/metal/gpu.m
++++ b/src/metal/gpu.m
+@@ -139,6 +139,7 @@ static void mtl_gpu_destroy(pl_gpu gpu)
+     // Command buffers on one queue complete in FIFO order, so draining the
+     // most recent commit drains everything
+     if (p->ctx) {
++        mtl_flush(p->ctx);
+         mtl_pending_wait(p->ctx, &p->ctx->last_committed);
+         mtl_recent_sweep(p->ctx);
+     }
+@@ -187,16 +188,15 @@ static void mtl_recent_sweep(struct mtl_ctx *ctx)
+     }
+ }
+ 
+-struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf)
++static void mtl_commit_with_value(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf,
++                                  uint64_t value)
+ {
+-    struct mtl_pending use = { .cmdbuf = [cmdbuf retain] };
+-
+-    if (ctx->event) {
+-        use.value = ++ctx->event_value;
+-        [cmdbuf encodeSignalEvent:ctx->event value:use.value];
+-    }
++    if (ctx->event && value)
++        [cmdbuf encodeSignalEvent:ctx->event value:value];
+ 
+     [cmdbuf commit];
++
++    struct mtl_pending use = { .cmdbuf = cmdbuf, .value = value };
+     mtl_mark_pending(&ctx->last_committed, &use);
+ 
+     mtl_recent_sweep(ctx);
+@@ -205,8 +205,50 @@ struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf)
+     [*slot release];
+     *slot = [cmdbuf retain];
+     ctx->recent_idx = (ctx->recent_idx + 1) % (int) PL_ARRAY_SIZE(ctx->recent);
++}
++
++id<MTLCommandBuffer> mtl_cmd_begin(struct mtl_ctx *ctx)
++{
++    if (!ctx->cur_cmd) {
++        @autoreleasepool {
++            ctx->cur_cmd = [[ctx->queue commandBuffer] retain];
++        }
++        ctx->cur_event_value = ctx->event ? ++ctx->event_value : 0;
++    }
++
++    return ctx->cur_cmd;
++}
++
++struct mtl_pending mtl_cmd_pending(struct mtl_ctx *ctx)
++{
++    return (struct mtl_pending) {
++        .cmdbuf = [ctx->cur_cmd retain],
++        .value  = ctx->cur_event_value,
++    };
++}
+ 
+-    return use;
++void mtl_flush(struct mtl_ctx *ctx)
++{
++    if (!ctx->cur_cmd)
++        return;
++
++    id<MTLCommandBuffer> cmdbuf = ctx->cur_cmd;
++    const uint64_t value = ctx->cur_event_value;
++    ctx->cur_cmd = nil;
++    ctx->cur_event_value = 0;
++
++    mtl_commit_with_value(ctx, cmdbuf, value);
++    [cmdbuf release];
++}
++
++struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf)
++{
++    const uint64_t value = ctx->event ? ++ctx->event_value : 0;
++    mtl_commit_with_value(ctx, cmdbuf, value);
++    return (struct mtl_pending) {
++        .cmdbuf = [cmdbuf retain],
++        .value  = value,
++    };
+ }
+ 
+ void mtl_mark_pending(struct mtl_pending *slot, const struct mtl_pending *use)
+@@ -240,6 +282,9 @@ void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot)
+     if (!slot->cmdbuf)
+         return;
+ 
++    if (ctx->cur_cmd && slot->cmdbuf == ctx->cur_cmd)
++        mtl_flush(ctx);
++
+     [slot->cmdbuf waitUntilCompleted];
+     mtl_cmdbuf_check(ctx, slot->cmdbuf);
+     mtl_pending_release(slot);
+@@ -251,6 +296,9 @@ bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
+     if (!slot->cmdbuf)
+         return false;
+ 
++    if (ctx->cur_cmd && slot->cmdbuf == ctx->cur_cmd)
++        mtl_flush(ctx);
++
+     if (!mtl_pending_busy(ctx, slot)) {
+         mtl_cmdbuf_check(ctx, slot->cmdbuf);
+         mtl_pending_release(slot);
+@@ -281,15 +329,21 @@ bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
+     return busy;
+ }
+ 
+-struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx,
++struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx, bool immediate,
+                                    void (^block)(id<MTLBlitCommandEncoder> enc))
+ {
+     @autoreleasepool {
+-        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++        id<MTLCommandBuffer> cmdbuf;
++        if (immediate) {
++            mtl_flush(ctx);
++            cmdbuf = [ctx->queue commandBuffer];
++        } else {
++            cmdbuf = mtl_cmd_begin(ctx);
++        }
+         id<MTLBlitCommandEncoder> enc = [cmdbuf blitCommandEncoder];
+         block(enc);
+         [enc endEncoding];
+-        return mtl_commit(ctx, cmdbuf);
++        return immediate ? mtl_commit(ctx, cmdbuf) : mtl_cmd_pending(ctx);
+     }
+ }
+ 
+@@ -367,9 +421,16 @@ static uint64_t mtl_timer_query(pl_gpu gpu, pl_timer timer)
+     return result;
+ }
+ 
++static void mtl_gpu_flush(pl_gpu gpu)
++{
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    mtl_flush(p->ctx);
++}
++
+ static void mtl_gpu_finish(pl_gpu gpu)
+ {
+     struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    mtl_flush(p->ctx);
+     mtl_pending_wait(p->ctx, &p->ctx->last_committed);
+ }
+ 
+@@ -395,5 +456,6 @@ static const struct pl_gpu_fns pl_fns_mtl = {
+     .timer_create   = mtl_timer_create,
+     .timer_destroy  = mtl_timer_destroy,
+     .timer_query    = mtl_timer_query,
++    .gpu_flush      = mtl_gpu_flush,
+     .gpu_finish     = mtl_gpu_finish,
+ };
+diff --git a/src/metal/gpu_buf.m b/src/metal/gpu_buf.m
+index c49d510..e6efcb3 100644
+--- a/src/metal/gpu_buf.m
++++ b/src/metal/gpu_buf.m
+@@ -87,7 +87,7 @@ void mtl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
+     struct pl_buf_mtl *dstp = PL_PRIV(dst);
+     struct pl_buf_mtl *srcp = PL_PRIV(src);
+ 
+-    struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++    struct mtl_pending use = mtl_blit_submit(ctx, false, ^(id<MTLBlitCommandEncoder> enc) {
+         [enc copyFromBuffer:srcp->buf
+                sourceOffset:src_offset
+                    toBuffer:dstp->buf
+diff --git a/src/metal/gpu_pass.m b/src/metal/gpu_pass.m
+index a2d8360..6d1dcb9 100644
+--- a/src/metal/gpu_pass.m
++++ b/src/metal/gpu_pass.m
+@@ -403,7 +403,14 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+     struct pl_pass_mtl *p = PL_PRIV(pass);
+ 
+     @autoreleasepool {
+-        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++        const bool timed = params->timer != NULL;
++        id<MTLCommandBuffer> cmdbuf;
++        if (timed) {
++            mtl_flush(ctx);
++            cmdbuf = [ctx->queue commandBuffer];
++        } else {
++            cmdbuf = mtl_cmd_begin(ctx);
++        }
+         id<MTLBuffer> vbuf_tmp = nil, ibuf_tmp = nil;
+ 
+         if (pass->params.type == PL_PASS_COMPUTE) {
+@@ -551,7 +558,7 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+             }];
+         }
+ 
+-        struct mtl_pending use = mtl_commit(ctx, cmdbuf);
++        struct mtl_pending use = timed ? mtl_commit(ctx, cmdbuf) : mtl_cmd_pending(ctx);
+         mtl_timer_record(params->timer, &use);
+ 
+         // Track the last GPU use of everything this pass touches, so CPU
+diff --git a/src/metal/gpu_tex.m b/src/metal/gpu_tex.m
+index 23b808d..efa4678 100644
+--- a/src/metal/gpu_tex.m
++++ b/src/metal/gpu_tex.m
+@@ -272,7 +272,7 @@ void mtl_tex_clear_ex(pl_gpu gpu, pl_tex tex, const union pl_clear_color color)
+     }
+ 
+     @autoreleasepool {
+-        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++        id<MTLCommandBuffer> cmdbuf = mtl_cmd_begin(ctx);
+         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+         rpd.colorAttachments[0].texture = p->tex;
+         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+@@ -290,7 +290,7 @@ void mtl_tex_clear_ex(pl_gpu gpu, pl_tex tex, const union pl_clear_color color)
+         }
+ #endif
+ 
+-        struct mtl_pending use = mtl_commit(ctx, cmdbuf);
++        struct mtl_pending use = mtl_cmd_pending(ctx);
+         mtl_mark_pending(&p->pending, &use);
+         mtl_pending_release(&use);
+     }
+@@ -312,7 +312,7 @@ void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
+     if (srcp->tex.pixelFormat == dstp->tex.pixelFormat &&
+         sw == dw && sh == dh && sd == dd && sw > 0 && sh >= 0 && sd >= 0)
+     {
+-        struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++        struct mtl_pending use = mtl_blit_submit(ctx, false, ^(id<MTLBlitCommandEncoder> enc) {
+             [enc copyFromTexture:srcp->tex
+                      sourceSlice:0
+                      sourceLevel:0
+@@ -355,7 +355,8 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
+         if (params->row_pitch % fmt->texel_size == 0 &&
+             params->buf_offset % fmt->texel_size == 0)
+         {
+-            struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++            struct mtl_pending use = mtl_blit_submit(ctx, params->timer != NULL,
++                ^(id<MTLBlitCommandEncoder> enc) {
+                 [enc copyFromBuffer:bufp->buf
+                        sourceOffset:params->buf_offset
+                   sourceBytesPerRow:params->row_pitch
+@@ -417,7 +418,8 @@ bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
+         if (params->row_pitch % fmt->texel_size == 0 &&
+             params->buf_offset % fmt->texel_size == 0)
+         {
+-            struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++            struct mtl_pending use = mtl_blit_submit(ctx, params->timer != NULL,
++                ^(id<MTLBlitCommandEncoder> enc) {
+                 [enc copyFromTexture:p->tex
+                          sourceSlice:0
+                          sourceLevel:0
+diff --git a/src/metal/swapchain.m b/src/metal/swapchain.m
+index f317f7b..4de23be 100644
+--- a/src/metal/swapchain.m
++++ b/src/metal/swapchain.m
+@@ -597,15 +597,12 @@ static bool mtl_sw_submit_frame(pl_swapchain sw)
+     pl_mutex_lock(&p->lock);
+ 
+     @autoreleasepool {
+-        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
+-        if (p->drawable)
+-            [cmdbuf presentDrawable:p->drawable];
+-
+         // Mirror the frame into a pool surface (the crop region with a crop
+-        // set) and hand it to the callback once the GPU has finished. The
+-        // pools follow the swapchain's format, so the blits are plain copies.
++        // set) before presenting so the blit encodes into the same batched
++        // command buffer as the frame's render passes.
++        IOSurfaceRef surface = NULL;
++        int cb_w = 0, cb_h = 0;
+         if (p->frame_cb) {
+-            IOSurfaceRef surface = NULL;
+             int w = p->fbo->params.w;
+             int h = p->fbo->params.h;
+ 
+@@ -643,30 +640,36 @@ static bool mtl_sw_submit_frame(pl_swapchain sw)
+                 surface = p->mirror_pool.surfaces[idx];
+             }
+ 
+-            if (surface) {
+-                // The mirror blits committed before this command buffer, so
+-                // FIFO order guarantees they finish before the handler fires
+-                CFRetain(surface);
+-                const pl_mtl_frame_cb cb = p->frame_cb;
+-                void *const cb_priv = p->frame_cb_priv;
+-                const int cb_w = w, cb_h = h;
+-                const struct pl_color_space cb_csp = p->csp;
+-                p->mirror_inflight++;
+-                [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> buf) {
+-                    cb(cb_priv, (void *) surface, cb_w, cb_h, &cb_csp);
+-                    CFRelease(surface);
+-                    pl_mutex_lock(&p->lock);
+-                    p->mirror_inflight--;
+-                    pl_cond_signal(&p->mirror_drained);
+-                    pl_mutex_unlock(&p->lock);
+-                }];
+-            }
++            cb_w = w;
++            cb_h = h;
++        }
++
++        id<MTLCommandBuffer> cmdbuf = mtl_cmd_begin(ctx);
++        if (p->drawable)
++            [cmdbuf presentDrawable:p->drawable];
++
++        if (surface) {
++            // The render passes and mirror blits are encoded in this command
++            // buffer (or earlier ones in FIFO order), so they finish before
++            // the completion handler fires
++            CFRetain(surface);
++            const pl_mtl_frame_cb cb = p->frame_cb;
++            void *const cb_priv = p->frame_cb_priv;
++            const struct pl_color_space cb_csp = p->csp;
++            p->mirror_inflight++;
++            [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> buf) {
++                cb(cb_priv, (void *) surface, cb_w, cb_h, &cb_csp);
++                CFRelease(surface);
++                pl_mutex_lock(&p->lock);
++                p->mirror_inflight--;
++                pl_cond_signal(&p->mirror_drained);
++                pl_mutex_unlock(&p->lock);
++            }];
+         }
+ 
+-        struct mtl_pending use = mtl_commit(ctx, cmdbuf);
+         [p->last_present release];
+-        p->last_present = [use.cmdbuf retain];
+-        mtl_pending_release(&use);
++        p->last_present = [cmdbuf retain];
++        mtl_flush(ctx);
+     }
+ 
+     if (p->fbo_borrowed) {
