@@ -71,11 +71,19 @@ Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 
 The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
-`mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
-Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
+`mpv-moltenvk-context.patch`, `mpv-vulkan-dynamic-1.1.patch` and
+`mpv-ass-full-picture-when-cropped.patch` (Apple and Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
 `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
 `mpv-metal-context.patch`, `mpv-vt-metal-device.patch` and
 `mpv-no-fstatfs-on-ios.patch` (Apple only).
+
+`mpv-ass-full-picture-when-cropped.patch` changes how ASS/SSA subtitles are laid
+out under `video-crop`: they are placed and scaled against the picture before the
+crop, so `\pos`, `\move`, `\clip` and drawings stay on the picture. Dialogue
+without a position stays inside the window, or goes to its edges when the
+`use-margins` options ask for that. A player must not compensate the crop with
+`sub-scale` for ASS/SSA tracks. Converted text subtitles such as SRT, bitmap
+subtitles and uncropped video render as before.
 
 The FFmpeg Apple build also applies:
 
