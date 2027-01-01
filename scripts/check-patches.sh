@@ -15,10 +15,11 @@ load_versions
 
 # Both platforms apply moltenvk and vulkan-dynamic-1.1; Android adds android-vulkan-zerocopy; Apple adds the rest.
 apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-android-vulkan-zerocopy.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
-  mpv-metal-context.patch mpv-no-fstatfs-on-ios.patch
+  mpv-metal-context.patch mpv-vt-metal-device.patch mpv-no-fstatfs-on-ios.patch
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
 apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch
+apply_source_patches ffmpeg "${CONFIG_DIR}/patches"/ffmpeg-*.patch
 
 for patch_file in "${CONFIG_DIR}"/patches/*.patch; do
   name="${patch_file##*/}"

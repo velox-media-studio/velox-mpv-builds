@@ -1,0 +1,719 @@
+What: Decode VideoToolbox frames asynchronously and wait for each one only when it is output, with a time limit on every wait (a late callback touches only reference-counted state); ask for Metal-compatible instead of OpenGL-compatible IOSurfaces; above 4K60 set RealTime and clear MaximizePowerEfficiency on the decompression session.
+Base: FFmpeg 9.1 (ffmpeg-9.1.tar.xz)
+License: LGPL-2.1-or-later (same as FFmpeg)
+Upstream: none, written for this repository
+
+--- a/libavcodec/vt_internal.h
++++ b/libavcodec/vt_internal.h
+@@ -46,6 +46,10 @@ typedef struct VTContext {
+     uint8_t                     sps[3];
+     bool                        reconfig_needed;
+ 
++    // State of the asynchronous frames submitted to the current session.
++    AVBufferRef                *async_shared;
++    int                         had_stall;
++
+     void *logctx;
+ } VTContext;
+ 
+@@ -60,6 +64,7 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx);
+                                   const uint8_t *buffer,
+                                   uint32_t size);
+ int ff_videotoolbox_uninit(AVCodecContext *avctx);
++void ff_videotoolbox_flush(AVCodecContext *avctx);
+ int ff_videotoolbox_h264_start_frame(AVCodecContext *avctx,
+                                      const AVBufferRef *buffer_ref,
+                                      const uint8_t *buffer,
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -42,6 +42,8 @@
+ #include <Availability.h>
+ #include <AvailabilityMacros.h>
+ #include <TargetConditionals.h>
++#include <pthread.h>
++#include "libavutil/time.h"
+ 
+ #ifndef kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+ #  define kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder CFSTR("RequireHardwareAcceleratedVideoDecoder")
+@@ -64,16 +66,213 @@ enum { kCMVideoCodecType_AV1 = 'av01' };
+ 
+ #define VIDEOTOOLBOX_ESDS_EXTRADATA_PADDING  12
+ 
++// How long to wait for VideoToolbox to finish a frame before giving it up.
++#define VT_ASYNC_TIMEOUT_US (2 * 1000000)
++// The shorter wait of a drain after the decoder has already timed out once.
++#define VT_ASYNC_RETRY_DRAIN_US (500 * 1000)
++
++// Shared by the frames submitted to one session, their callbacks and the
++// threads waiting for them. It is reference counted, so a callback that arrives
++// late touches only this and never the VTContext.
++typedef struct VTAsyncShared {
++    pthread_mutex_t lock;
++    pthread_cond_t  cond;
++    int             inflight;       // submitted frames without a callback yet
++    bool            restart;        // the session has to be restarted
++    bool            stalled;        // a wait timed out, do not wait again
++    AVBufferRef    *hw_frames_ctx;  // for output of another format or size
++} VTAsyncShared;
++
++// One submitted picture (or field).
++typedef struct VTAsyncFrame {
++    AVBufferRef     *shared;
++    CVPixelBufferRef pixbuf;
++    OSStatus         status;
++    bool             done;
++} VTAsyncFrame;
++
+ typedef struct VTHWFrame {
+     CVPixelBufferRef pixbuf;
+     AVBufferRef *hw_frames_ctx;
++    AVBufferRef *shared;  // VTAsyncShared, NULL unless submitted asynchronously
++    AVBufferRef *async;   // VTAsyncFrame not yet collected, guarded by its lock
+ } VTHWFrame;
+ 
++static void videotoolbox_async_shared_free(void *opaque, uint8_t *data)
++{
++    VTAsyncShared *shared = (VTAsyncShared *)data;
++
++    av_buffer_unref(&shared->hw_frames_ctx);
++    pthread_cond_destroy(&shared->cond);
++    pthread_mutex_destroy(&shared->lock);
++    av_free(data);
++}
++
++static AVBufferRef *videotoolbox_async_shared_alloc(void)
++{
++    VTAsyncShared *shared = av_mallocz(sizeof(*shared));
++    AVBufferRef *buf;
++
++    if (!shared)
++        return NULL;
++    if (pthread_mutex_init(&shared->lock, NULL))
++        goto fail;
++    if (pthread_cond_init(&shared->cond, NULL))
++        goto fail_cond;
++    buf = av_buffer_create((uint8_t *)shared, sizeof(*shared),
++                           videotoolbox_async_shared_free, NULL, 0);
++    if (buf)
++        return buf;
++
++    pthread_cond_destroy(&shared->cond);
++fail_cond:
++    pthread_mutex_destroy(&shared->lock);
++fail:
++    av_free(shared);
++    return NULL;
++}
++
++static void videotoolbox_async_frame_free(void *opaque, uint8_t *data)
++{
++    VTAsyncFrame *async = (VTAsyncFrame *)data;
++
++    if (async->pixbuf)
++        CVPixelBufferRelease(async->pixbuf);
++    av_buffer_unref(&async->shared);
++    av_free(data);
++}
++
++static AVBufferRef *videotoolbox_async_frame_alloc(AVBufferRef *shared)
++{
++    VTAsyncFrame *async = av_mallocz(sizeof(*async));
++    AVBufferRef *buf;
++
++    if (!async)
++        return NULL;
++    buf = av_buffer_create((uint8_t *)async, sizeof(*async),
++                           videotoolbox_async_frame_free, NULL, 0);
++    if (!buf) {
++        av_free(async);
++        return NULL;
++    }
++    async->shared = av_buffer_ref(shared);
++    if (!async->shared)
++        av_buffer_unref(&buf);
++    return buf;
++}
++
++// Waits for a callback until the deadline, with the lock held.
++// Returns 0 once the deadline has passed.
++static int videotoolbox_async_wait(VTAsyncShared *shared, int64_t deadline)
++{
++    int64_t left = deadline - av_gettime_relative();
++    struct timespec ts;
++
++    if (left <= 0)
++        return 0;
++    ts.tv_sec  = left / 1000000;
++    ts.tv_nsec = (left % 1000000) * 1000;
++    pthread_cond_timedwait_relative_np(&shared->cond, &shared->lock, &ts);
++    return 1;
++}
++
++// Moves the result of the frame's pending submission into ref->pixbuf, waiting
++// a limited time for the callback. Does nothing if nothing is pending.
++static int videotoolbox_collect_frame(void *logctx, VTHWFrame *ref)
++{
++    VTAsyncShared *shared;
++    VTAsyncFrame *async;
++    int64_t deadline;
++    OSStatus status;
++    int done, no_image;
++
++    if (!ref->shared)
++        return 0;
++    shared   = (VTAsyncShared *)ref->shared->data;
++    deadline = av_gettime_relative() + VT_ASYNC_TIMEOUT_US;
++
++    pthread_mutex_lock(&shared->lock);
++    // ref->async is read again after every wait, another thread may take it.
++    while (ref->async && !((VTAsyncFrame *)ref->async->data)->done &&
++           !shared->stalled && videotoolbox_async_wait(shared, deadline));
++
++    if (!ref->async) {
++        pthread_mutex_unlock(&shared->lock);
++        return 0;
++    }
++    async    = (VTAsyncFrame *)ref->async->data;
++    done     = async->done;
++    status   = async->status;
++    no_image = !async->pixbuf;
++    if (done && async->pixbuf) {
++        if (ref->pixbuf)
++            CVPixelBufferRelease(ref->pixbuf);
++        ref->pixbuf   = async->pixbuf;
++        async->pixbuf = NULL;
++    }
++    if (!done) {
++        // One stuck session costs one timeout, not one per frame.
++        shared->restart = shared->stalled = true;
++        pthread_cond_broadcast(&shared->cond);
++    }
++    av_buffer_unref(&ref->async);
++    pthread_mutex_unlock(&shared->lock);
++
++    if (!done) {
++        av_log(logctx, AV_LOG_ERROR, "VideoToolbox did not finish a frame in time.\n");
++        return AVERROR_EXTERNAL;
++    }
++    if (no_image) {
++        // kVTVideoDecoderReferenceMissingErr, defined since the macOS 12 SDKs
++        av_log(logctx, status ? AV_LOG_WARNING : AV_LOG_DEBUG,
++               "vt decoder cb: output image buffer is null: %i, reconfig %d\n",
++               (int)status, status != -17694);
++    }
++    return 0;
++}
++
++// Waits a limited time for the callbacks of all submitted frames.
++static int videotoolbox_drain(void *logctx, VTContext *vtctx)
++{
++    VTAsyncShared *shared;
++    int64_t deadline;
++    int inflight;
++
++    if (!vtctx->async_shared)
++        return 0;
++    shared   = (VTAsyncShared *)vtctx->async_shared->data;
++    // A decoder that stalled before does not get the full time again.
++    deadline = av_gettime_relative() +
++               (vtctx->had_stall ? VT_ASYNC_RETRY_DRAIN_US : VT_ASYNC_TIMEOUT_US);
++
++    pthread_mutex_lock(&shared->lock);
++    while (shared->inflight > 0 && !shared->stalled &&
++           videotoolbox_async_wait(shared, deadline));
++    inflight = shared->inflight;
++    if (inflight > 0) {
++        shared->stalled = true;
++        pthread_cond_broadcast(&shared->cond);
++    }
++    if (shared->stalled)
++        vtctx->had_stall = true;
++    pthread_mutex_unlock(&shared->lock);
++
++    if (inflight > 0) {
++        av_log(logctx, AV_LOG_WARNING,
++               "VideoToolbox still holds %d frames, not waiting any longer.\n", inflight);
++        return AVERROR_EXTERNAL;
++    }
++    return 0;
++}
++
+ static void videotoolbox_buffer_release(void *opaque, uint8_t *data)
+ {
+     VTHWFrame *ref = (VTHWFrame *)data;
+     av_buffer_unref(&ref->hw_frames_ctx);
+-    CVPixelBufferRelease(ref->pixbuf);
++    if (ref->pixbuf)
++        CVPixelBufferRelease(ref->pixbuf);
++    av_buffer_unref(&ref->async);
++    av_buffer_unref(&ref->shared);
+ 
+     av_free(data);
+ }
+@@ -118,17 +317,93 @@ int ff_videotoolbox_buffer_append(VTContext *vtctx,
+     return 0;
+ }
+ 
++static int videotoolbox_hw_frames_match(const AVBufferRef *buf, enum AVPixelFormat sw_format,
++                                        int width, int height)
++{
++    const AVHWFramesContext *frames = (const AVHWFramesContext *)buf->data;
++
++    return frames->sw_format == sw_format &&
++           frames->width == width && frames->height == height;
++}
++
++// VideoToolbox can output a format or size other than the one the frames were
++// allocated for. This runs on the caller's thread, where avctx has no hwaccel
++// state, so it works from the context the frame was submitted with. The
++// synchronous path does the same in videotoolbox_buffer_create().
++static int videotoolbox_update_hw_frames_ctx(VTHWFrame *ref, const AVFrame *frame)
++{
++    VTAsyncShared *shared;
++    AVHWFramesContext *old_frames;
++    enum AVPixelFormat sw_format;
++    int width, height;
++    int ret = 0;
++
++    if (!ref->shared || !ref->hw_frames_ctx)
++        return 0;
++
++    sw_format = av_map_videotoolbox_format_to_pixfmt(CVPixelBufferGetPixelFormatType(ref->pixbuf));
++    width     = CVPixelBufferGetWidth(ref->pixbuf);
++    height    = CVPixelBufferGetHeight(ref->pixbuf);
++    if (videotoolbox_hw_frames_match(ref->hw_frames_ctx, sw_format, width, height))
++        return 0;
++
++    old_frames = (AVHWFramesContext *)ref->hw_frames_ctx->data;
++    shared     = (VTAsyncShared *)ref->shared->data;
++
++    pthread_mutex_lock(&shared->lock);
++    if (!shared->hw_frames_ctx ||
++        !videotoolbox_hw_frames_match(shared->hw_frames_ctx, sw_format, width, height)) {
++        AVBufferRef *hw_frames_ctx = av_hwframe_ctx_alloc(old_frames->device_ref);
++        AVHWFramesContext *hw_frames;
++        AVVTFramesContext *hw_ctx;
++        if (!hw_frames_ctx) {
++            ret = AVERROR(ENOMEM);
++            goto end;
++        }
++
++        hw_frames = (AVHWFramesContext *)hw_frames_ctx->data;
++        hw_frames->format = old_frames->format;
++        hw_frames->sw_format = sw_format;
++        hw_frames->width = width;
++        hw_frames->height = height;
++        hw_ctx = hw_frames->hwctx;
++        hw_ctx->color_range = frame->color_range;
++
++        ret = av_hwframe_ctx_init(hw_frames_ctx);
++        if (ret < 0) {
++            av_buffer_unref(&hw_frames_ctx);
++            goto end;
++        }
++
++        av_buffer_unref(&shared->hw_frames_ctx);
++        shared->hw_frames_ctx = hw_frames_ctx;
++    }
++    ret = av_buffer_replace(&ref->hw_frames_ctx, shared->hw_frames_ctx);
++
++end:
++    pthread_mutex_unlock(&shared->lock);
++    return ret;
++}
++
+ static int videotoolbox_postproc_frame(void *avctx, AVFrame *frame)
+ {
+     int ret;
+     VTHWFrame *ref = (VTHWFrame *)frame->buf[0]->data;
+ 
++    if ((ret = videotoolbox_collect_frame(avctx, ref)) < 0) {
++        av_frame_unref(frame);
++        return ret;
++    }
++
+     if (!ref->pixbuf) {
+         av_log(avctx, AV_LOG_ERROR, "No frame decoded?\n");
+         av_frame_unref(frame);
+         return AVERROR_EXTERNAL;
+     }
+ 
++    if ((ret = videotoolbox_update_hw_frames_ctx(ref, frame)) < 0)
++        return ret;
++
+     frame->crop_right = 0;
+     frame->crop_left = 0;
+     frame->crop_top = 0;
+@@ -507,21 +782,46 @@ static void videotoolbox_stop(AVCodecContext *avctx)
+ static void videotoolbox_stop(AVCodecContext *avctx)
+ {
+     AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
++    VTContext *vtctx = NULL;
+     if (!videotoolbox)
+         return;
+ 
+-    if (videotoolbox->cm_fmt_desc) {
+-        CFRelease(videotoolbox->cm_fmt_desc);
+-        videotoolbox->cm_fmt_desc = NULL;
+-    }
++    if (avctx->internal && avctx->internal->hwaccel_priv_data)
++        vtctx = avctx->internal->hwaccel_priv_data;
+ 
+     if (videotoolbox->session) {
++        // Let the submitted frames finish first, but never hang on them.
++        if (vtctx)
++            videotoolbox_drain(avctx, vtctx);
+         VTDecompressionSessionInvalidate(videotoolbox->session);
+         CFRelease(videotoolbox->session);
+         videotoolbox->session = NULL;
+     }
++    // The next session starts over. Frames and late callbacks of this one keep
++    // their own references.
++    if (vtctx)
++        av_buffer_unref(&vtctx->async_shared);
++
++    if (videotoolbox->cm_fmt_desc) {
++        CFRelease(videotoolbox->cm_fmt_desc);
++        videotoolbox->cm_fmt_desc = NULL;
++    }
+ }
+ 
++void ff_videotoolbox_flush(AVCodecContext *avctx)
++{
++    VTContext *vtctx;
++
++    if (!avctx->internal || !avctx->internal->hwaccel_priv_data)
++        return;
++    vtctx = avctx->internal->hwaccel_priv_data;
++
++    // A session that does not finish its frames gets replaced.
++    if (videotoolbox_drain(avctx, vtctx) < 0)
++        vtctx->reconfig_needed = true;
++    vtctx->bitstream_size = 0;
++}
++
+ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+ {
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+@@ -535,6 +835,7 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+     if (vtctx->vt_ctx)
+         videotoolbox_stop(avctx);
+ 
++    av_buffer_unref(&vtctx->async_shared);
+     av_buffer_unref(&vtctx->cached_hw_frames_ctx);
+     av_freep(&vtctx->vt_ctx);
+ 
+@@ -691,9 +992,63 @@ static CMSampleBufferRef videotoolbox_sample_buffer_cr
+                                                 0,                  // offsetToData
+                                                 size,               // dataLength
+                                                 0,                  // flags
++                                                &block_buf);
++
++    if (!status) {
++        status = CMSampleBufferCreate(kCFAllocatorDefault,  // allocator
++                                      block_buf,            // dataBuffer
++                                      TRUE,                 // dataReady
++                                      0,                    // makeDataReadyCallback
++                                      0,                    // makeDataReadyRefcon
++                                      fmt_desc,             // formatDescription
++                                      1,                    // numSamples
++                                      0,                    // numSampleTimingEntries
++                                      NULL,                 // sampleTimingArray
++                                      0,                    // numSampleSizeEntries
++                                      NULL,                 // sampleSizeArray
++                                      &sample_buf);
++    }
++
++    if (block_buf)
++        CFRelease(block_buf);
++
++    return sample_buf;
++}
++
++static void videotoolbox_free_block(void *refCon,
++                                    void *doomedMemoryBlock,
++                                    size_t sizeInBytes)
++{
++    av_free(doomedMemoryBlock);
++}
++
++static CMSampleBufferRef videotoolbox_sample_buffer_create_async(CMFormatDescriptionRef fmt_desc,
++                                                                 VTContext *vtctx)
++{
++    CMBlockBufferCustomBlockSource block_source = { 0 };
++    OSStatus status;
++    CMBlockBufferRef block_buf = NULL;
++    CMSampleBufferRef sample_buf = NULL;
++
++    block_source.version   = kCMBlockBufferCustomBlockSourceVersion;
++    block_source.FreeBlock = videotoolbox_free_block;
++
++    status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,    // structureAllocator
++                                                vtctx->bitstream,       // memoryBlock
++                                                vtctx->bitstream_size,  // blockLength
++                                                NULL,                   // blockAllocator
++                                                &block_source,          // customBlockSource
++                                                0,                      // offsetToData
++                                                vtctx->bitstream_size,  // dataLength
++                                                0,                      // flags
+                                                 &block_buf);
+ 
+     if (!status) {
++        // CMBlockBuffer now owns vtctx->bitstream and frees it via videotoolbox_free_block.
++        vtctx->bitstream = NULL;
++        vtctx->allocated_size = 0;
++        vtctx->bitstream_size = 0;
++
+         status = CMSampleBufferCreate(kCFAllocatorDefault,  // allocator
+                                       block_buf,            // dataBuffer
+                                       TRUE,                 // dataReady
+@@ -724,6 +1079,28 @@ static void videotoolbox_decoder_callback(void *opaque
+ {
+     VTContext *vtctx = opaque;
+ 
++    if (sourceFrameRefCon) {
++        // Asynchronous submission: touch only the reference counted state,
++        // never vtctx, which may be gone after a timed out session stop.
++        AVBufferRef *async_buf = sourceFrameRefCon;
++        VTAsyncFrame *async = (VTAsyncFrame *)async_buf->data;
++        VTAsyncShared *shared = (VTAsyncShared *)async->shared->data;
++
++        pthread_mutex_lock(&shared->lock);
++        async->status = status;
++        if (image_buffer)
++            async->pixbuf = CVPixelBufferRetain(image_buffer);
++        else if (status != -17694) // kVTVideoDecoderReferenceMissingErr
++            shared->restart = true;
++        async->done = true;
++        shared->inflight--;
++        pthread_cond_broadcast(&shared->cond);
++        pthread_mutex_unlock(&shared->lock);
++
++        av_buffer_unref(&async_buf);
++        return;
++    }
++
+     if (vtctx->frame) {
+         CVPixelBufferRelease(vtctx->frame);
+         vtctx->frame = NULL;
+@@ -819,11 +1196,7 @@ static CFDictionaryRef videotoolbox_buffer_attributes_
+     CFDictionarySetValue(buffer_attributes, kCVPixelBufferIOSurfacePropertiesKey, io_surface_properties);
+     CFDictionarySetValue(buffer_attributes, kCVPixelBufferWidthKey, w);
+     CFDictionarySetValue(buffer_attributes, kCVPixelBufferHeightKey, h);
+-#if TARGET_OS_IPHONE
+-    CFDictionarySetValue(buffer_attributes, kCVPixelBufferOpenGLESCompatibilityKey, kCFBooleanTrue);
+-#else
+-    CFDictionarySetValue(buffer_attributes, kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey, kCFBooleanTrue);
+-#endif
++    CFDictionarySetValue(buffer_attributes, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+ 
+     CFRelease(io_surface_properties);
+     CFRelease(cv_pix_fmt);
+@@ -1033,6 +1406,23 @@ static int videotoolbox_start(AVCodecContext *avctx)
+         av_log(avctx, AV_LOG_VERBOSE, "VideoToolbox reported invalid data.\n");
+         return AVERROR_INVALIDDATA;
+     case 0:
++        // Above 4K60 (e.g. 8K, 4K120) ask for full speed instead of power
++        // efficiency. Everything else keeps the system defaults.
++        {
++            double fps = avctx->framerate.num > 0 && avctx->framerate.den > 0 ?
++                         av_q2d(avctx->framerate) : 60;
++            if ((double)avctx->width * avctx->height * fps > 4096.0 * 2160 * 60) {
++                VTSessionSetProperty(videotoolbox->session,
++                                     kVTDecompressionPropertyKey_RealTime,
++                                     kCFBooleanTrue);
++                VTSessionSetProperty(videotoolbox->session,
++                                     CFSTR("MaximizePowerEfficiency"),
++                                     kCFBooleanFalse);
++                av_log(avctx, AV_LOG_VERBOSE,
++                       "VideoToolbox: full speed session for %dx%d at %.2f fps\n",
++                       avctx->width, avctx->height, fps);
++            }
++        }
+         return 0;
+     default:
+         av_log(avctx, AV_LOG_VERBOSE, "Unknown VideoToolbox session creation error %d\n", (int)status);
+@@ -1058,6 +1448,14 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *a
+     OSStatus status;
+     AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++
++    if (vtctx->async_shared) {
++        VTAsyncShared *shared = (VTAsyncShared *)vtctx->async_shared->data;
++        pthread_mutex_lock(&shared->lock);
++        if (shared->restart)
++            vtctx->reconfig_needed = true;
++        pthread_mutex_unlock(&shared->lock);
++    }
+ 
+     if (vtctx->reconfig_needed == true) {
+         vtctx->reconfig_needed = false;
+@@ -1070,7 +1468,86 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *a
+ 
+     if (!videotoolbox->session || !vtctx->bitstream || !vtctx->bitstream_size)
+         return AVERROR_INVALIDDATA;
++
++    // Modern hwaccel API: submit asynchronously so Apple's Media Engine
++    // decodes in parallel with CPU slice parsing and DPB reordering;
++    // videotoolbox_postproc_frame waits for completion only when the frame
++    // is popped in display order.
++    if (vtctx->vt_ctx) {
++        VTHWFrame *ref;
++        VTAsyncShared *shared;
++        AVBufferRef *async_buf, *cb_ref;
++        CMSampleBufferRef sample_buf;
++        int ret, called_back;
++
++        if (!frame->buf[0] || frame->data[3]) {
++            av_log(avctx, AV_LOG_ERROR, "videotoolbox: invalid state\n");
++            av_frame_unref(frame);
++            return AVERROR_EXTERNAL;
++        }
++
++        // The second field of a pair: take the first one's result before.
++        ref = (VTHWFrame *)frame->buf[0]->data;
++        if (videotoolbox_collect_frame(avctx, ref) < 0)
++            return AVERROR_UNKNOWN;
++
++        if (!vtctx->async_shared &&
++            !(vtctx->async_shared = videotoolbox_async_shared_alloc()))
++            return AVERROR(ENOMEM);
++        shared = (VTAsyncShared *)vtctx->async_shared->data;
+ 
++        if ((ret = av_buffer_replace(&ref->shared, vtctx->async_shared)) < 0)
++            return ret;
++        if (vtctx->cached_hw_frames_ctx &&
++            (ret = av_buffer_replace(&ref->hw_frames_ctx, vtctx->cached_hw_frames_ctx)) < 0)
++            return ret;
++
++        async_buf = videotoolbox_async_frame_alloc(vtctx->async_shared);
++        if (!async_buf)
++            return AVERROR(ENOMEM);
++        cb_ref = av_buffer_ref(async_buf);
++        sample_buf = cb_ref ? videotoolbox_sample_buffer_create_async(videotoolbox->cm_fmt_desc,
++                                                                      vtctx) : NULL;
++        if (!sample_buf) {
++            av_buffer_unref(&cb_ref);
++            av_buffer_unref(&async_buf);
++            return AVERROR(ENOMEM);
++        }
++
++        pthread_mutex_lock(&shared->lock);
++        ref->async = async_buf;
++        shared->inflight++;
++        pthread_mutex_unlock(&shared->lock);
++
++        status = VTDecompressionSessionDecodeFrame(videotoolbox->session,
++                                                   sample_buf,
++                                                   kVTDecodeFrame_EnableAsynchronousDecompression,
++                                                   cb_ref,
++                                                   NULL);
++        CFRelease(sample_buf);
++
++        if (status != noErr) {
++            // After an error return there is no callback, see
++            // VTDecompressionSessionDecodeFrame() in the SDK header.
++            pthread_mutex_lock(&shared->lock);
++            called_back = ((VTAsyncFrame *)ref->async->data)->done;
++            if (!called_back)
++                shared->inflight--;
++            av_buffer_unref(&ref->async);
++            pthread_mutex_unlock(&shared->lock);
++            if (!called_back)
++                av_buffer_unref(&cb_ref);
++
++            if (status == kVTVideoDecoderMalfunctionErr || status == kVTInvalidSessionErr)
++                vtctx->reconfig_needed = true;
++            av_log(avctx, AV_LOG_ERROR, "Failed to decode frame (%s, %d)\n",
++                   videotoolbox_error_string(status), (int)status);
++            return AVERROR_UNKNOWN;
++        }
++
++        return 0;
++    }
++
+     status = videotoolbox_session_decode_frame(avctx);
+     if (status != noErr) {
+         if (status == kVTVideoDecoderMalfunctionErr || status == kVTInvalidSessionErr)
+@@ -1391,6 +1868,7 @@ const FFHWAccel ff_h263_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+@@ -1407,6 +1885,7 @@ const FFHWAccel ff_hevc_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+@@ -1423,6 +1902,7 @@ const FFHWAccel ff_h264_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+@@ -1438,6 +1918,7 @@ const FFHWAccel ff_mpeg1_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+@@ -1453,6 +1934,7 @@ const FFHWAccel ff_mpeg2_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+@@ -1468,6 +1950,7 @@ const FFHWAccel ff_mpeg4_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+@@ -1483,6 +1966,7 @@ const FFHWAccel ff_prores_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+@@ -1498,6 +1982,7 @@ const FFHWAccel ff_prores_raw_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
+--- a/libavcodec/videotoolbox_av1.c
++++ b/libavcodec/videotoolbox_av1.c
+@@ -102,5 +102,6 @@ const FFHWAccel ff_av1_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };
+--- a/libavcodec/videotoolbox_vp9.c
++++ b/libavcodec/videotoolbox_vp9.c
+@@ -140,5 +140,6 @@ const FFHWAccel ff_vp9_videotoolbox_hwaccel = {
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
++    .flush          = ff_videotoolbox_flush,
+     .priv_data_size = sizeof(VTContext),
+ };

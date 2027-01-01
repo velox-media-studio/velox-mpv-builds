@@ -74,7 +74,17 @@ patches from `config/patches/`, applied by the build scripts in this order:
 `mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
 Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
 `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
-`mpv-metal-context.patch` and `mpv-no-fstatfs-on-ios.patch` (Apple only).
+`mpv-metal-context.patch`, `mpv-vt-metal-device.patch` and
+`mpv-no-fstatfs-on-ios.patch` (Apple only).
+
+The FFmpeg Apple build also applies:
+
+- `ffmpeg-01-videotoolbox-async-metal.patch`: VideoToolbox frames are decoded
+  asynchronously and waited for when they are output, for at most two seconds
+  (a decoder that has timed out once waits only half a second when it drains
+  the next session);
+  Metal-compatible IOSurfaces; above 4K60, a session that favours speed over
+  power efficiency.
 
 The libplacebo patches are applied in the order of their numbers, to the Apple
 build only:
@@ -88,6 +98,17 @@ build only:
 - `libplacebo-06-metal-failed-commands-are-not-busy.patch`
 - `libplacebo-07-metal-format-signatures.patch`: pipelines built for one pixel
   format are not reused for another.
+- `libplacebo-08-metal-private-textures.patch`
+- `libplacebo-09-metal-batch-commands.patch`
+- `libplacebo-10-metal-shader-cache.patch`
+- `libplacebo-11-metal-simd-gather-msl24.patch`: MSL 2.4, SIMD-group reductions
+  (`subgroup_size = 32` on Apple7 or newer GPUs; off in the iOS Simulator),
+  4-texel `textureGatherOffset`, `max_mapped_vram`, and private device-only
+  buffers.
+
+The patches `ffmpeg-01`, `mpv-vt-metal-device` and `libplacebo-11` are there for
+throughput on every Apple target. Decoded pixel formats, bit depth, color/HDR
+handling, scalers and mpv defaults are unchanged.
 
 Apple builds have two renderers that draw into a `CAMetalLayer` passed as
 `--wid`:

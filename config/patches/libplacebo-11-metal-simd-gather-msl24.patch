@@ -1,0 +1,144 @@
+What: Enable Metal SIMD-group reductions (subgroup_size=32 on Apple7+ with MSL 2.4 and iOS simdgroup functions), 4-texel textureGatherOffset ([-8, 7]), max_mapped_vram on unified memory, private storage for device-only GPU buffers, and a fast path in mtl_mark_pending for already-tagged resources.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+--- a/src/metal/gpu.m
++++ b/src/metal/gpu.m
+@@ -37,6 +37,15 @@
+ 
+     const MTLSize max_group = dev.maxThreadsPerThreadgroup;
+ 
++    // SIMD-scoped reductions (width 32) need Apple7 (A14/M1) or newer. They
++    // cut atomic contention in shaders such as HDR peak detection.
++    uint32_t subgroup_size = 0;
++#if !TARGET_OS_SIMULATOR
++    // The simulator's Metal device does not reliably expose SIMD-group ops.
++    if ([dev supportsFamily:MTLGPUFamilyApple7])
++        subgroup_size = 32;
++#endif
++
+     // Shaders are consumed as vulkan-dialect SPIR-V and cross-compiled to MSL.
+     // 512 is a conservative per-pipeline total-threads floor; the queryable
+     // device maximum only holds for pipelines without register pressure.
+@@ -47,6 +56,9 @@
+         .max_shmem_size = dev.maxThreadgroupMemoryLength,
+         .max_group_threads = 512,
+         .max_group_size = { max_group.width, max_group.height, max_group.depth },
++        .subgroup_size = subgroup_size,
++        .min_gather_offset = -8,
++        .max_gather_offset = 7,
+     };
+ 
+     uint32_t max_tex_2d = 8192;
+@@ -66,6 +78,7 @@
+         .max_ssbo_size      = dev.maxBufferLength,
+         .max_vbo_size       = dev.maxBufferLength,
+         .max_mapped_size    = dev.maxBufferLength,
++        .max_mapped_vram    = dev.hasUnifiedMemory ? dev.maxBufferLength : 0,
+         .host_cached        = true,
+ 
+         // pl_tex
+@@ -253,6 +266,8 @@
+ 
+ void mtl_mark_pending(struct mtl_pending *slot, const struct mtl_pending *use)
+ {
++    if (slot->cmdbuf == use->cmdbuf && slot->value == use->value)
++        return;
+     [use->cmdbuf retain];
+     [slot->cmdbuf release];
+     *slot = *use;
+--- a/src/metal/gpu_buf.m
++++ b/src/metal/gpu_buf.m
+@@ -27,9 +27,16 @@
+ 
+     struct pl_buf_mtl *p = PL_PRIV(buf);
+ 
+-    // All buffers use shared storage: every supported device either has
+-    // unified memory or supports host-visible buffer mappings
+-    const MTLResourceOptions opts = MTLResourceStorageModeShared;
++    // Use private storage for device-only GPU buffers (e.g. SSBOs, UBOs, VBOs)
++    // that are never accessed directly by the host; shared storage otherwise.
++    MTLResourceOptions opts = MTLResourceStorageModeShared;
++    if (!params->host_mapped && !params->host_writable &&
++        !params->host_readable && !params->initial_data &&
++        params->memory_type == PL_BUF_MEM_DEVICE &&
++        (params->storable || params->uniform || params->drawable))
++    {
++        opts = MTLResourceStorageModePrivate;
++    }
+     const size_t size = PL_MAX(params->size, 1);
+ 
+     if (params->initial_data) {
+--- a/src/metal/gpu_pass.m
++++ b/src/metal/gpu_pass.m
+@@ -21,6 +21,7 @@
+ #include "../cache.h"
+ 
+ #define CACHE_KEY_MTL_MSL UINT64_C(0x7c8e2b914d5a3f19)
++#define MTL_MSL_VERSION   SPVC_MAKE_MSL_VERSION(2, 4, 0)
+ 
+ struct __attribute__((packed)) mtl_shader_cache_header {
+     uint32_t msl_len;
+@@ -75,7 +76,8 @@
+     pl_hash_merge(&hash, spvc_minor);
+     pl_hash_merge(&hash, spvc_patch);
+ 
+-    pl_hash_merge(&hash, SPVC_MAKE_MSL_VERSION(2, 2, 0));
++    pl_hash_merge(&hash, MTL_MSL_VERSION);
++    pl_hash_merge(&hash, gpu->glsl.subgroup_size);
+ #if TARGET_OS_IPHONE
+     pl_hash_merge(&hash, 1);
+ #else
+@@ -143,13 +145,17 @@
+     spvc_compiler_options opts;
+     SC(spvc_compiler_create_compiler_options(comp, &opts));
+     SC(spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_VERSION,
+-                                      SPVC_MAKE_MSL_VERSION(2, 2, 0)));
++                                      MTL_MSL_VERSION));
+     // Like D3D, Metal's clip space is y-flipped relative to Vulkan's
+     SC(spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_FLIP_VERTEX_Y,
+                                       SPVC_TRUE));
+ #if TARGET_OS_IPHONE
+     SC(spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_PLATFORM,
+                                       SPVC_MSL_PLATFORM_IOS));
++    if (gpu->glsl.subgroup_size) {
++        SC(spvc_compiler_options_set_bool(opts,
++            SPVC_COMPILER_OPTION_MSL_IOS_USE_SIMDGROUP_FUNCTIONS, SPVC_TRUE));
++    }
+ #endif
+     SC(spvc_compiler_install_compiler_options(comp, opts));
+ 
+@@ -237,7 +243,7 @@
+ 
+     @autoreleasepool {
+         MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
+-        copts.languageVersion = MTLLanguageVersion2_2;
++        copts.languageVersion = MTLLanguageVersion2_4;
+ 
+         NSError *err = nil;
+         id<MTLLibrary> lib = [ctx->dev newLibraryWithSource:@(sh->msl)
+--- a/src/metal/gpu_tex.m
++++ b/src/metal/gpu_tex.m
+@@ -381,6 +381,10 @@
+ 
+         mtl_pending_wait(ctx, &bufp->pending);
+         mtl_pending_wait(ctx, &p->pending);
++        if (!bufp->buf.contents) {
++            PL_ERR(gpu, "Cannot perform unaligned texture upload from private buffer!");
++            return false;
++        }
+         const uint8_t *src = (const uint8_t *) bufp->buf.contents + params->buf_offset;
+         [p->tex replaceRegion:region
+                   mipmapLevel:0
+@@ -439,6 +443,10 @@
+ 
+         mtl_pending_wait(ctx, &p->pending);
+         mtl_pending_wait(ctx, &bufp->pending);
++        if (!bufp->buf.contents) {
++            PL_ERR(gpu, "Cannot perform unaligned texture download to private buffer!");
++            return false;
++        }
+         uint8_t *dst = (uint8_t *) bufp->buf.contents + params->buf_offset;
+         [p->tex getBytes:dst
+              bytesPerRow:row_pitch
