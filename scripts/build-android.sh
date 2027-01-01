@@ -184,8 +184,8 @@ DEP_PLATFORM="android"
 DEP_FONT_BACKEND="fontconfig"
 DEP_MESON_CROSS="${ABI_BUILD_DIR}/meson-cross.ini"
 DEP_HOST="$CLANG_TRIPLE"
-DEP_CFLAGS="-O2 -fPIC -DXML_STATIC${_map_cflags}"
-DEP_LDFLAGS="-O2 -fPIC"
+DEP_CFLAGS="-O3 -fPIC -ffunction-sections -fdata-sections -DXML_STATIC${_map_cflags}"
+DEP_LDFLAGS="-O3 -fPIC"
 DEP_CMAKE_ARGS=(
   "-DCMAKE_TOOLCHAIN_FILE=${NDK_ROOT}/build/cmake/android.toolchain.cmake"
   "-DANDROID_ABI=${ABI}"
@@ -225,7 +225,7 @@ _write_meson_arg_list() {
 
 _generate_meson_cross_file() {
   local -a args
-  args=(-O2 -fPIC -DXML_STATIC "-I${DEP_PREFIX}/include")
+  args=(-O3 -fPIC -ffunction-sections -fdata-sections -DXML_STATIC "-I${DEP_PREFIX}/include")
   local flag
   while IFS= read -r flag; do
     [ -n "$flag" ] || continue
@@ -331,6 +331,7 @@ _link_args() {
   args=(
     "-L${DEP_PREFIX}/lib"
     "-Wl,--no-undefined"
+    "-Wl,--gc-sections"
     "-Wl,--version-script=${CONFIG_DIR}/libmpv-android.map"
     "-Wl,--undefined=av_jni_set_java_vm"
     "-Wl,--build-id=sha1"
