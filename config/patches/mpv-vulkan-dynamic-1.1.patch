@@ -1,0 +1,88 @@
+What: Resolve Vulkan 1.1 and Android surface entry points dynamically via
+libplacebo's get_proc_addr instead of linking them directly. Android API 26's
+libvulkan.so stub only exports Vulkan 1.0 core symbols, so dynamic resolution
+enables mpv's Vulkan video output (androidvk) on Android while keeping min API 26.
+Base: mpv 0.42.0
+License: LGPL-2.1-or-later (same as mpv)
+Upstream: none, written for this repository
+
+diff --git a/video/out/hwdec/hwdec_vulkan.c b/video/out/hwdec/hwdec_vulkan.c
+--- a/video/out/hwdec/hwdec_vulkan.c
++++ b/video/out/hwdec/hwdec_vulkan.c
+@@ -78,10 +78,18 @@ static int vulkan_init(struct ra_hwdec *hw)
+     uint32_t num_qf = 0;
+     VkQueueFamilyProperties2 *qf = NULL;
+     VkQueueFamilyVideoPropertiesKHR *qf_vid = NULL;
+-    vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, NULL);
++    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 get_qf_props2 =
++        (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)vk->vkinst->get_proc_addr(
++            vk->vkinst->instance, "vkGetPhysicalDeviceQueueFamilyProperties2");
++    if (!get_qf_props2)
++        get_qf_props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)vk->vkinst->get_proc_addr(
++            vk->vkinst->instance, "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
++    if (!get_qf_props2)
++        goto error;
++    get_qf_props2(vk->vulkan->phys_device, &num_qf, NULL);
+     if (!num_qf)
+         goto error;
+ 
+     qf = talloc_array(NULL, VkQueueFamilyProperties2, num_qf);
+     qf_vid = talloc_array(NULL, VkQueueFamilyVideoPropertiesKHR, num_qf);
+     for (int i = 0; i < num_qf; i++) {
+@@ -94,7 +102,7 @@ static int vulkan_init(struct ra_hwdec *hw)
+         };
+     }
+ 
+-    vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, qf);
++    get_qf_props2(vk->vulkan->phys_device, &num_qf, qf);
+ 
+     hw_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+     if (!hw_device_ctx)
+diff --git a/video/out/vulkan/context.c b/video/out/vulkan/context.c
+--- a/video/out/vulkan/context.c
++++ b/video/out/vulkan/context.c
+@@ -75,6 +75,13 @@ static inline OPT_STRING_VALIDATE_FUNC(vk_validate_dev)
+     AVUUID param_uuid;
+     bool is_uuid = av_uuid_parse(*value, param_uuid) == 0;
+ 
++    PFN_vkGetPhysicalDeviceProperties2 get_props2 =
++        (PFN_vkGetPhysicalDeviceProperties2)inst->get_proc_addr(
++            inst->instance, "vkGetPhysicalDeviceProperties2");
++    if (!get_props2)
++        get_props2 = (PFN_vkGetPhysicalDeviceProperties2)inst->get_proc_addr(
++            inst->instance, "vkGetPhysicalDeviceProperties2KHR");
++
+     for (int i = 0; i < num; i++) {
+         VkPhysicalDeviceDriverProperties driver_prop = { 0 };
+         driver_prop.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+@@ -87,7 +94,10 @@ static inline OPT_STRING_VALIDATE_FUNC(vk_validate_dev)
+         prop2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
+         prop2.pNext = &id_prop;
+ 
+-        vkGetPhysicalDeviceProperties2(devices[i], &prop2);
++        if (get_props2)
++            get_props2(devices[i], &prop2);
++        else
++            vkGetPhysicalDeviceProperties(devices[i], &prop2.properties);
+ 
+         const VkPhysicalDeviceProperties *prop = &prop2.properties;
+ 
+diff --git a/video/out/vulkan/context_android.c b/video/out/vulkan/context_android.c
+--- a/video/out/vulkan/context_android.c
++++ b/video/out/vulkan/context_android.c
+@@ -56,7 +56,14 @@ static bool android_init(struct ra_ctx *ctx)
+     struct ra_ctx_params params = {0};
+ 
+     VkInstance inst = vk->vkinst->instance;
+-    VkResult res = vkCreateAndroidSurfaceKHR(inst, &info, NULL, &vk->surface);
++    PFN_vkCreateAndroidSurfaceKHR create_surface =
++        (PFN_vkCreateAndroidSurfaceKHR)vk->vkinst->get_proc_addr(
++            inst, "vkCreateAndroidSurfaceKHR");
++    if (!create_surface) {
++        MP_MSG(ctx, msgl, "vkCreateAndroidSurfaceKHR unavailable\n");
++        goto fail;
++    }
++    VkResult res = create_surface(inst, &info, NULL, &vk->surface);
+     if (res != VK_SUCCESS) {
+         MP_MSG(ctx, msgl, "Failed creating Android surface\n");
+         goto fail;
