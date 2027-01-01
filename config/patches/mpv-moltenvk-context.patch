@@ -49,7 +49,7 @@ index b15f310..bc8b3f3 100644
 +)
 +features += {'moltenvk': moltenvk.allowed()}
 +if features['moltenvk']
-+    moltenvk_dep = dependency('appleframeworks', modules: ['QuartzCore'],
++    moltenvk_dep = dependency('appleframeworks', modules: ['QuartzCore', 'CoreGraphics', 'CoreVideo'],
 +                              required: true)
 +    dependencies += moltenvk_dep
 +    sources += files('video/out/vulkan/context_moltenvk.m')
@@ -107,10 +107,10 @@ index e75cb22..276dfd2 100644
  
 diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_moltenvk.m
 new file mode 100644
-index 0000000..841438d
+index 0000000..c12a8e4
 --- /dev/null
 +++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,334 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -129,20 +129,25 @@ index 0000000..841438d
 + */
 +
 +#include <math.h>
++#include <pthread.h>
 +
++#include <TargetConditionals.h>
++#import <Foundation/Foundation.h>
 +#import <QuartzCore/QuartzCore.h>
++#if !TARGET_OS_IPHONE
++#include <CoreGraphics/CoreGraphics.h>
++#include <CoreVideo/CoreVideo.h>
++#endif
 +
 +#include "video/out/gpu/context.h"
++#include "video/out/vo.h"
 +#include "osdep/timer.h"
 +
 +#include "common.h"
 +#include "context.h"
 +#include "utils.h"
 +
-+struct priv {
-+    struct mpvk_ctx vk;
-+    CAMetalLayer *layer;
-+};
++static void *const kMpvMoltenVKLayerContext = (void *)&kMpvMoltenVKLayerContext;
 +
 +// Matches MoltenVK's mvkRoundHalfToEven(), used by mvkVkExtent2DFromCGSize().
 +static int round_half_to_even(double val)
@@ -150,10 +155,10 @@ index 0000000..841438d
 +    return (int)(val - remainder(val, 1.0));
 +}
 +
-+static bool get_layer_size(struct priv *p, int *width, int *height)
++static bool compute_layer_size(CAMetalLayer *layer, int *width, int *height)
 +{
-+    CGSize size = p->layer.bounds.size;
-+    double scale = p->layer.contentsScale;
++    CGSize size = layer.bounds.size;
++    double scale = layer.contentsScale;
 +    int w = round_half_to_even(size.width * scale);
 +    int h = round_half_to_even(size.height * scale);
 +
@@ -165,12 +170,160 @@ index 0000000..841438d
 +    return true;
 +}
 +
++// Observes CAMetalLayer geometry changes on whichever thread updates them and
++// wakes the VO thread immediately without idle polling or per-frame CA reads.
++@interface MpvMoltenVKLayerObserver : NSObject {
++@public
++    pthread_mutex_t lock;
++    struct vo *vo;
++    int width;
++    int height;
++    bool valid;
++    bool detached;
++}
++- (instancetype)initWithVO:(struct vo *)vo layer:(CAMetalLayer *)layer;
++- (void)detachFromLayer:(CAMetalLayer *)layer;
++- (bool)copyWidth:(int *)width height:(int *)height;
++@end
++
++@implementation MpvMoltenVKLayerObserver
++
++- (instancetype)initWithVO:(struct vo *)vo layer:(CAMetalLayer *)layer
++{
++    self = [super init];
++    if (!self)
++        return nil;
++
++    pthread_mutex_init(&lock, NULL);
++    self->vo = vo;
++    detached = false;
++    valid = compute_layer_size(layer, &width, &height);
++
++    [layer addObserver:self
++            forKeyPath:@"bounds"
++               options:0
++               context:kMpvMoltenVKLayerContext];
++    [layer addObserver:self
++            forKeyPath:@"contentsScale"
++               options:0
++               context:kMpvMoltenVKLayerContext];
++    return self;
++}
++
++- (void)detachFromLayer:(CAMetalLayer *)layer
++{
++    if (layer) {
++        [layer removeObserver:self
++                   forKeyPath:@"bounds"
++                      context:kMpvMoltenVKLayerContext];
++        [layer removeObserver:self
++                   forKeyPath:@"contentsScale"
++                      context:kMpvMoltenVKLayerContext];
++    }
++    pthread_mutex_lock(&lock);
++    detached = true;
++    vo = NULL;
++    pthread_mutex_unlock(&lock);
++}
++
++- (void)observeValueForKeyPath:(NSString *)keyPath
++                      ofObject:(id)object
++                        change:(NSDictionary *)change
++                       context:(void *)context
++{
++    if (context != kMpvMoltenVKLayerContext) {
++        [super observeValueForKeyPath:keyPath
++                             ofObject:object
++                               change:change
++                              context:context];
++        return;
++    }
++
++    int w = 0, h = 0;
++    bool ok = compute_layer_size((CAMetalLayer *)object, &w, &h);
++
++    pthread_mutex_lock(&lock);
++    bool changed = ok && (!valid || w != width || h != height);
++    if (ok) {
++        width = w;
++        height = h;
++        valid = true;
++    }
++    if (!detached && changed && vo)
++        vo_wakeup(vo);
++    pthread_mutex_unlock(&lock);
++}
++
++- (bool)copyWidth:(int *)out_width height:(int *)out_height
++{
++    pthread_mutex_lock(&lock);
++    bool ok = valid && width > 0 && height > 0;
++    if (ok) {
++        *out_width = width;
++        *out_height = height;
++    }
++    pthread_mutex_unlock(&lock);
++    return ok;
++}
++
++- (void)dealloc
++{
++    pthread_mutex_destroy(&lock);
++    [super dealloc];
++}
++
++@end
++
++struct priv {
++    struct mpvk_ctx vk;
++    CAMetalLayer *layer;
++    MpvMoltenVKLayerObserver *observer;
++};
++
++static double get_display_fps(void)
++{
++#if TARGET_OS_IPHONE
++    Class screen_class = NSClassFromString(@"UIScreen");
++    if (screen_class && [screen_class respondsToSelector:@selector(mainScreen)]) {
++        id screen = [screen_class performSelector:@selector(mainScreen)];
++        if (screen) {
++            NSNumber *fps_num = [screen valueForKey:@"maximumFramesPerSecond"];
++            double fps = [fps_num doubleValue];
++            if (fps > 0.0)
++                return fps;
++        }
++    }
++    return 0.0;
++#else
++    CGDirectDisplayID display = CGMainDisplayID();
++    double fps = 0.0;
++    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
++    if (mode) {
++        fps = CGDisplayModeGetRefreshRate(mode);
++        CGDisplayModeRelease(mode);
++    }
++    if (fps <= 0.0) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        CVDisplayLinkRef link = NULL;
++        if (CVDisplayLinkCreateWithCGDisplay(display, &link) == kCVReturnSuccess && link) {
++            CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
++            if (!(period.flags & kCVTimeIsIndefinite) && period.timeValue > 0)
++                fps = (double)period.timeScale / (double)period.timeValue;
++            CVDisplayLinkRelease(link);
++        }
++#pragma clang diagnostic pop
++    }
++    return fps;
++#endif
++}
++
 +static bool moltenvk_reconfig(struct ra_ctx *ctx)
 +{
 +    struct priv *p = ctx->priv;
 +    int w, h;
 +
-+    if (get_layer_size(p, &w, &h))
++    if ([p->observer copyWidth:&w height:&h])
 +        ra_vk_ctx_resize(ctx, w, h);
 +
 +    return true;
@@ -181,30 +334,45 @@ index 0000000..841438d
 +{
 +    struct priv *p = ctx->priv;
 +
-+    if (request != VOCTRL_CHECK_EVENTS)
-+        return VO_NOTIMPL;
-+
-+    int w, h;
-+    if (get_layer_size(p, &w, &h) &&
-+        (w != ctx->vo->dwidth || h != ctx->vo->dheight))
-+    {
-+        if (!ra_vk_ctx_resize(ctx, w, h))
-+            return VO_ERROR;
-+        *events |= VO_EVENT_RESIZE;
++    switch (request) {
++    case VOCTRL_CHECK_EVENTS: {
++        int w, h;
++        if ([p->observer copyWidth:&w height:&h] &&
++            (w != ctx->vo->dwidth || h != ctx->vo->dheight))
++        {
++            if (!ra_vk_ctx_resize(ctx, w, h))
++                return VO_ERROR;
++            *events |= VO_EVENT_RESIZE;
++        }
++        return VO_TRUE;
 +    }
-+
-+    return VO_TRUE;
++    case VOCTRL_GET_DISPLAY_FPS: {
++        double fps = get_display_fps();
++        if (fps > 0.0) {
++            *(double *)arg = fps;
++            return VO_TRUE;
++        }
++        return VO_NOTIMPL;
++    }
++    default:
++        return VO_NOTIMPL;
++    }
 +}
 +
 +static void moltenvk_wait_events(struct ra_ctx *ctx, int64_t until_time_ns)
 +{
-+    int64_t deadline = mp_time_ns() + MP_TIME_MS_TO_NS(100);
-+    vo_wait_default(ctx->vo, MPMIN(until_time_ns, deadline));
++    vo_wait_default(ctx->vo, until_time_ns);
 +}
 +
 +static void moltenvk_uninit(struct ra_ctx *ctx)
 +{
 +    struct priv *p = ctx->priv;
++
++    if (p->observer) {
++        [p->observer detachFromLayer:p->layer];
++        [p->observer release];
++        p->observer = nil;
++    }
 +
 +    ra_vk_ctx_uninit(ctx);
 +    mpvk_uninit(&p->vk);
@@ -236,6 +404,10 @@ index 0000000..841438d
 +
 +    // mpv builds .m files without ARC, so keep an explicit strong reference.
 +    p->layer = [(CAMetalLayer *)obj retain];
++    p->observer = [[MpvMoltenVKLayerObserver alloc] initWithVO:ctx->vo
++                                                         layer:p->layer];
++    if (!p->observer)
++        goto error;
 +
 +    if (!mpvk_init(vk, ctx, VK_EXT_METAL_SURFACE_EXTENSION_NAME))
 +        goto error;
