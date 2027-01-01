@@ -186,7 +186,7 @@ if [ "$SLICE_OS" = "ios" ]; then
   DEP_HOST="aarch64-apple-darwin"
 fi
 if [ "$SLICE_OS" = "macos" ]; then
-  DEP_CFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -O2 -g"
+  DEP_CFLAGS="-arch arm64 -mcpu=apple-m1 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -O3 -g -ffunction-sections -fdata-sections"
   DEP_LDFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_MIN_VERSION} -isysroot ${SDKROOT} -lc++"
   DEP_CMAKE_ARGS=(
     "-DCMAKE_OSX_ARCHITECTURES=arm64"
@@ -197,7 +197,7 @@ else
   # Disable the mpv subprocess backend (fork/exec) on iOS. The macro is only
   # consumed by mpv's cc.has_function('fork') probe and subprocess-posix.c is
   # not compiled when the probe fails.
-  DEP_CFLAGS="-O2 -g -fPIC"
+  DEP_CFLAGS="-O3 -g -fPIC -ffunction-sections -fdata-sections"
   DEP_LDFLAGS="-lc++"
   DEP_CMAKE_ARGS=(
     "-DCMAKE_SYSTEM_NAME=iOS"
@@ -221,7 +221,7 @@ if [ "$SLICE_OS" = "ios" ]; then
   )
 fi
 DEP_MPV_SECTIONS=("${SLICE_MPV_SECTIONS[@]}")
-DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." "-Wl,-weak-lhvf" -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
+DEP_MPV_LINK_ARGS=("-Wl,-rpath,@loader_path/../../.." "-Wl,-weak-lhvf" "-Wl,-dead_strip" -Xlinker -exported_symbols_list -Xlinker "${CONFIG_DIR}/libmpv.exports")
 if [ "$SLICE_OS" = "ios" ]; then
   DEP_MPV_LINK_ARGS+=(-framework AVFoundation)
 fi
@@ -279,7 +279,7 @@ _write_meson_arg_list() {
 _generate_ios_meson_cross_file() {
   local cross="${SLICE_BUILD_DIR}/meson-cross.ini"
   local -a args
-  args=(-O2 -g -fPIC "-I${DEP_PREFIX}/include")
+  args=(-O3 -g -fPIC -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
   local flag
   for flag in $(_dep_prefix_map_flags); do
     [ -n "$flag" ] || continue
