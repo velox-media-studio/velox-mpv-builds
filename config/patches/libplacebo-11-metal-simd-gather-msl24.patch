@@ -1,35 +1,27 @@
-What: Enable Metal SIMD-group reductions (subgroup_size=32 on Apple6+/Mac2 with MSL 2.4 and iOS simdgroup functions), 4-texel textureGatherOffset ([-8, 7]), max_mapped_vram on unified memory, private storage for device-only GPU buffers, and a fast path in mtl_mark_pending for already-tagged resources.
+What: Enable Metal SIMD-group reductions (subgroup_size=32 on Apple7+ with MSL 2.4 and iOS simdgroup functions), 4-texel textureGatherOffset ([-8, 7]), max_mapped_vram on unified memory, private storage for device-only GPU buffers, and a fast path in mtl_mark_pending for already-tagged resources.
 Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
 License: LGPL-2.1-or-later (same as libplacebo)
 Upstream: none, written for this repository
 
 --- a/src/metal/gpu.m
 +++ b/src/metal/gpu.m
-@@ -37,6 +37,23 @@
+@@ -37,6 +37,15 @@
  
      const MTLSize max_group = dev.maxThreadsPerThreadgroup;
  
-+    // Metal supports SIMD-scoped reductions/ballots (width 32) on Apple6+
-+    // (A13+/M1+) and Mac2 GPUs, cutting atomic contention in shaders such as
-+    // HDR peak detection by 32x.
++    // SIMD-scoped reductions (width 32) need Apple7 (A14/M1) or newer. They
++    // cut atomic contention in shaders such as HDR peak detection.
 +    uint32_t subgroup_size = 0;
-+#if TARGET_OS_SIMULATOR
++#if !TARGET_OS_SIMULATOR
 +    // The simulator's Metal device does not reliably expose SIMD-group ops.
-+#elif TARGET_OS_IPHONE
-+    if ([dev supportsFamily:MTLGPUFamilyApple6])
++    if ([dev supportsFamily:MTLGPUFamilyApple7])
 +        subgroup_size = 32;
-+#else
-+    if ([dev supportsFamily:MTLGPUFamilyApple6] ||
-+        [dev supportsFamily:MTLGPUFamilyMac2])
-+    {
-+        subgroup_size = 32;
-+    }
 +#endif
 +
      // Shaders are consumed as vulkan-dialect SPIR-V and cross-compiled to MSL.
      // 512 is a conservative per-pipeline total-threads floor; the queryable
      // device maximum only holds for pipelines without register pressure.
-@@ -47,6 +64,9 @@
+@@ -47,6 +56,9 @@
          .max_shmem_size = dev.maxThreadgroupMemoryLength,
          .max_group_threads = 512,
          .max_group_size = { max_group.width, max_group.height, max_group.depth },
@@ -39,7 +31,7 @@ Upstream: none, written for this repository
      };
  
      uint32_t max_tex_2d = 8192;
-@@ -66,6 +86,7 @@
+@@ -66,6 +78,7 @@
          .max_ssbo_size      = dev.maxBufferLength,
          .max_vbo_size       = dev.maxBufferLength,
          .max_mapped_size    = dev.maxBufferLength,
@@ -47,7 +39,7 @@ Upstream: none, written for this repository
          .host_cached        = true,
  
          // pl_tex
-@@ -253,6 +274,8 @@
+@@ -253,6 +266,8 @@
  
  void mtl_mark_pending(struct mtl_pending *slot, const struct mtl_pending *use)
  {
