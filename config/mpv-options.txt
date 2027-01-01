@@ -41,6 +41,6 @@ aaudio=enabled
 android-media-ndk=enabled
 opensles=disabled
 iconv=disabled
-# mpv's Vulkan video output calls Vulkan 1.1 entry points that are not in the
-# API 26 loader stub; libplacebo still builds with Vulkan support.
-vulkan=disabled
+# Vulkan 1.1 entry points are resolved dynamically via get_proc_addr
+# (config/patches/mpv-vulkan-dynamic-1.1.patch) to keep Android API 26 compatibility.
+vulkan=enabled
