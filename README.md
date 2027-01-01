@@ -80,7 +80,9 @@ Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
 The FFmpeg Apple build also applies:
 
 - `ffmpeg-01-videotoolbox-async-metal.patch`: VideoToolbox frames are decoded
-  asynchronously and waited for when they are output, for at most two seconds;
+  asynchronously and waited for when they are output, for at most two seconds
+  (a decoder that has timed out once waits only half a second when it drains
+  the next session);
   Metal-compatible IOSurfaces; above 4K60, a session that favours speed over
   power efficiency.
 

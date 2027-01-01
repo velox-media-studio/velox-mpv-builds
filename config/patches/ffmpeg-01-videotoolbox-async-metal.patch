@@ -5,17 +5,18 @@ Upstream: none, written for this repository
 
 --- a/libavcodec/vt_internal.h
 +++ b/libavcodec/vt_internal.h
-@@ -46,6 +46,9 @@ typedef struct VTContext {
+@@ -46,6 +46,10 @@ typedef struct VTContext {
      uint8_t                     sps[3];
      bool                        reconfig_needed;
  
 +    // State of the asynchronous frames submitted to the current session.
 +    AVBufferRef                *async_shared;
++    int                         had_stall;
 +
      void *logctx;
  } VTContext;
  
-@@ -60,6 +63,7 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx);
+@@ -60,6 +64,7 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx);
                                    const uint8_t *buffer,
                                    uint32_t size);
  int ff_videotoolbox_uninit(AVCodecContext *avctx);
@@ -34,12 +35,14 @@ Upstream: none, written for this repository
  
  #ifndef kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
  #  define kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder CFSTR("RequireHardwareAcceleratedVideoDecoder")
-@@ -64,16 +66,198 @@ enum { kCMVideoCodecType_AV1 = 'av01' };
+@@ -64,16 +66,213 @@ enum { kCMVideoCodecType_AV1 = 'av01' };
  
  #define VIDEOTOOLBOX_ESDS_EXTRADATA_PADDING  12
  
 +// How long to wait for VideoToolbox to finish a frame before giving it up.
 +#define VT_ASYNC_TIMEOUT_US (2 * 1000000)
++// The shorter wait of a drain after the decoder has already timed out once.
++#define VT_ASYNC_RETRY_DRAIN_US (500 * 1000)
 +
 +// Shared by the frames submitted to one session, their callbacks and the
 +// threads waiting for them. It is reference counted, so a callback that arrives
@@ -49,6 +52,7 @@ Upstream: none, written for this repository
 +    pthread_cond_t  cond;
 +    int             inflight;       // submitted frames without a callback yet
 +    bool            restart;        // the session has to be restarted
++    bool            stalled;        // a wait timed out, do not wait again
 +    AVBufferRef    *hw_frames_ctx;  // for output of another format or size
 +} VTAsyncShared;
 +
@@ -163,7 +167,7 @@ Upstream: none, written for this repository
 +    pthread_mutex_lock(&shared->lock);
 +    // ref->async is read again after every wait, another thread may take it.
 +    while (ref->async && !((VTAsyncFrame *)ref->async->data)->done &&
-+           videotoolbox_async_wait(shared, deadline));
++           !shared->stalled && videotoolbox_async_wait(shared, deadline));
 +
 +    if (!ref->async) {
 +        pthread_mutex_unlock(&shared->lock);
@@ -179,8 +183,11 @@ Upstream: none, written for this repository
 +        ref->pixbuf   = async->pixbuf;
 +        async->pixbuf = NULL;
 +    }
-+    if (!done)
-+        shared->restart = true;
++    if (!done) {
++        // One stuck session costs one timeout, not one per frame.
++        shared->restart = shared->stalled = true;
++        pthread_cond_broadcast(&shared->cond);
++    }
 +    av_buffer_unref(&ref->async);
 +    pthread_mutex_unlock(&shared->lock);
 +
@@ -207,11 +214,20 @@ Upstream: none, written for this repository
 +    if (!vtctx->async_shared)
 +        return 0;
 +    shared   = (VTAsyncShared *)vtctx->async_shared->data;
-+    deadline = av_gettime_relative() + VT_ASYNC_TIMEOUT_US;
++    // A decoder that stalled before does not get the full time again.
++    deadline = av_gettime_relative() +
++               (vtctx->had_stall ? VT_ASYNC_RETRY_DRAIN_US : VT_ASYNC_TIMEOUT_US);
 +
 +    pthread_mutex_lock(&shared->lock);
-+    while (shared->inflight > 0 && videotoolbox_async_wait(shared, deadline));
++    while (shared->inflight > 0 && !shared->stalled &&
++           videotoolbox_async_wait(shared, deadline));
 +    inflight = shared->inflight;
++    if (inflight > 0) {
++        shared->stalled = true;
++        pthread_cond_broadcast(&shared->cond);
++    }
++    if (shared->stalled)
++        vtctx->had_stall = true;
 +    pthread_mutex_unlock(&shared->lock);
 +
 +    if (inflight > 0) {
@@ -234,12 +250,10 @@ Upstream: none, written for this repository
  
      av_free(data);
  }
-@@ -116,6 +300,74 @@ int ff_videotoolbox_buffer_append(VTContext *vtctx,
-     vtctx->bitstream_size += size;
- 
+@@ -118,17 +317,93 @@ int ff_videotoolbox_buffer_append(VTContext *vtctx,
      return 0;
-+}
-+
+ }
+ 
 +static int videotoolbox_hw_frames_match(const AVBufferRef *buf, enum AVPixelFormat sw_format,
 +                                        int width, int height)
 +{
@@ -306,10 +320,10 @@ Upstream: none, written for this repository
 +end:
 +    pthread_mutex_unlock(&shared->lock);
 +    return ret;
- }
- 
++}
++
  static int videotoolbox_postproc_frame(void *avctx, AVFrame *frame)
-@@ -123,11 +375,19 @@ static int videotoolbox_postproc_frame(void *avctx, AV
+ {
      int ret;
      VTHWFrame *ref = (VTHWFrame *)frame->buf[0]->data;
  
@@ -323,13 +337,14 @@ Upstream: none, written for this repository
          av_frame_unref(frame);
          return AVERROR_EXTERNAL;
      }
-+
+ 
 +    if ((ret = videotoolbox_update_hw_frames_ctx(ref, frame)) < 0)
 +        return ret;
- 
++
      frame->crop_right = 0;
      frame->crop_left = 0;
-@@ -507,21 +767,46 @@ static void videotoolbox_stop(AVCodecContext *avctx)
+     frame->crop_top = 0;
+@@ -507,21 +782,46 @@ static void videotoolbox_stop(AVCodecContext *avctx)
  static void videotoolbox_stop(AVCodecContext *avctx)
  {
      AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
@@ -380,7 +395,7 @@ Upstream: none, written for this repository
  int ff_videotoolbox_uninit(AVCodecContext *avctx)
  {
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
-@@ -535,6 +820,7 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+@@ -535,6 +835,7 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
      if (vtctx->vt_ctx)
          videotoolbox_stop(avctx);
  
@@ -388,7 +403,7 @@ Upstream: none, written for this repository
      av_buffer_unref(&vtctx->cached_hw_frames_ctx);
      av_freep(&vtctx->vt_ctx);
  
-@@ -691,9 +977,63 @@ static CMSampleBufferRef videotoolbox_sample_buffer_cr
+@@ -691,9 +992,63 @@ static CMSampleBufferRef videotoolbox_sample_buffer_cr
                                                  0,                  // offsetToData
                                                  size,               // dataLength
                                                  0,                  // flags
@@ -452,11 +467,10 @@ Upstream: none, written for this repository
          status = CMSampleBufferCreate(kCFAllocatorDefault,  // allocator
                                        block_buf,            // dataBuffer
                                        TRUE,                 // dataReady
-@@ -723,6 +1063,28 @@ static void videotoolbox_decoder_callback(void *opaque
-                                           CMTime duration)
+@@ -724,6 +1079,28 @@ static void videotoolbox_decoder_callback(void *opaque
  {
      VTContext *vtctx = opaque;
-+
+ 
 +    if (sourceFrameRefCon) {
 +        // Asynchronous submission: touch only the reference counted state,
 +        // never vtctx, which may be gone after a timed out session stop.
@@ -478,10 +492,11 @@ Upstream: none, written for this repository
 +        av_buffer_unref(&async_buf);
 +        return;
 +    }
- 
++
      if (vtctx->frame) {
          CVPixelBufferRelease(vtctx->frame);
-@@ -819,11 +1181,7 @@ static CFDictionaryRef videotoolbox_buffer_attributes_
+         vtctx->frame = NULL;
+@@ -819,11 +1196,7 @@ static CFDictionaryRef videotoolbox_buffer_attributes_
      CFDictionarySetValue(buffer_attributes, kCVPixelBufferIOSurfacePropertiesKey, io_surface_properties);
      CFDictionarySetValue(buffer_attributes, kCVPixelBufferWidthKey, w);
      CFDictionarySetValue(buffer_attributes, kCVPixelBufferHeightKey, h);
@@ -494,7 +509,7 @@ Upstream: none, written for this repository
  
      CFRelease(io_surface_properties);
      CFRelease(cv_pix_fmt);
-@@ -1033,6 +1391,23 @@ static int videotoolbox_start(AVCodecContext *avctx)
+@@ -1033,6 +1406,23 @@ static int videotoolbox_start(AVCodecContext *avctx)
          av_log(avctx, AV_LOG_VERBOSE, "VideoToolbox reported invalid data.\n");
          return AVERROR_INVALIDDATA;
      case 0:
@@ -518,7 +533,7 @@ Upstream: none, written for this repository
          return 0;
      default:
          av_log(avctx, AV_LOG_VERBOSE, "Unknown VideoToolbox session creation error %d\n", (int)status);
-@@ -1058,6 +1433,14 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *a
+@@ -1058,6 +1448,14 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *a
      OSStatus status;
      AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
@@ -533,10 +548,11 @@ Upstream: none, written for this repository
  
      if (vtctx->reconfig_needed == true) {
          vtctx->reconfig_needed = false;
-@@ -1071,6 +1454,85 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *a
+@@ -1070,7 +1468,86 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *a
+ 
      if (!videotoolbox->session || !vtctx->bitstream || !vtctx->bitstream_size)
          return AVERROR_INVALIDDATA;
- 
++
 +    // Modern hwaccel API: submit asynchronously so Apple's Media Engine
 +    // decodes in parallel with CPU slice parsing and DPB reordering;
 +    // videotoolbox_postproc_frame waits for completion only when the frame
@@ -563,7 +579,7 @@ Upstream: none, written for this repository
 +            !(vtctx->async_shared = videotoolbox_async_shared_alloc()))
 +            return AVERROR(ENOMEM);
 +        shared = (VTAsyncShared *)vtctx->async_shared->data;
-+
+ 
 +        if ((ret = av_buffer_replace(&ref->shared, vtctx->async_shared)) < 0)
 +            return ret;
 +        if (vtctx->cached_hw_frames_ctx &&
@@ -619,7 +635,7 @@ Upstream: none, written for this repository
      status = videotoolbox_session_decode_frame(avctx);
      if (status != noErr) {
          if (status == kVTVideoDecoderMalfunctionErr || status == kVTInvalidSessionErr)
-@@ -1391,6 +1853,7 @@ const FFHWAccel ff_h263_videotoolbox_hwaccel = {
+@@ -1391,6 +1868,7 @@ const FFHWAccel ff_h263_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
@@ -627,7 +643,7 @@ Upstream: none, written for this repository
      .priv_data_size = sizeof(VTContext),
  };
  
-@@ -1407,6 +1870,7 @@ const FFHWAccel ff_hevc_videotoolbox_hwaccel = {
+@@ -1407,6 +1885,7 @@ const FFHWAccel ff_hevc_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
@@ -635,7 +651,7 @@ Upstream: none, written for this repository
      .priv_data_size = sizeof(VTContext),
  };
  
-@@ -1423,6 +1887,7 @@ const FFHWAccel ff_h264_videotoolbox_hwaccel = {
+@@ -1423,6 +1902,7 @@ const FFHWAccel ff_h264_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
@@ -643,7 +659,7 @@ Upstream: none, written for this repository
      .priv_data_size = sizeof(VTContext),
  };
  
-@@ -1438,6 +1903,7 @@ const FFHWAccel ff_mpeg1_videotoolbox_hwaccel = {
+@@ -1438,6 +1918,7 @@ const FFHWAccel ff_mpeg1_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
@@ -651,7 +667,7 @@ Upstream: none, written for this repository
      .priv_data_size = sizeof(VTContext),
  };
  
-@@ -1453,6 +1919,7 @@ const FFHWAccel ff_mpeg2_videotoolbox_hwaccel = {
+@@ -1453,6 +1934,7 @@ const FFHWAccel ff_mpeg2_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
@@ -659,7 +675,7 @@ Upstream: none, written for this repository
      .priv_data_size = sizeof(VTContext),
  };
  
-@@ -1468,6 +1935,7 @@ const FFHWAccel ff_mpeg4_videotoolbox_hwaccel = {
+@@ -1468,6 +1950,7 @@ const FFHWAccel ff_mpeg4_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
@@ -667,7 +683,7 @@ Upstream: none, written for this repository
      .priv_data_size = sizeof(VTContext),
  };
  
-@@ -1483,6 +1951,7 @@ const FFHWAccel ff_prores_videotoolbox_hwaccel = {
+@@ -1483,6 +1966,7 @@ const FFHWAccel ff_prores_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
@@ -675,7 +691,7 @@ Upstream: none, written for this repository
      .priv_data_size = sizeof(VTContext),
  };
  
-@@ -1498,6 +1967,7 @@ const FFHWAccel ff_prores_raw_videotoolbox_hwaccel = {
+@@ -1498,6 +1982,7 @@ const FFHWAccel ff_prores_raw_videotoolbox_hwaccel = {
      .frame_params   = ff_videotoolbox_frame_params,
      .init           = ff_videotoolbox_common_init,
      .uninit         = ff_videotoolbox_uninit,
