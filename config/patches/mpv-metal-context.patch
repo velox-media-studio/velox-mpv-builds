@@ -1,0 +1,417 @@
+Add the metal GPU context (--gpu-api=metal, --gpu-context=metal): vo=gpu and
+vo=gpu-next render through libplacebo's Metal backend into an externally owned
+CAMetalLayer passed through --wid. The default stays moltenvk.
+Based on mpv v0.42.0 (b0841e8c4d156b8403dc1876c4cbd9011eb583f3), apply after
+mpv-moltenvk-context.patch, mpv-no-subprocess.patch and
+mpv-utils-mac-without-cocoa.patch.
+Source: window handling follows video/out/vulkan/context_moltenvk.m from
+mpv-moltenvk-context.patch; the libplacebo wiring follows github.com/quventv/mpv,
+branch quven/metal-context, commit 48a502b.
+License: LGPL-2.1-or-later.
+
+diff --git a/meson.build b/meson.build
+index 1cdbc62..b1d3218 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1396,6 +1396,18 @@ if features['moltenvk']
+     sources += files('video/out/vulkan/context_moltenvk.m')
+ endif
+ 
++metal = get_option('metal').require(
++    darwin and libplacebo.get_variable('pl_has_metal', default_value: '0') == '1',
++    error_message: 'Metal requires Darwin and libplacebo with Metal support!',
++)
++features += {'metal': metal.allowed()}
++if features['metal']
++    metal_dep = dependency('appleframeworks', modules: ['Metal', 'QuartzCore'],
++                           required: true)
++    dependencies += metal_dep
++    sources += files('video/out/metal/context.m')
++endif
++
+ features += {'vk-khr-display': vulkan.type_name() == 'internal' or
+                                cc.has_function('vkCreateDisplayPlaneSurfaceKHR', prefix: '#include <vulkan/vulkan_core.h>',
+                                                dependencies: [vulkan])}
+diff --git a/meson.options b/meson.options
+index aa809f8..f42a2b3 100644
+--- a/meson.options
++++ b/meson.options
+@@ -82,6 +82,7 @@ option('gl-dxinterop', type: 'feature', value: 'auto', description: 'OpenGL/Dire
+ option('gl-win32', type: 'feature', value: 'auto', description: 'OpenGL Win32 backend')
+ option('gl-x11', type: 'feature', value: 'disabled', description: 'OpenGL X11/GLX (deprecated/legacy)')
+ option('moltenvk', type: 'feature', value: 'auto', description: 'MoltenVK CAMetalLayer context')
++option('metal', type: 'feature', value: 'auto', description: 'Metal CAMetalLayer context (libplacebo)')
+ option('sdl2-video', type: 'feature', value: 'disabled', description: 'SDL2 video output')
+ option('shaderc', type: 'feature', value: 'auto', description: 'libshaderc SPIR-V compiler')
+ option('sixel', type: 'feature', value:'auto', description: 'Sixel video output')
+diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
+index c705a98..a9186c8 100644
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -52,6 +52,9 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_display;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_moltenvk;
+ 
++/* Metal */
++extern const struct ra_ctx_fns ra_ctx_metal;
++
+ /* Direct3D 11 */
+ extern const struct ra_ctx_fns ra_ctx_d3d11;
+ 
+@@ -102,6 +105,11 @@ static const struct ra_ctx_fns *const contexts[] = {
+ #endif
+ #endif
+ 
++// Metal contexts:
++#if HAVE_METAL
++    &ra_ctx_metal,
++#endif
++
+ // OpenGL contexts:
+ #if HAVE_EGL_ANDROID
+     &ra_ctx_android,
+diff --git a/video/out/gpu_next/context.c b/video/out/gpu_next/context.c
+index 369921c..61e4f32 100644
+--- a/video/out/gpu_next/context.c
++++ b/video/out/gpu_next/context.c
+@@ -50,6 +50,10 @@
+ #include "video/out/vulkan/context.h"
+ #endif
+ 
++#if HAVE_METAL
++#include "video/out/metal/context.h"
++#endif
++
+ #if HAVE_D3D11
+ static bool d3d11_pl_init(struct vo *vo, struct gpu_ctx *ctx,
+                           struct ra_ctx_opts *ctx_opts)
+@@ -124,6 +128,16 @@ struct gpu_ctx *gpu_ctx_create(struct vo *vo, struct ra_ctx_opts *ctx_opts)
+     }
+ #endif
+ 
++#if HAVE_METAL
++    struct mpmtl_ctx *mtlctx = ra_mtl_ctx_get(ctx->ra_ctx);
++    if (mtlctx) {
++        ctx->pllog = mtlctx->pllog;
++        ctx->gpu = mtlctx->gpu;
++        ctx->swapchain = mtlctx->swapchain;
++        return ctx;
++    }
++#endif
++
+     ctx->pllog = mppl_log_create(ctx, ctx->log);
+     if (!ctx->pllog)
+         goto err_out;
+@@ -188,6 +202,12 @@ bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h)
+         return true;
+ #endif
+ 
++#if HAVE_METAL
++    if (ra_mtl_ctx_get(ctx->ra_ctx))
++        // so does the metal RA context
++        return true;
++#endif
++
+     return pl_swapchain_resize(ctx->swapchain, &w, &h);
+ }
+ 
+@@ -206,6 +226,12 @@ void gpu_ctx_destroy(struct gpu_ctx **ctxp)
+         goto skip_common_pl_cleanup;
+ #endif
+ 
++#if HAVE_METAL
++    if (ra_mtl_ctx_get(ctx->ra_ctx))
++        // same for the metal RA context
++        goto skip_common_pl_cleanup;
++#endif
++
+     if (ctx->swapchain)
+         pl_swapchain_destroy(&ctx->swapchain);
+ 
+diff --git a/video/out/metal/context.h b/video/out/metal/context.h
+new file mode 100644
+index 0000000..9a8ce33
+--- /dev/null
++++ b/video/out/metal/context.h
+@@ -0,0 +1,32 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <libplacebo/metal.h>
++
++#include "video/out/gpu/context.h"
++
++struct mpmtl_ctx {
++    pl_log pllog;
++    pl_mtl mtl;
++    pl_gpu gpu;
++    pl_swapchain swapchain;
++};
++
++// Returns the Metal context behind `ctx`, or NULL for other context types.
++struct mpmtl_ctx *ra_mtl_ctx_get(struct ra_ctx *ctx);
+diff --git a/video/out/metal/context.m b/video/out/metal/context.m
+new file mode 100644
+index 0000000..e602271
+--- /dev/null
++++ b/video/out/metal/context.m
+@@ -0,0 +1,243 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Native Metal context for an external CAMetalLayer (--wid). The window
++// handling follows vulkan/context_moltenvk.m; the libplacebo wiring follows
++// quventv/mpv (branch quven/metal-context).
++
++#include <math.h>
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <libplacebo/metal.h>
++
++#include "options/options.h"
++#include "osdep/timer.h"
++#include "video/out/gpu/context.h"
++#include "video/out/placebo/ra_pl.h"
++#include "video/out/placebo/utils.h"
++
++#include "context.h"
++
++struct priv {
++    struct mpmtl_ctx mtl;
++    CAMetalLayer *layer;
++    struct ra_tex proxy_tex;
++};
++
++static const struct ra_swapchain_fns metal_swapchain;
++
++struct mpmtl_ctx *ra_mtl_ctx_get(struct ra_ctx *ctx)
++{
++    if (!ctx->swapchain || ctx->swapchain->fns != &metal_swapchain)
++        return NULL;
++
++    struct priv *p = ctx->priv;
++    return &p->mtl;
++}
++
++static bool get_layer_size(struct priv *p, int *width, int *height)
++{
++    CGSize size = p->layer.bounds.size;
++    double scale = p->layer.contentsScale;
++    int w = (int)(size.width * scale - remainder(size.width * scale, 1.0));
++    int h = (int)(size.height * scale - remainder(size.height * scale, 1.0));
++
++    if (w <= 0 || h <= 0)
++        return false;
++
++    *width = w;
++    *height = h;
++    return true;
++}
++
++static bool metal_resize(struct ra_ctx *ctx, int w, int h)
++{
++    struct priv *p = ctx->priv;
++
++    bool ok = pl_swapchain_resize(p->mtl.swapchain, &w, &h);
++    ctx->vo->dwidth = w;
++    ctx->vo->dheight = h;
++    return ok;
++}
++
++static bool metal_reconfig(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    int w, h;
++
++    if (get_layer_size(p, &w, &h))
++        metal_resize(ctx, w, h);
++
++    return true;
++}
++
++static int metal_control(struct ra_ctx *ctx, int *events, int request,
++                         void *arg)
++{
++    struct priv *p = ctx->priv;
++
++    if (request != VOCTRL_CHECK_EVENTS)
++        return VO_NOTIMPL;
++
++    int w, h;
++    if (get_layer_size(p, &w, &h) &&
++        (w != ctx->vo->dwidth || h != ctx->vo->dheight))
++    {
++        if (!metal_resize(ctx, w, h))
++            return VO_ERROR;
++        *events |= VO_EVENT_RESIZE;
++    }
++
++    return VO_TRUE;
++}
++
++static void metal_wait_events(struct ra_ctx *ctx, int64_t until_time_ns)
++{
++    int64_t deadline = mp_time_ns() + MP_TIME_MS_TO_NS(100);
++    vo_wait_default(ctx->vo, MPMIN(until_time_ns, deadline));
++}
++
++static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
++{
++    struct priv *p = sw->priv;
++    struct pl_swapchain_frame frame;
++
++    // If out_fbo is NULL, this was called from vo_gpu_next. Bail out.
++    if (out_fbo == NULL)
++        return true;
++
++    if (!pl_swapchain_start_frame(p->mtl.swapchain, &frame))
++        return false;
++    if (!mppl_wrap_tex(sw->ctx->ra, frame.fbo, &p->proxy_tex))
++        return false;
++
++    *out_fbo = (struct ra_fbo) {
++        .tex = &p->proxy_tex,
++        .flip = frame.flipped,
++    };
++
++    return true;
++}
++
++static bool submit_frame(struct ra_swapchain *sw, const struct vo_frame *frame)
++{
++    struct priv *p = sw->priv;
++    return pl_swapchain_submit_frame(p->mtl.swapchain);
++}
++
++static void swap_buffers(struct ra_swapchain *sw)
++{
++    struct priv *p = sw->priv;
++    pl_swapchain_swap_buffers(p->mtl.swapchain);
++}
++
++static const struct ra_swapchain_fns metal_swapchain = {
++    .start_frame  = start_frame,
++    .submit_frame = submit_frame,
++    .swap_buffers = swap_buffers,
++};
++
++static void metal_uninit(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++
++    if (ctx->ra) {
++        pl_gpu_finish(p->mtl.gpu);
++        ctx->ra->fns->destroy(ctx->ra);
++        ctx->ra = NULL;
++    }
++
++    TA_FREEP(&ctx->swapchain);
++    pl_swapchain_destroy(&p->mtl.swapchain);
++    pl_mtl_destroy(&p->mtl.mtl);
++    pl_log_destroy(&p->mtl.pllog);
++
++    if (p->layer) {
++        [p->layer release];
++        p->layer = nil;
++    }
++}
++
++static bool metal_init(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
++    struct mpmtl_ctx *mtl = &p->mtl;
++    int msgl = ctx->opts.probing ? MSGL_V : MSGL_ERR;
++
++    if (ctx->vo->opts->WinID <= 0) {
++        MP_MSG(ctx, msgl, "Failed to initialize metal context: no --wid "
++                          "CAMetalLayer provided.\n");
++        goto error;
++    }
++
++    id obj = (id)(void *)(intptr_t)ctx->vo->opts->WinID;
++    if (![obj isKindOfClass:[CAMetalLayer class]]) {
++        MP_MSG(ctx, msgl, "Failed to initialize metal context: --wid is "
++                          "not a CAMetalLayer.\n");
++        goto error;
++    }
++
++    // mpv builds .m files without ARC, so keep an explicit strong reference.
++    p->layer = [(CAMetalLayer *)obj retain];
++
++    mtl->pllog = mppl_log_create(ctx, ctx->log);
++    if (!mtl->pllog)
++        goto error;
++    mppl_log_set_probing(mtl->pllog, ctx->opts.probing);
++
++    mtl->mtl = pl_mtl_create(mtl->pllog, pl_mtl_params());
++    if (!mtl->mtl) {
++        MP_MSG(ctx, msgl, "Failed creating Metal device\n");
++        goto error;
++    }
++    mtl->gpu = mtl->mtl->gpu;
++    mppl_log_set_probing(mtl->pllog, false);
++
++    mtl->swapchain = pl_mtl_create_swapchain(mtl->mtl, pl_mtl_swapchain_params(
++        .layer = p->layer,
++    ));
++    if (!mtl->swapchain) {
++        MP_MSG(ctx, msgl, "Failed creating Metal swapchain\n");
++        goto error;
++    }
++
++    ctx->ra = ra_create_pl(mtl->gpu, ctx->log);
++    if (!ctx->ra)
++        goto error;
++
++    struct ra_swapchain *sw = ctx->swapchain = talloc_zero(NULL, struct ra_swapchain);
++    sw->ctx = ctx;
++    sw->fns = &metal_swapchain;
++    sw->priv = p;
++
++    return true;
++error:
++    metal_uninit(ctx);
++    return false;
++}
++
++const struct ra_ctx_fns ra_ctx_metal = {
++    .type               = "metal",
++    .name               = "metal",
++    .description        = "Metal (CAMetalLayer)",
++    .reconfig           = metal_reconfig,
++    .control            = metal_control,
++    .wait_events        = metal_wait_events,
++    .init               = metal_init,
++    .uninit             = metal_uninit,
++};

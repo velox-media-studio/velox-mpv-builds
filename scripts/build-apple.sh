@@ -121,7 +121,7 @@ DIST_ROOT="${VELOX_DIST_ROOT:-${REPO_ROOT}/dist}"
 DIST_DIR="${DIST_ROOT}/${SLICE}"
 
 [ -d "${SRC_DIR}/mpv" ] || die "source tree missing: ${SRC_DIR}/mpv (run scripts/fetch-sources.sh --platform apple first)"
-for name in dav1d freetype fribidi harfbuzz libunibreak libass glslang libplacebo ffmpeg mpv moltenvk-all; do
+for name in dav1d freetype fribidi harfbuzz libunibreak libass glslang spirv-cross libplacebo ffmpeg mpv moltenvk-all; do
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform apple first)"
 done
 
@@ -230,13 +230,15 @@ fi
 DEP_MPV_LINK_ARGS+=(-framework Foundation -framework Metal -lc++)
 DEP_MPV_OBJC_LINK_ARGS=("${DEP_MPV_LINK_ARGS[@]}")
 DEP_PLACEBO_OPENGL="disabled"
+DEP_PLACEBO_METAL="enabled"
 
 # shellcheck source=scripts/lib/deps.sh
 . "${REPO_ROOT}/scripts/lib/deps.sh"
 # shellcheck source=scripts/lib/frames.sh
 . "${REPO_ROOT}/scripts/lib/frames.sh"
 
-apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch
+apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
+  mpv-metal-context.patch
 DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
@@ -819,6 +821,7 @@ build_harfbuzz
 build_libunibreak
 build_libass
 build_glslang
+build_spirv_cross
 build_libplacebo
 build_ffmpeg
 build_frames

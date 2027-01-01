@@ -1,0 +1,24 @@
+What: Every Metal format had signature 0, so a pipeline built for one target pixel format was reused for another, which broke subtitles drawn into an 8-bit texture.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/formats.m b/src/metal/formats.m
+index 280bc13..497143a 100644
+--- a/src/metal/formats.m
++++ b/src/metal/formats.m
+@@ -287,6 +287,14 @@ void mtl_setup_formats(struct pl_gpu_t *gpu, id<MTLDevice> dev)
+         PL_ARRAY_APPEND(gpu, formats, fmt);
+     }
+ 
++    // Passes are cached by the signature of their target format, so each pixel
++    // format needs its own
++    for (int i = 0; i < formats.num; i++) {
++        struct pl_fmt_t *fmt = (struct pl_fmt_t *) formats.elem[i];
++        struct pl_fmt_mtl *fmtp = PL_PRIV(fmt);
++        fmt->signature = (uint64_t) fmtp->mtl_fmt;
++    }
++
+     gpu->formats = formats.elem;
+     gpu->num_formats = formats.num;
+ }

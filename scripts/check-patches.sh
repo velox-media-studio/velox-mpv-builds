@@ -14,7 +14,8 @@ load_versions
 "${REPO_ROOT}/scripts/fetch-sources.sh" --platform all
 
 # The Apple build applies every mpv patch; Android applies the first one only.
-apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch
+apply_mpv_patches mpv-moltenvk-context.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
+  mpv-metal-context.patch
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
 apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch

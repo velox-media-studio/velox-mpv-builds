@@ -16,6 +16,7 @@ vulkan=enabled
 [apple]
 gl=disabled
 moltenvk=enabled
+metal=enabled
 videotoolbox-pl=enabled
 
 [apple-macos]

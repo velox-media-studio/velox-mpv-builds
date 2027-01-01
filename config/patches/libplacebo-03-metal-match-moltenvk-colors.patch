@@ -1,0 +1,228 @@
+What: Make the Metal swapchain set up the layer as the Vulkan swapchain does on MoltenVK 1.4.2: 10-bit output for SDR too, the same color space for each hint, the same HDR10 EDR metadata for PQ and HLG. Unlike MoltenVK it also turns extended dynamic range on for HDR on iOS, and it clears it again for SDR and on destroy.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/swapchain.m b/src/metal/swapchain.m
+index 2a4b517..2d2bd7b 100644
+--- a/src/metal/swapchain.m
++++ b/src/metal/swapchain.m
+@@ -89,87 +89,147 @@ static pl_fmt mtl_sw_find_fmt(pl_gpu gpu, MTLPixelFormat pixfmt)
+     return NULL;
+ }
+ 
+-// (Re)configures the layer's pixel format and color space for the hinted
+-// input color space, falling back to SDR for anything unsupported
+-static void mtl_sw_configure(pl_swapchain sw, const struct pl_color_space *csp)
++// How the layer is set up for one hinted color space
++struct mtl_sw_config {
++    CFStringRef space;
++    struct pl_color_space csp;
++    bool edr;
++};
++
++// Makes the same choice as the Vulkan swapchain does among the surface color
++// spaces that MoltenVK offers on Apple platforms, so that switching between
++// the two renderers does not change the picture
++static struct mtl_sw_config mtl_sw_pick(const struct pl_color_space *hint)
+ {
+-    struct mtl_sw_priv *p = PL_PRIV(sw);
+-    CAMetalLayer *layer = p->layer;
++    struct mtl_sw_config cfg = {
++        .space = kCGColorSpaceSRGB,
++        .csp = {
++            .primaries = PL_COLOR_PRIM_BT_709,
++            .transfer = PL_COLOR_TRC_SRGB,
++        },
++    };
+ 
+-    MTLPixelFormat pixfmt = MTLPixelFormatBGRA8Unorm;
+-    CFStringRef space = kCGColorSpaceSRGB;
+-    bool edr = false;
+-    struct pl_color_space out = pl_color_space_monitor;
+-    const char *desc = "SDR";
++    if (!hint)
++        return cfg;
+ 
+-    if (csp && pl_color_transfer_is_hdr(csp->transfer)) {
++    if (pl_color_transfer_is_hdr(hint->transfer)) {
+         if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+-            switch (csp->transfer) {
+-            case PL_COLOR_TRC_PQ:
+-                pixfmt = MTLPixelFormatBGR10A2Unorm;
+-                space = kCGColorSpaceITUR_2100_PQ;
+-                edr = true;
+-                out = (struct pl_color_space) {
+-                    .primaries = PL_COLOR_PRIM_BT_2020,
+-                    .transfer = PL_COLOR_TRC_PQ,
+-                    .hdr = csp->hdr,
+-                };
+-                desc = "HDR (PQ)";
+-                break;
+-            case PL_COLOR_TRC_HLG:
+-                pixfmt = MTLPixelFormatBGR10A2Unorm;
+-                space = kCGColorSpaceITUR_2100_HLG;
+-                edr = true;
+-                out = (struct pl_color_space) {
+-                    .primaries = PL_COLOR_PRIM_BT_2020,
+-                    .transfer = PL_COLOR_TRC_HLG,
+-                    .hdr = csp->hdr,
+-                };
+-                desc = "HDR (HLG)";
+-                break;
+-            default:
+-                break; // e.g. scene-referred HDR curves: keep SDR + tonemap
+-            }
++            const bool hlg = hint->transfer == PL_COLOR_TRC_HLG;
++            cfg.space = hlg ? kCGColorSpaceITUR_2100_HLG : kCGColorSpaceITUR_2100_PQ;
++            cfg.csp = (struct pl_color_space) {
++                .primaries = PL_COLOR_PRIM_BT_2020,
++                .transfer = hlg ? PL_COLOR_TRC_HLG : PL_COLOR_TRC_PQ,
++                // Only what Vulkan's HDR metadata can carry
++                .hdr = {
++                    .prim = hint->hdr.prim,
++                    .min_luma = hint->hdr.min_luma,
++                    .max_luma = hint->hdr.max_luma,
++                    .max_cll = hint->hdr.max_cll,
++                    .max_fall = hint->hdr.max_fall,
++                },
++            };
++            cfg.edr = true;
+         }
++    } else if (hint->transfer == PL_COLOR_TRC_BT_1886) {
++        cfg.space = kCGColorSpaceITUR_709;
++        cfg.csp.transfer = PL_COLOR_TRC_BT_1886;
++    } else if (pl_color_primaries_is_wide_gamut(hint->primaries)) {
++        cfg.space = kCGColorSpaceDisplayP3;
++        cfg.csp.primaries = PL_COLOR_PRIM_DISPLAY_P3;
++#if TARGET_OS_OSX
++        cfg.edr = true; // as MoltenVK does on macOS
++#endif
++    }
++
++    return cfg;
++}
++
++static void mtl_sw_put_u16(uint8_t *dst, uint16_t value)
++{
++    dst[0] = value >> 8;
++    dst[1] = value & 0xFF;
++}
++
++static void mtl_sw_put_u32(uint8_t *dst, uint32_t value)
++{
++    mtl_sw_put_u16(dst, value >> 16);
++    mtl_sw_put_u16(dst + 2, value & 0xFFFF);
++}
++
++// The metadata MoltenVK builds from VkHdrMetadataEXT: the H.265 "mastering
++// display colour volume" and "content light level" SEI messages
++API_AVAILABLE(macos(10.15), ios(16.0), tvos(16.0))
++static CAEDRMetadata *mtl_sw_edr_metadata(const struct pl_hdr_metadata *hdr)
++{
++    if (pl_hdr_metadata_equal(hdr, &pl_hdr_metadata_empty))
++        return nil;
++
++    // Green, blue, red, white point
++    const struct pl_cie_xy xy[] = {
++        hdr->prim.green, hdr->prim.blue, hdr->prim.red, hdr->prim.white,
++    };
++
++    uint8_t display[24], content[4];
++    for (int i = 0; i < (int) PL_ARRAY_SIZE(xy); i++) {
++        mtl_sw_put_u16(&display[4 * i], (uint16_t) (xy[i].x * 50000));
++        mtl_sw_put_u16(&display[4 * i + 2], (uint16_t) (xy[i].y * 50000));
+     }
++    mtl_sw_put_u32(&display[16], (uint32_t) (hdr->max_luma * 10000));
++    mtl_sw_put_u32(&display[20], (uint32_t) (hdr->min_luma * 10000));
++    mtl_sw_put_u16(&content[0], (uint16_t) hdr->max_cll);
++    mtl_sw_put_u16(&content[2], (uint16_t) hdr->max_fall);
++
++    return [CAEDRMetadata
++        HDR10MetadataWithDisplayInfo:[NSData dataWithBytes:display length:sizeof(display)]
++                         contentInfo:[NSData dataWithBytes:content length:sizeof(content)]
++                  opticalOutputScale:1];
++}
+ 
++static void mtl_sw_set_edr(CAMetalLayer *layer, bool edr,
++                           const struct pl_hdr_metadata *hdr)
++{
++#if TARGET_OS_OSX
++    layer.wantsExtendedDynamicRangeContent = edr;
++#else
++    if (@available(iOS 16.0, tvOS 16.0, *))
++        layer.wantsExtendedDynamicRangeContent = edr;
++#endif
++
++    if (@available(macOS 10.15, iOS 16.0, tvOS 16.0, *))
++        layer.EDRMetadata = hdr ? mtl_sw_edr_metadata(hdr) : nil;
++}
++
++// (Re)configures the layer's pixel format and color space for the hinted
++// input color space
++static void mtl_sw_configure(pl_swapchain sw, const struct pl_color_space *csp)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    CAMetalLayer *layer = p->layer;
++
++    // 10 bits for SDR too, like the Vulkan swapchain
++    const MTLPixelFormat pixfmt = MTLPixelFormatBGR10A2Unorm;
+     pl_fmt fmt = mtl_sw_find_fmt(sw->gpu, pixfmt);
+     if (!fmt) {
+         pl_err(sw->log, "No pl_fmt for the requested swapchain pixel format!");
+         return;
+     }
+ 
++    const struct mtl_sw_config cfg = mtl_sw_pick(csp);
++    const bool hdr = pl_color_transfer_is_hdr(cfg.csp.transfer);
++
+     @autoreleasepool {
+         layer.pixelFormat = pixfmt;
+-        CGColorSpaceRef cgspace = CGColorSpaceCreateWithName(space);
++        CGColorSpaceRef cgspace = CGColorSpaceCreateWithName(cfg.space);
+         layer.colorspace = cgspace;
+         CGColorSpaceRelease(cgspace);
+-
+-#if TARGET_OS_OSX
+-        layer.wantsExtendedDynamicRangeContent = edr;
+-#else
+-        if (@available(iOS 16.0, tvOS 16.0, *))
+-            layer.wantsExtendedDynamicRangeContent = edr;
+-#endif
+-
+-        if (@available(macOS 10.15, iOS 16.0, tvOS 16.0, *)) {
+-            CAEDRMetadata *metadata = nil;
+-            if (out.transfer == PL_COLOR_TRC_PQ && out.hdr.max_luma > 0) {
+-                metadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:out.hdr.min_luma
+-                                                           maxLuminance:out.hdr.max_luma
+-                                                     opticalOutputScale:10000];
+-            } else if (out.transfer == PL_COLOR_TRC_HLG) {
+-                metadata = [CAEDRMetadata HLGMetadata];
+-            }
+-            layer.EDRMetadata = metadata;
+-        }
++        mtl_sw_set_edr(layer, cfg.edr, hdr ? &cfg.csp.hdr : NULL);
+     }
+ 
+-    if (p->fbo_fmt != fmt)
+-        pl_info(sw->log, "Configured swapchain for %s output", desc);
++    if (!p->fbo_fmt || pl_color_transfer_is_hdr(p->csp.transfer) != hdr)
++        pl_info(sw->log, "Configured swapchain for %s output", hdr ? "HDR" : "SDR");
+ 
+     p->fbo_fmt = fmt;
+-    p->csp = out;
++    p->csp = cfg.csp;
+ }
+ 
+ pl_swapchain pl_mtl_create_swapchain(pl_mtl mtl,
+@@ -247,6 +307,10 @@ static void mtl_sw_destroy(pl_swapchain sw)
+     mtl_sw_pool_release(sw, &p->mirror_pool);
+     mtl_sw_pool_release(sw, &p->crop_pool);
+ 
++    @autoreleasepool {
++        mtl_sw_set_edr(p->layer, false, NULL);
++    }
++
+     [p->layer release];
+     pl_cond_destroy(&p->mirror_drained);
+     pl_mutex_destroy(&p->lock);

@@ -3,6 +3,8 @@
 # usage: run.sh [--framework-dir] DIR [--simulator UDID]
 # With --simulator, DIR holds the simulator slice and the probe runs there.
 # FORMAT_VO=null checks the decoded frames instead of drawing them on the GPU.
+# Every file is drawn once per gpu-context in VELOX_CONTEXTS (default:
+# "moltenvk metal").
 # KEEP_DIR=<dir> keeps the samples, the table and the thumbnails there.
 # Compatible with macOS bash 3.2.
 
@@ -46,26 +48,35 @@ fi
 
 export BIN WORK TMP_ROOT SIMULATOR
 [ -z "$SIMULATOR" ] || codesign --force --sign - "$BIN" >/dev/null 2>&1
+CONTEXTS="${VELOX_CONTEXTS:-moltenvk metal}"
+# Without drawing there is only one way to run.
+[ "${FORMAT_VO:-}" != "null" ] || CONTEXTS="moltenvk"
+
+run_context() {
+  export VELOX_GPU_CONTEXT="$1" SIMCTL_CHILD_VELOX_GPU_CONTEXT="$1"
+  rm -f "${TMP_ROOT}"/*.row
 # Each file gets its own process, so a crash only loses that row.
 # shellcheck disable=SC2016
 cut -f1-3 "${WORK}/media/list.tsv" | tr '\t' ' ' |
   xargs -n 3 -P "${FORMAT_JOBS:-3}" bash -c '
     run=()
     [ -z "$SIMULATOR" ] || run=(xcrun simctl spawn "$SIMULATOR")
-    out="$(${run[@]+"${run[@]}"} "$BIN" "$WORK/media/$0" "$1" "$2" "$TMP_ROOT/$0.wav" "$WORK/thumbs/$0.ppm" 2>/dev/null)"
+    out="$(${run[@]+"${run[@]}"} "$BIN" "$WORK/media/$0" "$1" "$2" "$TMP_ROOT/$0.wav" "$WORK/thumbs/$VELOX_GPU_CONTEXT-$0.ppm" 2>/dev/null)"
     status=$?
     rm -f "$TMP_ROOT/$0.wav"
     [ -n "$out" ] || out="$(printf "FAIL\t%s\tprobe exited with %s" "$0" "$status")"
     printf "%s\n" "$out" > "$TMP_ROOT/$0.row"
   '
 
-cat "${TMP_ROOT}"/*.row > "${WORK}/table.tsv"
-cat "${WORK}/table.tsv"
-total="$(wc -l < "${WORK}/table.tsv" | tr -d ' ')"
-failed="$(grep -c '^FAIL' "${WORK}/table.tsv" || true)"
-echo "formats: ${total} files, ${failed} failed"
+local table="${WORK}/table-$1.tsv"
+cat "${TMP_ROOT}"/*.row > "$table"
+cat "$table"
+local total failed crashed row
+total="$(wc -l < "$table" | tr -d ' ')"
+failed="$(grep -c '^FAIL' "$table" || true)"
+echo "formats ($1): ${total} files, ${failed} failed"
 # A crash leaves no message, so run the first crashed file again under lldb.
-crashed="$(grep -m 1 'probe exited with' "${WORK}/table.tsv" | cut -f2 || true)"
+crashed="$(grep -m 1 'probe exited with' "$table" | cut -f2 || true)"
 if [ -n "$crashed" ] && [ -z "$SIMULATOR" ]; then
   row="$(grep -m 1 "^${crashed}	" "${WORK}/media/list.tsv")"
   lldb -b -o run -k "thread backtrace all" -k quit -- "$BIN" "${WORK}/media/${crashed}" \
@@ -73,3 +84,10 @@ if [ -n "$crashed" ] && [ -z "$SIMULATOR" ]; then
     grep -v -e 'VK_' -e 'mvk-' | tail -60 || true
 fi
 [ "$total" -eq "$(wc -l < "${WORK}/media/list.tsv")" ] && [ "$failed" -eq 0 ]
+}
+
+status=0
+for context in $CONTEXTS; do
+  run_context "$context" || status=1
+done
+exit "$status"

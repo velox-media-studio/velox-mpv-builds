@@ -152,12 +152,18 @@ for runtime_version in $RUNTIMES; do
 
   echo "render: $(date '+%H:%M:%S')"
   render_start=$SECONDS
-  xcrun simctl spawn "$DEVICE_UDID" "$RENDER_BIN" \
-    "${RENDER_ASSETS}/quadrants.png" "${RENDER_ASSETS}/portrait.png" \
-    "$SHOT_DIR" 2>&1 | tee -a "$LOG"
+  for context in moltenvk metal; do
+    for vo in gpu gpu-next; do
+      mkdir -p "${SHOT_DIR}/${context}-${vo}"
+      SIMCTL_CHILD_VELOX_GPU_CONTEXT="$context" SIMCTL_CHILD_VELOX_VO="$vo" \
+        xcrun simctl spawn "$DEVICE_UDID" "$RENDER_BIN" \
+        "${RENDER_ASSETS}/quadrants.png" "${RENDER_ASSETS}/portrait.png" \
+        "${SHOT_DIR}/${context}-${vo}" 2>&1 | tee -a "$LOG"
+    done
+  done
   echo "render elapsed: $((SECONDS - render_start))s"
 
-  ls -l "$SHOT_DIR"/*.png
+  ls -l "$SHOT_DIR"/*/*.png
 
   xcrun simctl shutdown "$DEVICE_UDID" >/dev/null 2>&1 || true
   xcrun simctl delete "$DEVICE_UDID" >/dev/null 2>&1 || true
