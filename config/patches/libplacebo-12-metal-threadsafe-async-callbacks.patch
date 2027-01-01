@@ -1,0 +1,824 @@
+What: Make libplacebo's Metal backend thread-safe (limits.thread_safe = true, enabling mpv direct rendering vd-lavc-dr), support asynchronous transfer callbacks (limits.callbacks = true) with serialized invocation and finish/destroy draining, and stage busy/async host-pointer texture uploads through a shared MTLBuffer blit to avoid CPU-GPU pipeline stalls.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with libplacebo-01 through libplacebo-11 applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+--- a/src/metal/common.h
++++ b/src/metal/common.h
+@@ -20,6 +20,7 @@
+ #include "../common.h"
+ #include "../log.h"
+ #include "../gpu.h"
++#include "../pl_thread.h"
+ #include "../swapchain.h"
+ #include "../glsl/spirv.h"
+ 
+@@ -50,6 +51,19 @@
+     id<MTLDevice> dev;
+     id<MTLCommandQueue> queue;
+ 
++    // Synchronizes command-buffer batching, pending-use slots, and timers so
++    // `gpu->limits.thread_safe` can be advertised. Never held across blocking
++    // GPU waits or user callbacks.
++    pl_mutex lock;
++
++    // Serializes asynchronous transfer callbacks (`gpu->limits.callbacks`) and
++    // lets `gpu_finish` / `gpu_destroy` wait until all callbacks have returned.
++    // Lock order: cb_exec_lock -> lock -> cb_state_lock.
++    pl_mutex cb_exec_lock;
++    pl_mutex cb_state_lock;
++    pl_cond cb_drained;
++    int cb_inflight;
++
+     // Signaled by every committed command buffer with a monotonic counter,
+     // enabling bounded-timeout waits on individual submissions
+     id<MTLSharedEvent> event;
+@@ -122,8 +136,9 @@
+     int num_results;
+ };
+ 
+-// Tracks `use` as a timed submission of `timer` (NULL timer is a no-op)
+-void mtl_timer_record(pl_timer timer, const struct mtl_pending *use);
++// Tracks `use` as a timed submission of `timer` (NULL timer is a no-op).
++// Caller must hold `ctx->lock`.
++void mtl_timer_record_locked(pl_timer timer, const struct mtl_pending *use);
+ 
+ pl_gpu mtl_gpu_create(struct mtl_ctx *ctx);
+ void mtl_setup_formats(struct pl_gpu_t *gpu, id<MTLDevice> dev);
+@@ -133,41 +148,65 @@
+ // resource carries a `pending` slot referencing the last submission that
+ // used it on the GPU: CPU access waits on it, polls query it.
+ 
+-// Returns the active batched command buffer, creating one lazily if needed
+-id<MTLCommandBuffer> mtl_cmd_begin(struct mtl_ctx *ctx);
+-
+-// Returns a retained (+1) pending handle for the active batched command buffer
+-struct mtl_pending mtl_cmd_pending(struct mtl_ctx *ctx);
++// Returns the active batched command buffer, creating one lazily if needed.
++// Caller must hold `ctx->lock`.
++id<MTLCommandBuffer> mtl_cmd_begin_locked(struct mtl_ctx *ctx);
++
++// Returns a retained (+1) pending handle for the active batched command buffer.
++// Caller must hold `ctx->lock`.
++struct mtl_pending mtl_cmd_pending_locked(struct mtl_ctx *ctx);
+ 
+-// Commits the active batched command buffer, if any
++// Commits the active batched command buffer, if any.
++void mtl_flush_locked(struct mtl_ctx *ctx);
+ void mtl_flush(struct mtl_ctx *ctx);
+ 
+ // Encodes the shared-event signal, commits `cmdbuf`, and tracks it as the
+-// most recent commit. Returns the submission, retained (+1)
+-struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf);
++// most recent commit. Returns the submission, retained (+1).
++// Caller must hold `ctx->lock`.
++struct mtl_pending mtl_commit_locked(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf);
+ 
+-// Retains `use` as the new pending use in `slot`
+-void mtl_mark_pending(struct mtl_pending *slot, const struct mtl_pending *use);
++// Retains `use` as the new pending use in `slot`. Caller must hold `ctx->lock`.
++void mtl_mark_pending_locked(struct mtl_pending *slot, const struct mtl_pending *use);
+ 
+ // Releases and clears a pending reference (without waiting)
+ void mtl_pending_release(struct mtl_pending *p);
+ 
+-// Whether the pending use (if any) is still executing
+-bool mtl_pending_busy(struct mtl_ctx *ctx, const struct mtl_pending *p);
++// Releases and clears a pending reference under `ctx->lock` (without waiting)
++void mtl_pending_clear(struct mtl_ctx *ctx, struct mtl_pending *p);
+ 
+-// Blocks until the pending use (if any) completed, then clears the slot
++// Whether the pending use (if any) is still executing. Caller must hold `ctx->lock`.
++bool mtl_pending_busy_locked(struct mtl_ctx *ctx, const struct mtl_pending *p);
++
++// Blocks until the pending use (if any) completed, then clears the slot.
++// Must NOT be called with `ctx->lock` held.
+ void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot);
+ 
+ // Waits for the pending use up to `timeout` nanoseconds (0 = never blocks,
+-// UINT64_MAX = blocks indefinitely). Returns whether it is still executing
++// UINT64_MAX = blocks indefinitely). Returns whether it is still executing.
++// Must NOT be called with `ctx->lock` held.
+ bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
+                               uint64_t timeout);
+ 
++// Schedules `cb(priv)` to run serialized once `cmdbuf` completes (must be
++// called before `cmdbuf` is committed, with `ctx->lock` held).
++void mtl_schedule_cb_locked(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf,
++                            void (*cb)(void *priv), void *priv);
++
++// Invokes `cb(priv)` synchronously, serialized with async callbacks.
++// Must NOT be called with `ctx->lock` held.
++void mtl_invoke_cb_sync(struct mtl_ctx *ctx, void (*cb)(void *priv), void *priv);
++
++// Blocks until every scheduled async transfer callback has returned.
++// Must NOT be called with `ctx->lock` held.
++void mtl_cb_drain(struct mtl_ctx *ctx);
++
+ // Encodes `block` into the batched command buffer (or a dedicated immediately
+-// committed command buffer when `immediate` is true, e.g. for GPU timers).
+-// Returns the submission, retained (+1)
+-struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx, bool immediate,
+-                                   void (^block)(id<MTLBlitCommandEncoder> enc));
++// committed command buffer when `immediate` is true, e.g. for GPU timers),
++// optionally attaching a completion callback before commit.
++// Caller must hold `ctx->lock`. Returns the submission, retained (+1).
++struct mtl_pending mtl_blit_submit_locked(struct mtl_ctx *ctx, bool immediate,
++                                          void (*cb)(void *priv), void *priv,
++                                          void (^block)(id<MTLBlitCommandEncoder> enc));
+ 
+ // Logs an error if the completed command buffer failed to execute
+ void mtl_cmdbuf_check(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf);
+--- a/src/metal/context.m
++++ b/src/metal/context.m
+@@ -27,6 +27,10 @@
+     struct mtl_ctx *ctx = PL_PRIV(mtl);
+     ctx->log = log;
+     ctx->mtl = mtl;
++    pl_mutex_init(&ctx->lock);
++    pl_mutex_init(&ctx->cb_exec_lock);
++    pl_mutex_init(&ctx->cb_state_lock);
++    pl_cond_init(&ctx->cb_drained);
+ 
+     id<MTLDevice> dev = params->device;
+     if (dev) {
+@@ -78,6 +82,10 @@
+     [ctx->event release];
+     [ctx->queue release];
+     [ctx->dev release];
++    pl_cond_destroy(&ctx->cb_drained);
++    pl_mutex_destroy(&ctx->cb_state_lock);
++    pl_mutex_destroy(&ctx->cb_exec_lock);
++    pl_mutex_destroy(&ctx->lock);
+ 
+     pl_free(mtl);
+     *pmtl = NULL;
+--- a/src/metal/gpu.m
++++ b/src/metal/gpu.m
+@@ -75,8 +75,8 @@
+     }
+ 
+     gpu->limits = (struct pl_gpu_limits) {
+-        // The pending-use tracking is not internally synchronized
+-        .thread_safe        = false,
++        .thread_safe        = true,
++        .callbacks          = true,
+ 
+         // pl_buf
+         .max_buf_size       = dev.maxBufferLength,
+@@ -156,11 +156,14 @@
+     struct pl_gpu_mtl *p = PL_PRIV(gpu);
+ 
+     // Command buffers on one queue complete in FIFO order, so draining the
+-    // most recent commit drains everything
++    // most recent commit and all pending callbacks drains everything
+     if (p->ctx) {
+         mtl_flush(p->ctx);
+         mtl_pending_wait(p->ctx, &p->ctx->last_committed);
++        mtl_cb_drain(p->ctx);
++        pl_mutex_lock(&p->ctx->lock);
+         mtl_recent_sweep(p->ctx);
++        pl_mutex_unlock(&p->ctx->lock);
+     }
+ 
+     for (int s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
+@@ -194,7 +197,8 @@
+     }
+ }
+ 
+-// Checks completed submissions in the sweep ring for execution errors
++// Checks completed submissions in the sweep ring for execution errors.
++// Caller must hold `ctx->lock`.
+ static void mtl_recent_sweep(struct mtl_ctx *ctx)
+ {
+     for (int i = 0; i < (int) PL_ARRAY_SIZE(ctx->recent); i++) {
+@@ -216,7 +220,7 @@
+     [cmdbuf commit];
+ 
+     struct mtl_pending use = { .cmdbuf = cmdbuf, .value = value };
+-    mtl_mark_pending(&ctx->last_committed, &use);
++    mtl_mark_pending_locked(&ctx->last_committed, &use);
+ 
+     mtl_recent_sweep(ctx);
+     id<MTLCommandBuffer> *slot = &ctx->recent[ctx->recent_idx];
+@@ -226,7 +230,7 @@
+     ctx->recent_idx = (ctx->recent_idx + 1) % (int) PL_ARRAY_SIZE(ctx->recent);
+ }
+ 
+-id<MTLCommandBuffer> mtl_cmd_begin(struct mtl_ctx *ctx)
++id<MTLCommandBuffer> mtl_cmd_begin_locked(struct mtl_ctx *ctx)
+ {
+     if (!ctx->cur_cmd) {
+         @autoreleasepool {
+@@ -238,7 +242,7 @@
+     return ctx->cur_cmd;
+ }
+ 
+-struct mtl_pending mtl_cmd_pending(struct mtl_ctx *ctx)
++struct mtl_pending mtl_cmd_pending_locked(struct mtl_ctx *ctx)
+ {
+     return (struct mtl_pending) {
+         .cmdbuf = [ctx->cur_cmd retain],
+@@ -246,7 +250,7 @@
+     };
+ }
+ 
+-void mtl_flush(struct mtl_ctx *ctx)
++void mtl_flush_locked(struct mtl_ctx *ctx)
+ {
+     if (!ctx->cur_cmd)
+         return;
+@@ -260,7 +264,14 @@
+     [cmdbuf release];
+ }
+ 
+-struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf)
++void mtl_flush(struct mtl_ctx *ctx)
++{
++    pl_mutex_lock(&ctx->lock);
++    mtl_flush_locked(ctx);
++    pl_mutex_unlock(&ctx->lock);
++}
++
++struct mtl_pending mtl_commit_locked(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf)
+ {
+     const uint64_t value = ctx->event ? ++ctx->event_value : 0;
+     mtl_commit_with_value(ctx, cmdbuf, value);
+@@ -270,7 +281,7 @@
+     };
+ }
+ 
+-void mtl_mark_pending(struct mtl_pending *slot, const struct mtl_pending *use)
++void mtl_mark_pending_locked(struct mtl_pending *slot, const struct mtl_pending *use)
+ {
+     if (slot->cmdbuf == use->cmdbuf && slot->value == use->value)
+         return;
+@@ -285,7 +296,14 @@
+     *p = (struct mtl_pending) {0};
+ }
+ 
+-bool mtl_pending_busy(struct mtl_ctx *ctx, const struct mtl_pending *p)
++void mtl_pending_clear(struct mtl_ctx *ctx, struct mtl_pending *p)
++{
++    pl_mutex_lock(&ctx->lock);
++    mtl_pending_release(p);
++    pl_mutex_unlock(&ctx->lock);
++}
++
++bool mtl_pending_busy_locked(struct mtl_ctx *ctx, const struct mtl_pending *p)
+ {
+     if (!p->cmdbuf)
+         return false;
+@@ -300,71 +318,145 @@
+ 
+ void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot)
+ {
+-    if (!slot->cmdbuf)
++    pl_mutex_lock(&ctx->lock);
++    if (!slot->cmdbuf) {
++        pl_mutex_unlock(&ctx->lock);
+         return;
++    }
+ 
+     if (ctx->cur_cmd && slot->cmdbuf == ctx->cur_cmd)
+-        mtl_flush(ctx);
++        mtl_flush_locked(ctx);
+ 
+-    [slot->cmdbuf waitUntilCompleted];
+-    mtl_cmdbuf_check(ctx, slot->cmdbuf);
+-    mtl_pending_release(slot);
++    id<MTLCommandBuffer> cmdbuf = [slot->cmdbuf retain];
++    const uint64_t value = slot->value;
++    pl_mutex_unlock(&ctx->lock);
++
++    [cmdbuf waitUntilCompleted];
++    mtl_cmdbuf_check(ctx, cmdbuf);
++
++    pl_mutex_lock(&ctx->lock);
++    if (slot->cmdbuf == cmdbuf && slot->value == value)
++        mtl_pending_release(slot);
++    pl_mutex_unlock(&ctx->lock);
++
++    [cmdbuf release];
+ }
+ 
+ bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
+                               uint64_t timeout)
+ {
+-    if (!slot->cmdbuf)
++    pl_mutex_lock(&ctx->lock);
++    if (!slot->cmdbuf) {
++        pl_mutex_unlock(&ctx->lock);
+         return false;
++    }
+ 
+     if (ctx->cur_cmd && slot->cmdbuf == ctx->cur_cmd)
+-        mtl_flush(ctx);
++        mtl_flush_locked(ctx);
+ 
+-    if (!mtl_pending_busy(ctx, slot)) {
+-        mtl_cmdbuf_check(ctx, slot->cmdbuf);
+-        mtl_pending_release(slot);
++    if (!mtl_pending_busy_locked(ctx, slot)) {
++        id<MTLCommandBuffer> done_cmd = slot->cmdbuf;
++        slot->cmdbuf = nil;
++        slot->value = 0;
++        pl_mutex_unlock(&ctx->lock);
++        mtl_cmdbuf_check(ctx, done_cmd);
++        [done_cmd release];
+         return false;
+     }
+ 
+-    if (!timeout)
++    if (!timeout) {
++        pl_mutex_unlock(&ctx->lock);
+         return true;
++    }
+ 
+     if (timeout == UINT64_MAX) {
++        pl_mutex_unlock(&ctx->lock);
+         mtl_pending_wait(ctx, slot);
+         return false;
+     }
+ 
++    id<MTLCommandBuffer> cmdbuf = [slot->cmdbuf retain];
++    const uint64_t value = slot->value;
++    pl_mutex_unlock(&ctx->lock);
++
+     bool busy = true;
+-    if (ctx->event && slot->value) {
++    if (ctx->event && value) {
+         if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+             const uint64_t ms = (timeout + 999999) / 1000000;
+-            busy = ![ctx->event waitUntilSignaledValue:slot->value timeoutMS:ms];
++            busy = ![ctx->event waitUntilSignaledValue:value timeoutMS:ms];
+         }
+     }
+ 
+     if (!busy) {
+-        mtl_cmdbuf_check(ctx, slot->cmdbuf);
+-        mtl_pending_release(slot);
++        mtl_cmdbuf_check(ctx, cmdbuf);
++        pl_mutex_lock(&ctx->lock);
++        if (slot->cmdbuf == cmdbuf && slot->value == value)
++            mtl_pending_release(slot);
++        pl_mutex_unlock(&ctx->lock);
+     }
+ 
++    [cmdbuf release];
+     return busy;
+ }
+ 
+-struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx, bool immediate,
+-                                   void (^block)(id<MTLBlitCommandEncoder> enc))
++void mtl_schedule_cb_locked(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf,
++                            void (*cb)(void *priv), void *priv)
++{
++    if (!cb)
++        return;
++
++    pl_mutex_lock(&ctx->cb_state_lock);
++    ctx->cb_inflight++;
++    pl_mutex_unlock(&ctx->cb_state_lock);
++
++    [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> buf) {
++        pl_mutex_lock(&ctx->cb_exec_lock);
++        cb(priv);
++        pl_mutex_unlock(&ctx->cb_exec_lock);
++
++        pl_mutex_lock(&ctx->cb_state_lock);
++        ctx->cb_inflight--;
++        if (!ctx->cb_inflight)
++            pl_cond_broadcast(&ctx->cb_drained);
++        pl_mutex_unlock(&ctx->cb_state_lock);
++    }];
++}
++
++void mtl_invoke_cb_sync(struct mtl_ctx *ctx, void (*cb)(void *priv), void *priv)
++{
++    if (!cb)
++        return;
++
++    pl_mutex_lock(&ctx->cb_exec_lock);
++    cb(priv);
++    pl_mutex_unlock(&ctx->cb_exec_lock);
++}
++
++void mtl_cb_drain(struct mtl_ctx *ctx)
++{
++    pl_mutex_lock(&ctx->cb_state_lock);
++    while (ctx->cb_inflight > 0)
++        pl_cond_wait(&ctx->cb_drained, &ctx->cb_state_lock);
++    pl_mutex_unlock(&ctx->cb_state_lock);
++}
++
++struct mtl_pending mtl_blit_submit_locked(struct mtl_ctx *ctx, bool immediate,
++                                          void (*cb)(void *priv), void *priv,
++                                          void (^block)(id<MTLBlitCommandEncoder> enc))
+ {
+     @autoreleasepool {
+         id<MTLCommandBuffer> cmdbuf;
+         if (immediate) {
+-            mtl_flush(ctx);
++            mtl_flush_locked(ctx);
+             cmdbuf = [ctx->queue commandBuffer];
+         } else {
+-            cmdbuf = mtl_cmd_begin(ctx);
++            cmdbuf = mtl_cmd_begin_locked(ctx);
+         }
+         id<MTLBlitCommandEncoder> enc = [cmdbuf blitCommandEncoder];
+         block(enc);
+         [enc endEncoding];
+-        return immediate ? mtl_commit(ctx, cmdbuf) : mtl_cmd_pending(ctx);
++        mtl_schedule_cb_locked(ctx, cmdbuf, cb, priv);
++        return immediate ? mtl_commit_locked(ctx, cmdbuf) : mtl_cmd_pending_locked(ctx);
+     }
+ }
+ 
+@@ -382,12 +474,15 @@
+ 
+ static void mtl_timer_destroy(pl_gpu gpu, pl_timer timer)
+ {
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    pl_mutex_lock(&ctx->lock);
+     for (int i = 0; i < timer->num_pending; i++)
+         mtl_pending_release(&timer->pending[i]);
++    pl_mutex_unlock(&ctx->lock);
+     pl_free(timer);
+ }
+ 
+-void mtl_timer_record(pl_timer timer, const struct mtl_pending *use)
++void mtl_timer_record_locked(pl_timer timer, const struct mtl_pending *use)
+ {
+     if (!timer)
+         return;
+@@ -401,12 +496,15 @@
+     }
+ 
+     timer->pending[timer->num_pending] = (struct mtl_pending) {0};
+-    mtl_mark_pending(&timer->pending[timer->num_pending], use);
++    mtl_mark_pending_locked(&timer->pending[timer->num_pending], use);
+     timer->num_pending++;
+ }
+ 
+ static uint64_t mtl_timer_query(pl_gpu gpu, pl_timer timer)
+ {
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    pl_mutex_lock(&ctx->lock);
++
+     // Harvest all completed submissions, in order
+     int done = 0;
+     while (done < timer->num_pending) {
+@@ -432,13 +530,16 @@
+         timer->num_pending -= done;
+     }
+ 
+-    if (!timer->num_results)
++    if (!timer->num_results) {
++        pl_mutex_unlock(&ctx->lock);
+         return 0;
++    }
+ 
+     const uint64_t result = timer->results[0];
+     timer->num_results--;
+     memmove(&timer->results[0], &timer->results[1],
+             timer->num_results * sizeof(timer->results[0]));
++    pl_mutex_unlock(&ctx->lock);
+     return result;
+ }
+ 
+@@ -453,6 +554,7 @@
+     struct pl_gpu_mtl *p = PL_PRIV(gpu);
+     mtl_flush(p->ctx);
+     mtl_pending_wait(p->ctx, &p->ctx->last_committed);
++    mtl_cb_drain(p->ctx);
+ }
+ 
+ static const struct pl_gpu_fns pl_fns_mtl = {
+--- a/src/metal/gpu_buf.m
++++ b/src/metal/gpu_buf.m
+@@ -61,9 +61,10 @@
+ 
+ void mtl_buf_destroy(pl_gpu gpu, pl_buf buf)
+ {
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
+     struct pl_buf_mtl *p = PL_PRIV(buf);
+     // In-flight command buffers keep the MTLBuffer itself alive
+-    mtl_pending_release(&p->pending);
++    mtl_pending_clear(ctx, &p->pending);
+     [p->buf release];
+     pl_free((void *) buf);
+ }
+@@ -94,7 +95,9 @@
+     struct pl_buf_mtl *dstp = PL_PRIV(dst);
+     struct pl_buf_mtl *srcp = PL_PRIV(src);
+ 
+-    struct mtl_pending use = mtl_blit_submit(ctx, false, ^(id<MTLBlitCommandEncoder> enc) {
++    pl_mutex_lock(&ctx->lock);
++    struct mtl_pending use = mtl_blit_submit_locked(ctx, false, NULL, NULL,
++        ^(id<MTLBlitCommandEncoder> enc) {
+         [enc copyFromBuffer:srcp->buf
+                sourceOffset:src_offset
+                    toBuffer:dstp->buf
+@@ -102,8 +105,9 @@
+                        size:size];
+     });
+ 
+-    mtl_mark_pending(&srcp->pending, &use);
+-    mtl_mark_pending(&dstp->pending, &use);
++    mtl_mark_pending_locked(&srcp->pending, &use);
++    mtl_mark_pending_locked(&dstp->pending, &use);
++    pl_mutex_unlock(&ctx->lock);
+     mtl_pending_release(&use);
+ }
+ 
+--- a/src/metal/gpu_tex.m
++++ b/src/metal/gpu_tex.m
+@@ -174,9 +174,10 @@
+ 
+ void mtl_tex_destroy(pl_gpu gpu, pl_tex tex)
+ {
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
+     struct pl_tex_mtl *p = PL_PRIV(tex);
+     // In-flight command buffers keep the MTLTexture itself alive
+-    mtl_pending_release(&p->pending);
++    mtl_pending_clear(ctx, &p->pending);
+     [p->tex release];
+     pl_free((void *) tex);
+ }
+@@ -272,7 +273,8 @@
+     }
+ 
+     @autoreleasepool {
+-        id<MTLCommandBuffer> cmdbuf = mtl_cmd_begin(ctx);
++        pl_mutex_lock(&ctx->lock);
++        id<MTLCommandBuffer> cmdbuf = mtl_cmd_begin_locked(ctx);
+         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+         rpd.colorAttachments[0].texture = p->tex;
+         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+@@ -290,8 +292,9 @@
+         }
+ #endif
+ 
+-        struct mtl_pending use = mtl_cmd_pending(ctx);
+-        mtl_mark_pending(&p->pending, &use);
++        struct mtl_pending use = mtl_cmd_pending_locked(ctx);
++        mtl_mark_pending_locked(&p->pending, &use);
++        pl_mutex_unlock(&ctx->lock);
+         mtl_pending_release(&use);
+     }
+ }
+@@ -312,7 +315,9 @@
+     if (srcp->tex.pixelFormat == dstp->tex.pixelFormat &&
+         sw == dw && sh == dh && sd == dd && sw > 0 && sh >= 0 && sd >= 0)
+     {
+-        struct mtl_pending use = mtl_blit_submit(ctx, false, ^(id<MTLBlitCommandEncoder> enc) {
++        pl_mutex_lock(&ctx->lock);
++        struct mtl_pending use = mtl_blit_submit_locked(ctx, false, NULL, NULL,
++            ^(id<MTLBlitCommandEncoder> enc) {
+             [enc copyFromTexture:srcp->tex
+                      sourceSlice:0
+                      sourceLevel:0
+@@ -327,8 +332,9 @@
+                 [enc synchronizeResource:dstp->tex];
+ #endif
+         });
+-        mtl_mark_pending(&srcp->pending, &use);
+-        mtl_mark_pending(&dstp->pending, &use);
++        mtl_mark_pending_locked(&srcp->pending, &use);
++        mtl_mark_pending_locked(&dstp->pending, &use);
++        pl_mutex_unlock(&ctx->lock);
+         mtl_pending_release(&use);
+         return;
+     }
+@@ -355,7 +361,9 @@
+         if (params->row_pitch % fmt->texel_size == 0 &&
+             params->buf_offset % fmt->texel_size == 0)
+         {
+-            struct mtl_pending use = mtl_blit_submit(ctx, params->timer != NULL,
++            pl_mutex_lock(&ctx->lock);
++            struct mtl_pending use = mtl_blit_submit_locked(ctx, params->timer != NULL,
++                params->callback, params->priv,
+                 ^(id<MTLBlitCommandEncoder> enc) {
+                 [enc copyFromBuffer:bufp->buf
+                        sourceOffset:params->buf_offset
+@@ -372,9 +380,10 @@
+                     [enc synchronizeResource:p->tex];
+ #endif
+             });
+-            mtl_mark_pending(&bufp->pending, &use);
+-            mtl_mark_pending(&p->pending, &use);
+-            mtl_timer_record(params->timer, &use);
++            mtl_mark_pending_locked(&bufp->pending, &use);
++            mtl_mark_pending_locked(&p->pending, &use);
++            mtl_timer_record_locked(params->timer, &use);
++            pl_mutex_unlock(&ctx->lock);
+             mtl_pending_release(&use);
+             return true;
+         }
+@@ -392,9 +401,66 @@
+                     withBytes:src
+                   bytesPerRow:row_pitch
+                 bytesPerImage:depth_pitch];
++        mtl_invoke_cb_sync(ctx, params->callback, params->priv);
+         return true;
+     }
+ 
++    // Avoid CPU-GPU pipeline stalls when the target texture is still in flight
++    // (or when an async callback or GPU timer was requested) by staging through
++    // a shared MTLBuffer and copying on the blit encoder.
++    if (params->row_pitch % fmt->texel_size == 0) {
++        pl_mutex_lock(&ctx->lock);
++        const bool busy = mtl_pending_busy_locked(ctx, &p->pending);
++        pl_mutex_unlock(&ctx->lock);
++
++        if (busy || params->callback || params->timer) {
++            const size_t total_bytes = pl_tex_transfer_size(params);
++            id<MTLBuffer> staging = [ctx->dev newBufferWithBytes:params->ptr
++                                                          length:PL_MAX(total_bytes, 1)
++                                                         options:MTLResourceStorageModeShared];
++            if (staging) {
++                @autoreleasepool {
++                    pl_mutex_lock(&ctx->lock);
++                    const bool immediate = params->timer != NULL;
++                    id<MTLCommandBuffer> cmdbuf;
++                    if (immediate) {
++                        mtl_flush_locked(ctx);
++                        cmdbuf = [ctx->queue commandBuffer];
++                    } else {
++                        cmdbuf = mtl_cmd_begin_locked(ctx);
++                    }
++                    id<MTLBlitCommandEncoder> enc = [cmdbuf blitCommandEncoder];
++                    [enc copyFromBuffer:staging
++                           sourceOffset:0
++                      sourceBytesPerRow:params->row_pitch
++                    sourceBytesPerImage:params->depth_pitch
++                             sourceSize:region.size
++                              toTexture:p->tex
++                       destinationSlice:0
++                       destinationLevel:0
++                      destinationOrigin:region.origin];
++#if TARGET_OS_OSX
++                    if (p->tex.storageMode == MTLStorageModeManaged)
++                        [enc synchronizeResource:p->tex];
++#endif
++                    [enc endEncoding];
++                    [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++                        [staging release];
++                    }];
++                    mtl_schedule_cb_locked(ctx, cmdbuf, params->callback, params->priv);
++                    struct mtl_pending use = immediate
++                        ? mtl_commit_locked(ctx, cmdbuf)
++                        : mtl_cmd_pending_locked(ctx);
++                    mtl_mark_pending_locked(&p->pending, &use);
++                    mtl_timer_record_locked(params->timer, &use);
++                    pl_mutex_unlock(&ctx->lock);
++                    mtl_pending_release(&use);
++                }
++                return true;
++            }
++        }
++    }
++
+     mtl_pending_wait(ctx, &p->pending);
+     [p->tex replaceRegion:region
+               mipmapLevel:0
+@@ -402,6 +468,7 @@
+                 withBytes:params->ptr
+               bytesPerRow:row_pitch
+             bytesPerImage:depth_pitch];
++    mtl_invoke_cb_sync(ctx, params->callback, params->priv);
+     return true;
+ }
+ 
+@@ -422,7 +489,9 @@
+         if (params->row_pitch % fmt->texel_size == 0 &&
+             params->buf_offset % fmt->texel_size == 0)
+         {
+-            struct mtl_pending use = mtl_blit_submit(ctx, params->timer != NULL,
++            pl_mutex_lock(&ctx->lock);
++            struct mtl_pending use = mtl_blit_submit_locked(ctx, params->timer != NULL,
++                params->callback, params->priv,
+                 ^(id<MTLBlitCommandEncoder> enc) {
+                 [enc copyFromTexture:p->tex
+                          sourceSlice:0
+@@ -434,9 +503,10 @@
+               destinationBytesPerRow:params->row_pitch
+             destinationBytesPerImage:params->depth_pitch];
+             });
+-            mtl_mark_pending(&p->pending, &use);
+-            mtl_mark_pending(&bufp->pending, &use);
+-            mtl_timer_record(params->timer, &use);
++            mtl_mark_pending_locked(&p->pending, &use);
++            mtl_mark_pending_locked(&bufp->pending, &use);
++            mtl_timer_record_locked(params->timer, &use);
++            pl_mutex_unlock(&ctx->lock);
+             mtl_pending_release(&use);
+             return true;
+         }
+@@ -454,6 +524,7 @@
+               fromRegion:region
+              mipmapLevel:0
+                    slice:0];
++        mtl_invoke_cb_sync(ctx, params->callback, params->priv);
+         return true;
+     }
+ 
+@@ -464,5 +535,6 @@
+           fromRegion:region
+          mipmapLevel:0
+                slice:0];
++    mtl_invoke_cb_sync(ctx, params->callback, params->priv);
+     return true;
+ }
+--- a/src/metal/gpu_pass.m
++++ b/src/metal/gpu_pass.m
+@@ -499,13 +499,14 @@
+     struct pl_pass_mtl *p = PL_PRIV(pass);
+ 
+     @autoreleasepool {
++        pl_mutex_lock(&ctx->lock);
+         const bool timed = params->timer != NULL;
+         id<MTLCommandBuffer> cmdbuf;
+         if (timed) {
+-            mtl_flush(ctx);
++            mtl_flush_locked(ctx);
+             cmdbuf = [ctx->queue commandBuffer];
+         } else {
+-            cmdbuf = mtl_cmd_begin(ctx);
++            cmdbuf = mtl_cmd_begin_locked(ctx);
+         }
+         id<MTLBuffer> vbuf_tmp = nil, ibuf_tmp = nil;
+ 
+@@ -654,8 +655,8 @@
+             }];
+         }
+ 
+-        struct mtl_pending use = timed ? mtl_commit(ctx, cmdbuf) : mtl_cmd_pending(ctx);
+-        mtl_timer_record(params->timer, &use);
++        struct mtl_pending use = timed ? mtl_commit_locked(ctx, cmdbuf) : mtl_cmd_pending_locked(ctx);
++        mtl_timer_record_locked(params->timer, &use);
+ 
+         // Track the last GPU use of everything this pass touches, so CPU
+         // accesses and polls can synchronize against it
+@@ -666,13 +667,13 @@
+             case PL_DESC_SAMPLED_TEX:
+             case PL_DESC_STORAGE_IMG: {
+                 struct pl_tex_mtl *texp = PL_PRIV((pl_tex) db->object);
+-                mtl_mark_pending(&texp->pending, &use);
++                mtl_mark_pending_locked(&texp->pending, &use);
+                 break;
+             }
+             case PL_DESC_BUF_UNIFORM:
+             case PL_DESC_BUF_STORAGE: {
+                 struct pl_buf_mtl *bufp = PL_PRIV((pl_buf) db->object);
+-                mtl_mark_pending(&bufp->pending, &use);
++                mtl_mark_pending_locked(&bufp->pending, &use);
+                 break;
+             }
+             default:
+@@ -682,18 +683,19 @@
+ 
+         if (pass->params.type == PL_PASS_RASTER) {
+             struct pl_tex_mtl *targetp = PL_PRIV(params->target);
+-            mtl_mark_pending(&targetp->pending, &use);
++            mtl_mark_pending_locked(&targetp->pending, &use);
+ 
+             if (params->vertex_buf) {
+                 struct pl_buf_mtl *bufp = PL_PRIV(params->vertex_buf);
+-                mtl_mark_pending(&bufp->pending, &use);
++                mtl_mark_pending_locked(&bufp->pending, &use);
+             }
+             if (params->index_buf) {
+                 struct pl_buf_mtl *bufp = PL_PRIV(params->index_buf);
+-                mtl_mark_pending(&bufp->pending, &use);
++                mtl_mark_pending_locked(&bufp->pending, &use);
+             }
+         }
+ 
++        pl_mutex_unlock(&ctx->lock);
+         mtl_pending_release(&use);
+     }
+ }
+--- a/src/metal/swapchain.m
++++ b/src/metal/swapchain.m
+@@ -644,7 +644,8 @@
+             cb_h = h;
+         }
+ 
+-        id<MTLCommandBuffer> cmdbuf = mtl_cmd_begin(ctx);
++        pl_mutex_lock(&ctx->lock);
++        id<MTLCommandBuffer> cmdbuf = mtl_cmd_begin_locked(ctx);
+         if (p->drawable)
+             [cmdbuf presentDrawable:p->drawable];
+ 
+@@ -669,7 +670,8 @@
+ 
+         [p->last_present release];
+         p->last_present = [cmdbuf retain];
+-        mtl_flush(ctx);
++        mtl_flush_locked(ctx);
++        pl_mutex_unlock(&ctx->lock);
+     }
+ 
+     if (p->fbo_borrowed) {

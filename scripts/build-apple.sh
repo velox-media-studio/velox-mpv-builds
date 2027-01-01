@@ -194,10 +194,13 @@ if [ "$SLICE_OS" = "macos" ]; then
     "-DCMAKE_OSX_SYSROOT=${SDKROOT}"
   )
 else
+  # Default to apple-a11 for IOS_MIN_VERSION compatibility; personal builds
+  # targeting newer iPhones can override via VELOX_IOS_MCPU (e.g. apple-a17 / apple-a18).
+  IOS_MCPU="${VELOX_IOS_MCPU:-apple-a11}"
   # Disable the mpv subprocess backend (fork/exec) on iOS. The macro is only
   # consumed by mpv's cc.has_function('fork') probe and subprocess-posix.c is
   # not compiled when the probe fails.
-  DEP_CFLAGS="-mcpu=apple-a11 -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections"
+  DEP_CFLAGS="-mcpu=${IOS_MCPU} -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections"
   DEP_LDFLAGS="-flto=thin -lc++"
   DEP_CMAKE_ARGS=(
     "-DCMAKE_SYSTEM_NAME=iOS"
@@ -238,11 +241,12 @@ DEP_PLACEBO_METAL="enabled"
 . "${REPO_ROOT}/scripts/lib/frames.sh"
 
 apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
-  mpv-metal-context.patch mpv-no-fstatfs-on-ios.patch
+  mpv-metal-context.patch mpv-vt-metal-device.patch mpv-no-fstatfs-on-ios.patch
 DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
 apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch
+apply_source_patches ffmpeg "${CONFIG_DIR}/patches"/ffmpeg-*.patch
 
 _version_ge() {
   awk -v a="$1" -v b="$2" 'BEGIN {
@@ -281,7 +285,7 @@ _write_meson_arg_list() {
 _generate_ios_meson_cross_file() {
   local cross="${SLICE_BUILD_DIR}/meson-cross.ini"
   local -a args
-  args=(-mcpu=apple-a11 -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
+  args=("-mcpu=${IOS_MCPU}" -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
   local flag
   for flag in $(_dep_prefix_map_flags); do
     [ -n "$flag" ] || continue

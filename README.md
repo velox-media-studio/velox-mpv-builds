@@ -67,14 +67,23 @@ Tools the script checks for: `awk cp df find grep head lipo ln mkdir nm otool se
 CI does not build the Apple libraries; see [Releasing](#releasing).
 
 Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
-`IOS_MIN_VERSION`).
+`IOS_MIN_VERSION`). iOS builds default to `-mcpu=apple-a11` for iOS 16
+compatibility; set `VELOX_IOS_MCPU` (for example `apple-a17` or `apple-a18`) to
+tune a local device build for newer Apple Silicon iPhones.
 
 The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
 `mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
 Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
 `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
-`mpv-metal-context.patch` and `mpv-no-fstatfs-on-ios.patch` (Apple only).
+`mpv-metal-context.patch`, `mpv-vt-metal-device.patch` and
+`mpv-no-fstatfs-on-ios.patch` (Apple only).
+
+The FFmpeg Apple build also applies:
+
+- `ffmpeg-01-videotoolbox-async-metal.patch`: asynchronous pipelined
+  VideoToolbox submission, Metal-compatible IOSurface allocation, and RealTime /
+  non-throttled session properties.
 
 The libplacebo patches are applied in the order of their numbers, to the Apple
 build only:
@@ -88,6 +97,23 @@ build only:
 - `libplacebo-06-metal-failed-commands-are-not-busy.patch`
 - `libplacebo-07-metal-format-signatures.patch`: pipelines built for one pixel
   format are not reused for another.
+- `libplacebo-08-metal-private-textures.patch`
+- `libplacebo-09-metal-batch-commands.patch`
+- `libplacebo-10-metal-shader-cache.patch`
+- `libplacebo-11-metal-simd-gather-msl24.patch`: MSL 2.4, SIMD-group reductions
+  (`subgroup_size = 32` on Apple6+/Mac2 devices; off in the iOS Simulator),
+  4-texel `textureGatherOffset`, `max_mapped_vram`, and private device-only
+  buffers.
+- `libplacebo-12-metal-threadsafe-async-callbacks.patch`: thread-safe Metal
+  context (`limits.thread_safe` for `vd-lavc-dr`), serialized async transfer
+  callbacks (`limits.callbacks`), and non-stalling staged uploads for busy
+  textures.
+
+These throughput patches (`ffmpeg-01`, `mpv-vt-metal-device`,
+`libplacebo-11`, `libplacebo-12`) apply to every Apple target and do not change
+rendered output: decoded pixel formats, bit depth, color/HDR handling, scalers
+and mpv defaults are untouched. They only change how work is scheduled,
+submitted and stored.
 
 Apple builds have two renderers that draw into a `CAMetalLayer` passed as
 `--wid`:

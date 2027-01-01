@@ -1,0 +1,97 @@
+What: Query libplacebo's active Metal device directly via pl_mtl_get() when creating CVMetalTextureCache in hwdec_vt_pl.m (instead of falling through to MTLCreateSystemDefaultDevice on gpu-context=metal), and flush CVMetalTextureCache on mapper_uninit.
+Base: mpv 0.42.0 (b0841e8c4d156b8403dc1876c4cbd9011eb583f3), apply after mpv-metal-context.patch.
+License: LGPL-2.1-or-later (same as mpv)
+Upstream: none, written for this repository
+
+--- a/video/out/hwdec/hwdec_vt_pl.m
++++ b/video/out/hwdec/hwdec_vt_pl.m
+@@ -34,6 +34,10 @@
+ #include "video/out/placebo/ra_pl.h"
+ #include "video/mp_image_pool.h"
+ 
++#if HAVE_METAL
++#include <libplacebo/metal.h>
++#endif
++
+ #if HAVE_VULKAN
+ #include "video/out/vulkan/common.h"
+ #endif
+@@ -84,28 +88,40 @@
+ 
+     id<MTLDevice> mtl_device = nil;
+ 
+-#ifdef VK_EXT_METAL_OBJECTS_SPEC_VERSION
+-    pl_gpu gpu = ra_pl_get(mapper->ra);
+-    if (gpu) {
+-        pl_vulkan vulkan = pl_vulkan_get(gpu);
+-        if (vulkan && vulkan->device && vulkan->instance && vulkan->get_proc_addr) {
+-            PFN_vkExportMetalObjectsEXT pExportMetalObjects = (PFN_vkExportMetalObjectsEXT)vulkan->get_proc_addr(vulkan->instance, "vkExportMetalObjectsEXT");
+-            if (pExportMetalObjects) {
+-                VkExportMetalDeviceInfoEXT device_info = {
+-                    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT,
+-                    .pNext = NULL,
+-                    .mtlDevice = nil,
+-                };
+-
+-                VkExportMetalObjectsInfoEXT objects_info = {
+-                    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,
+-                    .pNext = &device_info,
+-                };
+-
+-                pExportMetalObjects(vulkan->device, &objects_info);
++#if HAVE_METAL
++    pl_gpu mtl_gpu = ra_pl_get(mapper->ra);
++    if (mtl_gpu) {
++        pl_mtl mtl = pl_mtl_get(mtl_gpu);
++        if (mtl && mtl->device) {
++            mtl_device = [mtl->device retain];
++        }
++    }
++#endif
+ 
+-                mtl_device = device_info.mtlDevice;
+-                [mtl_device retain];
++#ifdef VK_EXT_METAL_OBJECTS_SPEC_VERSION
++    if (!mtl_device) {
++        pl_gpu gpu = ra_pl_get(mapper->ra);
++        if (gpu) {
++            pl_vulkan vulkan = pl_vulkan_get(gpu);
++            if (vulkan && vulkan->device && vulkan->instance && vulkan->get_proc_addr) {
++                PFN_vkExportMetalObjectsEXT pExportMetalObjects = (PFN_vkExportMetalObjectsEXT)vulkan->get_proc_addr(vulkan->instance, "vkExportMetalObjectsEXT");
++                if (pExportMetalObjects) {
++                    VkExportMetalDeviceInfoEXT device_info = {
++                        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT,
++                        .pNext = NULL,
++                        .mtlDevice = nil,
++                    };
++
++                    VkExportMetalObjectsInfoEXT objects_info = {
++                        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,
++                        .pNext = &device_info,
++                    };
++
++                    pExportMetalObjects(vulkan->device, &objects_info);
++
++                    mtl_device = device_info.mtlDevice;
++                    [mtl_device retain];
++                }
+             }
+         }
+     }
+@@ -125,7 +141,7 @@
+     [mtl_device release];
+ 
+     if (err != noErr) {
+-        MP_ERR(mapper, "Failure in CVOpenGLESTextureCacheCreate: %d\n", err);
++        MP_ERR(mapper, "Failure in CVMetalTextureCacheCreate: %d\n", err);
+         return -1;
+     }
+ 
+@@ -291,6 +307,7 @@
+ 
+     CVPixelBufferRelease(p->pbuf);
+     if (p->mtl_texture_cache) {
++        CVMetalTextureCacheFlush(p->mtl_texture_cache, 0);
+         CFRelease(p->mtl_texture_cache);
+         p->mtl_texture_cache = NULL;
+     }
