@@ -18,6 +18,7 @@ mpv is built from the upstream source below plus the patches in `config/patches/
 | xxhash | 0.8.4 | BSD-2-Clause | all | https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz |
 | glslang | 1.4.370.0 | BSD-3-Clause AND BSD-2-Clause AND MIT AND Apache-2.0 AND (GPL-3.0-or-later WITH Bison-exception-2.2) AND AML-glslang AND MIT-Khronos-old | all | https://github.com/KhronosGroup/glslang/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz |
 | moltenvk-all | 1.4.2 | Apache-2.0 | apple | https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-all.tar |
+| spirv-cross | 1.4.370.0 | MIT | apple | https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz |
 | vulkan-headers | 1.4.370.0 | Apache-2.0 | android | https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz |
 | fontconfig | 2.18.3 | HPND-sell-variant | android | https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.3/fontconfig-2.18.3.tar.xz |
 | expat | 2.11.0 | MIT | android | https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz |

@@ -1,0 +1,24 @@
+What: A command buffer that failed never signals its event, so buffers and textures using it stayed busy. iOS fails GPU work submitted from the background.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/gpu.m b/src/metal/gpu.m
+index 750eb4b..50366f6 100644
+--- a/src/metal/gpu.m
++++ b/src/metal/gpu.m
+@@ -226,9 +226,13 @@ bool mtl_pending_busy(struct mtl_ctx *ctx, const struct mtl_pending *p)
+ {
+     if (!p->cmdbuf)
+         return false;
++    // A command buffer that failed (for example, GPU work submitted while an
++    // iOS app is in the background) never signals its event value
++    if (p->cmdbuf.status >= MTLCommandBufferStatusCompleted)
++        return false;
+     if (ctx->event && p->value)
+         return ctx->event.signaledValue < p->value;
+-    return p->cmdbuf.status < MTLCommandBufferStatusCompleted;
++    return true;
+ }
+ 
+ void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot)

@@ -19,6 +19,8 @@
 # Optional inputs:
 #   DEP_PC_DIR              extra directory with platform-generated .pc files
 #   DEP_PLACEBO_OPENGL      enabled or disabled (default: disabled)
+#   DEP_PLACEBO_METAL       enabled or disabled (default: disabled); needs the
+#                           libplacebo Metal patch and build_spirv_cross
 #   DEP_LIBASS_ASM          enabled or disabled (default: enabled)
 #   DEP_MPV_LINK_ARGS       array of extra link arguments for libmpv
 #   DEP_MPV_EXTRA_KEY       extra string included in the mpv build cache key
@@ -538,6 +540,52 @@ build_glslang() {
   log_info "${name}: built in $((SECONDS - start))s"
 }
 
+# Static SPIRV-Cross, which libplacebo's Metal backend uses to make MSL.
+build_spirv_cross() {
+  local start=$SECONDS
+  local name="spirv-cross"
+  local src="${SRC_DIR}/${name}"
+  local build="${DEP_BUILD_ROOT}/${name}"
+  local log
+  log="$(_dep_log_path "$name")"
+  _dep_require_toolchain
+  _dep_export_env
+  local -a opts
+  opts=(-DCMAKE_BUILD_TYPE=Release
+        "-DCMAKE_INSTALL_PREFIX=${DEP_PREFIX}"
+        -DCMAKE_INSTALL_LIBDIR=lib
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+        -DSPIRV_CROSS_STATIC=ON
+        -DSPIRV_CROSS_SHARED=OFF
+        -DSPIRV_CROSS_CLI=OFF
+        -DSPIRV_CROSS_ENABLE_TESTS=OFF
+        -DSPIRV_CROSS_ENABLE_C_API=ON
+        -DSPIRV_CROSS_ENABLE_HLSL=OFF
+        -DSPIRV_CROSS_ENABLE_CPP=OFF
+        -DSPIRV_CROSS_ENABLE_REFLECT=OFF
+        -DSPIRV_CROSS_ENABLE_UTIL=OFF)
+  opts+=(${DEP_CMAKE_ARGS[@]+"${DEP_CMAKE_ARGS[@]}"})
+  local extra
+  extra="$(_dep_join_args "${opts[@]}")"
+  local key
+  key="$(_dep_key "$name" "$name" "$extra")"
+  if _dep_is_current "$name" "$key" \
+    "${DEP_PREFIX}/lib/libspirv-cross-msl.a" "${DEP_PREFIX}/lib/pkgconfig/spirv-cross-c.pc"; then
+    log_info "${name}: up to date ($((SECONDS - start))s)"
+    return 0
+  fi
+  log_info "${name}: building"
+  : > "$log"
+  _dep_reset_build_dir "$build"
+  _dep_run "$log" "$DEP_BUILD_ROOT" cmake -S "$src" -B "$build" "${opts[@]}" || return 1
+  local jobs
+  jobs="$(_dep_jobs)"
+  _dep_run "$log" "$DEP_BUILD_ROOT" cmake --build "$build" --parallel "$jobs" || return 1
+  _dep_run "$log" "$DEP_BUILD_ROOT" cmake --install "$build" || return 1
+  _dep_mark "$name" "$key"
+  log_info "${name}: built in $((SECONDS - start))s"
+}
+
 build_xxhash() {
   local start=$SECONDS
   local name="xxhash"
@@ -588,6 +636,10 @@ build_libplacebo() {
         -Dunwind=disabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
         "-Dopengl=${opengl}" -Dxxhash=enabled
         "-Dvulkan-sdk=${DEP_PREFIX}")
+  # The option only exists in a tree that has the Metal patch (Apple).
+  if [ "${DEP_PLACEBO_METAL:-disabled}" = "enabled" ]; then
+    opts+=(-Dmetal=enabled)
+  fi
   local extra
   extra="$(_dep_join_args "${opts[@]}")"
   local key

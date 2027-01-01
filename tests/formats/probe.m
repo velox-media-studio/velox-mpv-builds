@@ -169,10 +169,14 @@ static void check_video(const char *path, const char *check, char *info, size_t 
     layer.device = MTLCreateSystemDefaultDevice();
     layer.frame = CGRectMake(0, 0, WIDTH, HEIGHT);
     layer.drawableSize = CGSizeMake(WIDTH, HEIGHT);
+    const char *context = getenv("VELOX_GPU_CONTEXT");
+    if (!context || !*context)
+        context = "moltenvk";
     const char *const options[][2] = {
         {"config", "no"}, {"terminal", "no"}, {"idle", "yes"},
-        {"vo", gHeadless ? "null" : "gpu-next"}, {"gpu-api", "vulkan"},
-        {"gpu-context", "moltenvk"}, {"hwdec", gHeadless ? "no" : "videotoolbox"},
+        {"vo", gHeadless ? "null" : "gpu-next"},
+        {"gpu-api", strcmp(context, "metal") ? "vulkan" : "metal"},
+        {"gpu-context", context}, {"hwdec", gHeadless ? "no" : "videotoolbox"},
         /* Without the GPU mpv would need a filter that is not in the build. */
         {"video-rotate", gHeadless ? "no" : "0"}, {"ao", "null"}, {"pause", "yes"},
         {"osd-level", "0"}, {"hr-seek", "yes"}, {"keep-open", "yes"},
@@ -183,6 +187,12 @@ static void check_video(const char *path, const char *check, char *info, size_t 
     if (mpv_command(ctx, load) < 0)
         report("loadfile");
     wait_event(ctx, MPV_EVENT_PLAYBACK_RESTART, "open");
+    if (!gHeadless) {
+        char *used = mpv_get_property_string(ctx, "current-gpu-context");
+        if (!used || strcmp(used, context))
+            report("not drawn by the requested gpu-context");
+        mpv_free(used);
+    }
     double duration = number(ctx, "duration");
     static char reason[200];
     if (fabs(duration - SECONDS) > 0.5) {

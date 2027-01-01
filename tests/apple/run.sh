@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build and run the Apple moltenvk CAMetalLayer render test.
+# Build and run the Apple CAMetalLayer render test, with both renderers
+# (gpu-context=moltenvk and metal) and both video outputs (gpu, gpu-next).
 # Compatible with macOS bash 3.2.
 
 set -euo pipefail
@@ -53,15 +54,24 @@ SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
   -framework Foundation -framework QuartzCore -framework Metal -lz \
   -Wl,-rpath,"$FRAMEWORK_DIR" -o "$BIN"
 
-status=0
-"$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png" || status=$?
-if [ "$status" -eq 77 ]; then
-  echo "render test skipped (exit 77)" >&2
-  exit 0
-fi
-if [ "$status" -ne 0 ] && [ "$LLDB_ON_FAIL" -eq 1 ]; then
-  echo "render test failed (exit ${status}); rerunning under lldb for a backtrace" >&2
-  lldb -b -o run -k "thread backtrace all" -k quit -- \
-    "$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png" || true
-fi
-exit "$status"
+for context in moltenvk metal; do
+  for vo in gpu gpu-next; do
+    status=0
+    VELOX_GPU_CONTEXT="$context" VELOX_VO="$vo" \
+      "$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png" || status=$?
+    if [ "$status" -eq 77 ]; then
+      echo "render test skipped (exit 77)" >&2
+      exit 0
+    fi
+    if [ "$status" -ne 0 ]; then
+      echo "render test failed with gpu-context=${context} vo=${vo}" >&2
+      if [ "$LLDB_ON_FAIL" -eq 1 ]; then
+        echo "rerunning under lldb for a backtrace" >&2
+        VELOX_GPU_CONTEXT="$context" VELOX_VO="$vo" \
+          lldb -b -o run -k "thread backtrace all" -k quit -- \
+          "$BIN" "${ASSETS}/quadrants.png" "${ASSETS}/portrait.png" || true
+      fi
+      exit "$status"
+    fi
+  done
+done

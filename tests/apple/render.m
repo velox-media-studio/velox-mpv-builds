@@ -216,6 +216,13 @@ static void __attribute__((unused)) take_shot_mpv(mpv_handle *ctx, struct shot *
     return;
 }
 
+// VELOX_GPU_CONTEXT picks the renderer (moltenvk or metal), VELOX_VO the VO.
+static const char *env_or(const char *name, const char *fallback)
+{
+    const char *value = getenv(name);
+    return value && *value ? value : fallback;
+}
+
 #if TARGET_OS_IPHONE
 static id<MTLDevice> gShotDevice = nil;
 #endif
@@ -223,7 +230,10 @@ static id<MTLDevice> gShotDevice = nil;
 static void take_shot(mpv_handle *ctx, struct shot *out)
 {
 #if TARGET_OS_IPHONE
-    (void)ctx;
+    if (!strcmp(env_or("VELOX_GPU_CONTEXT", "moltenvk"), "metal")) {
+        take_shot_mpv(ctx, out);
+        return;
+    }
     double deadline = wall_time() + 5.0;
     while (wall_time() < deadline) {
         struct vlx_capture_shot captured;
@@ -422,6 +432,16 @@ static void wait_for_shot_pattern(mpv_handle *ctx, const char *label,
     exit(1);
 }
 
+static void expect_prop(mpv_handle *ctx, const char *name, const char *want)
+{
+    char *got = mpv_get_property_string(ctx, name);
+    if (!got || strcmp(got, want)) {
+        fprintf(stderr, "FAIL: %s is %s, not %s\n", name, got ? got : "unset", want);
+        exit(1);
+    }
+    mpv_free(got);
+}
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
@@ -478,9 +498,11 @@ int main(int argc, char **argv)
         set_option_string(ctx, "config", "no");
         set_option_string(ctx, "terminal", "no");
         set_option_string(ctx, "idle", "yes");
-        set_option_string(ctx, "vo", "gpu");
-        set_option_string(ctx, "gpu-api", "vulkan");
-        set_option_string(ctx, "gpu-context", "moltenvk");
+        const char *context = env_or("VELOX_GPU_CONTEXT", "moltenvk");
+        const char *vo = env_or("VELOX_VO", "gpu");
+        set_option_string(ctx, "vo", vo);
+        set_option_string(ctx, "gpu-api", strcmp(context, "metal") ? "vulkan" : "metal");
+        set_option_string(ctx, "gpu-context", context);
         set_option_string(ctx, "ao", "null");
         set_option_string(ctx, "hwdec", "no");
         set_option_string(ctx, "keepaspect", "yes");
@@ -498,6 +520,8 @@ int main(int argc, char **argv)
 
         load_file(ctx, argv[1]);
         wait_osd_size(ctx, 1280, 720, 8.0, "initial 640x360 @2x");
+        expect_prop(ctx, "current-vo", vo);
+        expect_prop(ctx, "current-gpu-context", context);
         wait_for_shot_pattern(ctx, "initial four-color image", check_quadrants,
                               shot_quadrants);
 
@@ -509,7 +533,7 @@ int main(int argc, char **argv)
                               shot_portrait);
 
         mpv_terminate_destroy(ctx);
-        printf("render: all checks passed\n");
+        printf("render: all checks passed (%s, vo=%s)\n", context, vo);
     }
     return 0;
 }

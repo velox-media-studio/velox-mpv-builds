@@ -1,0 +1,3314 @@
+libplacebo native Metal backend (LGPL-2.1-or-later).
+Base: haasn/libplacebo 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
+Source: github.com/quventv/libplacebo, branch quven/metal-backend,
+commit d2f9dbebae67c001eb4dedc2a152f61af9d4b958 (authors: Quven Technologies S.R.L.
+and the libplacebo contributors). Only the Metal backend, its tests and its
+meson wiring are taken; the other changes on that branch are left out.
+
+diff --git a/meson_options.txt b/meson_options.txt
+index 95a96c73..868cf837 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -20,6 +20,9 @@ option('gl-proc-addr', type: 'feature', value: 'auto',
+ option('d3d11', type: 'feature', value: 'auto',
+        description: 'Direct3D 11 based renderer')
+ 
++option('metal', type: 'feature', value: 'auto',
++       description: 'Metal based renderer (macOS/iOS)')
++
+ option('glslang', type: 'feature', value: 'auto',
+        description: 'glslang SPIR-V compiler')
+ 
+diff --git a/src/include/libplacebo/metal.h b/src/include/libplacebo/metal.h
+new file mode 100644
+index 00000000..b31f93c1
+--- /dev/null
++++ b/src/include/libplacebo/metal.h
+@@ -0,0 +1,134 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef LIBPLACEBO_METAL_H_
++#define LIBPLACEBO_METAL_H_
++
++#include <libplacebo/gpu.h>
++#include <libplacebo/swapchain.h>
++
++PL_API_BEGIN
++
++// Opaque Metal object handles. When this header is consumed from Objective-C
++// these are the real typed objects; from plain C/C++ they degrade to void
++// pointers that can be bridged from `id<MTLDevice>` etc. by the caller.
++#ifdef __OBJC__
++@protocol MTLDevice;
++@protocol MTLTexture;
++@class CAMetalLayer;
++typedef id<MTLDevice> pl_mtl_device;
++typedef id<MTLTexture> pl_mtl_tex;
++typedef CAMetalLayer *pl_mtl_layer;
++#else
++typedef void *pl_mtl_device;
++typedef void *pl_mtl_tex;
++typedef void *pl_mtl_layer;
++#endif
++
++// Structure representing the actual Metal device and associated GPU instance
++typedef const struct pl_mtl_t {
++    pl_gpu gpu;
++
++    // The Metal device in use. Retained by libplacebo for the lifetime of
++    // this object. The user is free to use it for their own purposes.
++    pl_mtl_device device;
++} *pl_mtl;
++
++struct pl_mtl_params {
++    // The Metal device to use. Optional, if NULL then libplacebo will use the
++    // system default device (`MTLCreateSystemDefaultDevice`). If set,
++    // libplacebo takes its own reference to the device.
++    pl_mtl_device device;
++};
++
++// Default/recommended parameters. Should generally be safe and efficient.
++#define PL_MTL_DEFAULTS \
++    .device = NULL,
++
++#define pl_mtl_params(...) (&(struct pl_mtl_params) { PL_MTL_DEFAULTS __VA_ARGS__ })
++PL_API extern const struct pl_mtl_params pl_mtl_default_params;
++
++// Creates a new Metal device based on the given parameters, or wraps an
++// existing device, and initializes a new GPU instance. If params is left as
++// NULL, it defaults to &pl_mtl_default_params. Returns NULL on failure.
++PL_API pl_mtl pl_mtl_create(pl_log log, const struct pl_mtl_params *params);
++
++// Release the Metal device.
++//
++// Note that all libplacebo objects allocated from this pl_mtl object (e.g.
++// via `mtl->gpu`) *must* be explicitly destroyed by the user before calling
++// this.
++PL_API void pl_mtl_destroy(pl_mtl *mtl);
++
++// For a `pl_gpu` backed by `pl_mtl`, this function can be used to retrieve
++// the underlying `pl_mtl`. Returns NULL for any other type of `gpu`.
++PL_API pl_mtl pl_mtl_get(pl_gpu gpu);
++
++// Frame-mirror callback: invoked after each presented frame with a copy of the frame in a
++// swapchain-owned IOSurface (a void* IOSurfaceRef, retained for the duration of the call),
++// its pixel dimensions, and the color space it was rendered in (valid for the duration of
++// the call). The surface's pixel format follows the swapchain's (kCVPixelFormatType_32BGRA
++// for SDR, kCVPixelFormatType_ARGB2101010LEPacked for HDR). Fired on a GPU-completion
++// thread; the host must hop to its own queue. `priv` is `frame_callback_priv`.
++// `pl_swapchain_destroy` blocks until in-flight invocations return and guarantees the
++// callback is never invoked afterwards.
++typedef void (*pl_mtl_frame_cb)(void *priv, void *iosurface, int width, int height,
++                                const struct pl_color_space *color_space);
++
++struct pl_mtl_swapchain_params {
++    // The CAMetalLayer to present to. Required. libplacebo takes a reference
++    // to the layer and configures its device and pixel format.
++    pl_mtl_layer layer;
++
++    // Optional. When set, each presented frame is mirrored to this callback
++    // (see pl_mtl_frame_cb). NULL disables mirroring with zero overhead.
++    pl_mtl_frame_cb frame_callback;
++    void *frame_callback_priv;
++};
++
++#define pl_mtl_swapchain_params(...) (&(struct pl_mtl_swapchain_params) { __VA_ARGS__ })
++
++// Creates a new Metal swapchain presenting to the given CAMetalLayer.
++// Returns NULL on failure.
++PL_API pl_swapchain pl_mtl_create_swapchain(pl_mtl mtl,
++    const struct pl_mtl_swapchain_params *params);
++
++// Sets (or clears, with w or h == 0) the crop applied to mirrored frames, in surface pixels.
++// When set, the frame callback receives a copy of the crop region (GPU blit, in the
++// swapchain's format) instead of the full surface — e.g. the video rect inside a letterboxed
++// surface. Thread-safe; no-op on non-Metal swapchains. Full frame by default.
++PL_API void pl_mtl_swapchain_set_frame_mirror_crop(pl_swapchain sw, int x, int y, int w, int h);
++
++struct pl_mtl_wrap_params {
++    // The MTLTexture to wrap. Must have been created by the same device used
++    // by `gpu`, with a pixel format corresponding to one of the GPU's `pl_fmt`
++    // formats, and must be a plain 1D/2D/3D texture (not mipmapped,
++    // multisampled or an array).
++    pl_mtl_tex tex;
++};
++
++#define pl_mtl_wrap_params(...) (&(struct pl_mtl_wrap_params) { __VA_ARGS__ })
++
++// Wraps an external texture into a pl_tex abstraction. `pl_mtl_wrap` takes a
++// reference to the texture, which is released when `pl_tex_destroy` is called.
++// The resulting capabilities are inferred from the texture's usage flags and
++// storage mode. Returns NULL on failure.
++PL_API pl_tex pl_mtl_wrap(pl_gpu gpu, const struct pl_mtl_wrap_params *params);
++
++PL_API_END
++
++#endif // LIBPLACEBO_METAL_H_
+diff --git a/src/meson.build b/src/meson.build
+index 7357427a..58279794 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -65,6 +65,7 @@ headers = [
+   'gamut_mapping.h',
+   'gpu.h',
+   'log.h',
++  'metal.h',
+   'opengl.h',
+   'options.h',
+   'renderer.h',
+@@ -161,6 +162,7 @@ components = configuration_data()
+ ### Optional dependencies / components
+ subdir('glsl')
+ subdir('d3d11')
++subdir('metal')
+ subdir('opengl')
+ subdir('vulkan')
+ 
+@@ -172,18 +174,19 @@ if lcms.found()
+ endif
+ 
+ # Check to see if libplacebo built this way is sane
+-if not (components.get('vulkan') or components.get('opengl') or components.get('d3d11'))
++if not (components.get('vulkan') or components.get('opengl') or
++        components.get('d3d11') or components.get('metal'))
+   warning('Building without any graphics API. libplacebo built this way still ' +
+           'has some limited use (e.g. generating GLSL shaders), but most of ' +
+           'its functionality will be missing or impaired!')
+ endif
+ 
+ has_spirv = components.get('shaderc') or components.get('glslang')
+-needs_spirv = components.get('vulkan') or components.get('d3d11')
++needs_spirv = components.get('vulkan') or components.get('d3d11') or components.get('metal')
+ if needs_spirv and not has_spirv
+   warning('Building without any GLSL compiler (shaderc, glslang), but with ' +
+-          'APIs required that require one (vulkan, d3d11). This build is very ' +
+-          'likely to be very limited in functionality!')
++          'APIs required that require one (vulkan, d3d11, metal). This build ' +
++          'is very likely to be very limited in functionality!')
+ endif
+ 
+ dovi = get_option('dovi')
+diff --git a/src/metal/common.h b/src/metal/common.h
+new file mode 100644
+index 00000000..bee3b759
+--- /dev/null
++++ b/src/metal/common.h
+@@ -0,0 +1,179 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include "../common.h"
++#include "../log.h"
++#include "../gpu.h"
++#include "../swapchain.h"
++#include "../glsl/spirv.h"
++
++#include <TargetConditionals.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
++
++#include <libplacebo/metal.h>
++
++// Fixed argument-table layout: descriptor bindings map 1:1 onto the matching
++// Metal buffer/texture/sampler indices, so the top slots stay reserved
++#define MTL_VBUF_INDEX  29 // vertex data ([[stage_in]] layout)
++#define MTL_PUSHC_INDEX 30 // push constants
++
++// Note: this backend is built without ARC. Ownership of Objective-C objects
++// is explicit: whatever is stored in these structs holds a retain reference,
++// released by the matching destroy function.
++
++// A (command buffer, shared event value) pair identifying one GPU submission
++struct mtl_pending {
++    id<MTLCommandBuffer> cmdbuf; // retained
++    uint64_t value;              // `mtl_ctx.event` value signaled on completion
++};
++
++struct mtl_ctx {
++    pl_log log;
++    struct pl_mtl_t *mtl;
++    id<MTLDevice> dev;
++    id<MTLCommandQueue> queue;
++
++    // Signaled by every committed command buffer with a monotonic counter,
++    // enabling bounded-timeout waits on individual submissions
++    id<MTLSharedEvent> event;
++    uint64_t event_value;
++
++    struct mtl_pending last_committed; // most recent commit on `queue`
++
++    // Recent submissions, swept for execution errors on every commit
++    // (command buffers that are never waited on would fail silently)
++    id<MTLCommandBuffer> recent[16];
++    int recent_idx;
++};
++
++struct pl_gpu_mtl {
++    struct pl_gpu_fns impl;
++    struct mtl_ctx *ctx;
++    pl_spirv spirv;
++    id<MTLSamplerState> samplers[PL_TEX_SAMPLE_MODE_COUNT][PL_TEX_ADDRESS_MODE_COUNT];
++};
++
++static inline struct mtl_ctx *mtl_ctx_of(pl_gpu gpu)
++{
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    return p->ctx;
++}
++
++struct pl_fmt_mtl {
++    MTLPixelFormat mtl_fmt;
++    MTLVertexFormat mtl_vfmt; // MTLVertexFormatInvalid if not vertex-capable
++};
++
++struct pl_buf_mtl {
++    id<MTLBuffer> buf;
++    struct mtl_pending pending; // last GPU use
++};
++
++struct pl_tex_mtl {
++    id<MTLTexture> tex;
++    struct mtl_pending pending; // last GPU use
++};
++
++struct pl_pass_mtl {
++    id<MTLRenderPipelineState> rps;  // raster passes
++    id<MTLComputePipelineState> cps; // compute passes
++    MTLPrimitiveType prim;
++    MTLSize group_size;
++
++    // Push constants staging: the cross-compiled MSL struct is padded to its
++    // natural alignment, and Metal validates the bound length against the
++    // padded size, so the bytes are staged into a zero-padded scratch
++    size_t pushc_size;
++    uint8_t *pushc;
++};
++
++#define MTL_TIMER_SLOTS 8
++
++// Timings come from MTLCommandBuffer's GPUStartTime/GPUEndTime, which are
++// only valid after completion: the timer keeps references to the timed
++// submissions and harvests them lazily on query, so no completion handlers
++// (and no lifetime hazards) are involved
++struct pl_timer_t {
++    struct mtl_pending pending[MTL_TIMER_SLOTS]; // in-flight timed submissions
++    int num_pending;
++    uint64_t results[MTL_TIMER_SLOTS]; // harvested durations, in ns
++    int num_results;
++};
++
++// Tracks `use` as a timed submission of `timer` (NULL timer is a no-op)
++void mtl_timer_record(pl_timer timer, const struct mtl_pending *use);
++
++pl_gpu mtl_gpu_create(struct mtl_ctx *ctx);
++void mtl_setup_formats(struct pl_gpu_t *gpu, id<MTLDevice> dev);
++
++// GPU-GPU hazards are handled by Metal's automatic hazard tracking (all work
++// goes through one queue); these helpers cover CPU<->GPU coherency. Every
++// resource carries a `pending` slot referencing the last submission that
++// used it on the GPU: CPU access waits on it, polls query it.
++
++// Encodes the shared-event signal, commits `cmdbuf`, and tracks it as the
++// most recent commit. Returns the submission, retained (+1)
++struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf);
++
++// Retains `use` as the new pending use in `slot`
++void mtl_mark_pending(struct mtl_pending *slot, const struct mtl_pending *use);
++
++// Releases and clears a pending reference (without waiting)
++void mtl_pending_release(struct mtl_pending *p);
++
++// Whether the pending use (if any) is still executing
++bool mtl_pending_busy(struct mtl_ctx *ctx, const struct mtl_pending *p);
++
++// Blocks until the pending use (if any) completed, then clears the slot
++void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot);
++
++// Waits for the pending use up to `timeout` nanoseconds (0 = never blocks,
++// UINT64_MAX = blocks indefinitely). Returns whether it is still executing
++bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
++                              uint64_t timeout);
++
++// Encodes `block` into a one-shot blit command buffer and commits it without
++// waiting. Returns the submission, retained (+1)
++struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx,
++                                   void (^block)(id<MTLBlitCommandEncoder> enc));
++
++// Logs an error if the completed command buffer failed to execute
++void mtl_cmdbuf_check(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf);
++
++// pl_gpu_fns entry points implemented in gpu_buf.m / gpu_tex.m
++pl_buf mtl_buf_create(pl_gpu gpu, const struct pl_buf_params *params);
++void mtl_buf_destroy(pl_gpu gpu, pl_buf buf);
++void mtl_buf_write(pl_gpu gpu, pl_buf buf, size_t buf_offset,
++                   const void *data, size_t size);
++bool mtl_buf_read(pl_gpu gpu, pl_buf buf, size_t buf_offset,
++                  void *dest, size_t size);
++void mtl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
++                  pl_buf src, size_t src_offset, size_t size);
++bool mtl_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout);
++pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params);
++void mtl_tex_destroy(pl_gpu gpu, pl_tex tex);
++void mtl_tex_clear_ex(pl_gpu gpu, pl_tex tex, const union pl_clear_color color);
++void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params);
++bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params);
++bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params);
++bool mtl_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout);
++pl_pass mtl_pass_create(pl_gpu gpu, const struct pl_pass_params *params);
++void mtl_pass_destroy(pl_gpu gpu, pl_pass pass);
++void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params);
+diff --git a/src/metal/context.m b/src/metal/context.m
+new file mode 100644
+index 00000000..2db362a8
+--- /dev/null
++++ b/src/metal/context.m
+@@ -0,0 +1,84 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "common.h"
++
++const struct pl_mtl_params pl_mtl_default_params = { PL_MTL_DEFAULTS };
++
++pl_mtl pl_mtl_create(pl_log log, const struct pl_mtl_params *params)
++{
++    params = PL_DEF(params, &pl_mtl_default_params);
++
++    struct pl_mtl_t *mtl = pl_zalloc_obj(NULL, mtl, struct mtl_ctx);
++    struct mtl_ctx *ctx = PL_PRIV(mtl);
++    ctx->log = log;
++    ctx->mtl = mtl;
++
++    id<MTLDevice> dev = params->device;
++    if (dev) {
++        [dev retain];
++    } else {
++        dev = MTLCreateSystemDefaultDevice();
++    }
++
++    if (!dev) {
++        pl_fatal(log, "Failed to create a Metal device!");
++        goto error;
++    }
++
++    ctx->dev = dev;
++    mtl->device = dev;
++    @autoreleasepool {
++        pl_info(log, "Created Metal device: %s", dev.name.UTF8String);
++    }
++
++    ctx->queue = [dev newCommandQueue];
++    if (!ctx->queue) {
++        pl_fatal(log, "Failed to create a Metal command queue!");
++        goto error;
++    }
++
++    // Optional: enables bounded-timeout waits on individual submissions
++    ctx->event = [dev newSharedEvent];
++
++    mtl->gpu = mtl_gpu_create(ctx);
++    if (!mtl->gpu)
++        goto error;
++
++    return mtl;
++
++error:
++    pl_mtl_destroy((pl_mtl *) &mtl);
++    return NULL;
++}
++
++void pl_mtl_destroy(pl_mtl *pmtl)
++{
++    struct pl_mtl_t *mtl = (struct pl_mtl_t *) *pmtl;
++    if (!mtl)
++        return;
++
++    pl_gpu_destroy(mtl->gpu);
++
++    struct mtl_ctx *ctx = PL_PRIV(mtl);
++    [ctx->event release];
++    [ctx->queue release];
++    [ctx->dev release];
++
++    pl_free(mtl);
++    *pmtl = NULL;
++}
+diff --git a/src/metal/formats.m b/src/metal/formats.m
+new file mode 100644
+index 00000000..280bc13a
+--- /dev/null
++++ b/src/metal/formats.m
+@@ -0,0 +1,292 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "common.h"
++
++struct mtl_fmt_map {
++    const char *name;
++    enum pl_fmt_type type;
++    int comps;
++    int depth;
++    MTLPixelFormat mtl_fmt;
++    MTLVertexFormat mtl_vfmt;
++};
++
++// Regular (unpacked, host-representable, RGBA-ordered) formats
++static const struct mtl_fmt_map mtl_regular_formats[] = {
++    {"r8",       PL_FMT_UNORM, 1,  8, MTLPixelFormatR8Unorm,      MTLVertexFormatUCharNormalized},
++    {"rg8",      PL_FMT_UNORM, 2,  8, MTLPixelFormatRG8Unorm,     MTLVertexFormatUChar2Normalized},
++    {"rgba8",    PL_FMT_UNORM, 4,  8, MTLPixelFormatRGBA8Unorm,   MTLVertexFormatUChar4Normalized},
++    {"r16",      PL_FMT_UNORM, 1, 16, MTLPixelFormatR16Unorm,     MTLVertexFormatUShortNormalized},
++    {"rg16",     PL_FMT_UNORM, 2, 16, MTLPixelFormatRG16Unorm,    MTLVertexFormatUShort2Normalized},
++    {"rgba16",   PL_FMT_UNORM, 4, 16, MTLPixelFormatRGBA16Unorm,  MTLVertexFormatUShort4Normalized},
++
++    {"r8s",      PL_FMT_SNORM, 1,  8, MTLPixelFormatR8Snorm,      MTLVertexFormatCharNormalized},
++    {"rg8s",     PL_FMT_SNORM, 2,  8, MTLPixelFormatRG8Snorm,     MTLVertexFormatChar2Normalized},
++    {"rgba8s",   PL_FMT_SNORM, 4,  8, MTLPixelFormatRGBA8Snorm,   MTLVertexFormatChar4Normalized},
++    {"r16s",     PL_FMT_SNORM, 1, 16, MTLPixelFormatR16Snorm,     MTLVertexFormatShortNormalized},
++    {"rg16s",    PL_FMT_SNORM, 2, 16, MTLPixelFormatRG16Snorm,    MTLVertexFormatShort2Normalized},
++    {"rgba16s",  PL_FMT_SNORM, 4, 16, MTLPixelFormatRGBA16Snorm,  MTLVertexFormatShort4Normalized},
++
++    {"r8u",      PL_FMT_UINT,  1,  8, MTLPixelFormatR8Uint,       MTLVertexFormatUChar},
++    {"rg8u",     PL_FMT_UINT,  2,  8, MTLPixelFormatRG8Uint,      MTLVertexFormatUChar2},
++    {"rgba8u",   PL_FMT_UINT,  4,  8, MTLPixelFormatRGBA8Uint,    MTLVertexFormatUChar4},
++    {"r16u",     PL_FMT_UINT,  1, 16, MTLPixelFormatR16Uint,      MTLVertexFormatUShort},
++    {"rg16u",    PL_FMT_UINT,  2, 16, MTLPixelFormatRG16Uint,     MTLVertexFormatUShort2},
++    {"rgba16u",  PL_FMT_UINT,  4, 16, MTLPixelFormatRGBA16Uint,   MTLVertexFormatUShort4},
++    {"r32u",     PL_FMT_UINT,  1, 32, MTLPixelFormatR32Uint,      MTLVertexFormatUInt},
++    {"rg32u",    PL_FMT_UINT,  2, 32, MTLPixelFormatRG32Uint,     MTLVertexFormatUInt2},
++    {"rgba32u",  PL_FMT_UINT,  4, 32, MTLPixelFormatRGBA32Uint,   MTLVertexFormatUInt4},
++
++    {"r8i",      PL_FMT_SINT,  1,  8, MTLPixelFormatR8Sint,       MTLVertexFormatChar},
++    {"rg8i",     PL_FMT_SINT,  2,  8, MTLPixelFormatRG8Sint,      MTLVertexFormatChar2},
++    {"rgba8i",   PL_FMT_SINT,  4,  8, MTLPixelFormatRGBA8Sint,    MTLVertexFormatChar4},
++    {"r16i",     PL_FMT_SINT,  1, 16, MTLPixelFormatR16Sint,      MTLVertexFormatShort},
++    {"rg16i",    PL_FMT_SINT,  2, 16, MTLPixelFormatRG16Sint,     MTLVertexFormatShort2},
++    {"rgba16i",  PL_FMT_SINT,  4, 16, MTLPixelFormatRGBA16Sint,   MTLVertexFormatShort4},
++    {"r32i",     PL_FMT_SINT,  1, 32, MTLPixelFormatR32Sint,      MTLVertexFormatInt},
++    {"rg32i",    PL_FMT_SINT,  2, 32, MTLPixelFormatRG32Sint,     MTLVertexFormatInt2},
++    {"rgba32i",  PL_FMT_SINT,  4, 32, MTLPixelFormatRGBA32Sint,   MTLVertexFormatInt4},
++
++    {"r16hf",    PL_FMT_FLOAT, 1, 16, MTLPixelFormatR16Float,     MTLVertexFormatHalf},
++    {"rg16hf",   PL_FMT_FLOAT, 2, 16, MTLPixelFormatRG16Float,    MTLVertexFormatHalf2},
++    {"rgba16hf", PL_FMT_FLOAT, 4, 16, MTLPixelFormatRGBA16Float,  MTLVertexFormatHalf4},
++    {"r32f",     PL_FMT_FLOAT, 1, 32, MTLPixelFormatR32Float,     MTLVertexFormatFloat},
++    {"rg32f",    PL_FMT_FLOAT, 2, 32, MTLPixelFormatRG32Float,    MTLVertexFormatFloat2},
++    {"rgba32f",  PL_FMT_FLOAT, 4, 32, MTLPixelFormatRGBA32Float,  MTLVertexFormatFloat4},
++};
++
++// Metal has no 3-component pixel formats, but it does have the vertex formats
++static const struct mtl_fmt_map mtl_vertex_only_formats[] = {
++    {"rgb8",    PL_FMT_UNORM, 3,  8, MTLPixelFormatInvalid, MTLVertexFormatUChar3Normalized},
++    {"rgb16",   PL_FMT_UNORM, 3, 16, MTLPixelFormatInvalid, MTLVertexFormatUShort3Normalized},
++    {"rgb8s",   PL_FMT_SNORM, 3,  8, MTLPixelFormatInvalid, MTLVertexFormatChar3Normalized},
++    {"rgb16s",  PL_FMT_SNORM, 3, 16, MTLPixelFormatInvalid, MTLVertexFormatShort3Normalized},
++    {"rgb8u",   PL_FMT_UINT,  3,  8, MTLPixelFormatInvalid, MTLVertexFormatUChar3},
++    {"rgb16u",  PL_FMT_UINT,  3, 16, MTLPixelFormatInvalid, MTLVertexFormatUShort3},
++    {"rgb32u",  PL_FMT_UINT,  3, 32, MTLPixelFormatInvalid, MTLVertexFormatUInt3},
++    {"rgb8i",   PL_FMT_SINT,  3,  8, MTLPixelFormatInvalid, MTLVertexFormatChar3},
++    {"rgb16i",  PL_FMT_SINT,  3, 16, MTLPixelFormatInvalid, MTLVertexFormatShort3},
++    {"rgb32i",  PL_FMT_SINT,  3, 32, MTLPixelFormatInvalid, MTLVertexFormatInt3},
++    {"rgb16hf", PL_FMT_FLOAT, 3, 16, MTLPixelFormatInvalid, MTLVertexFormatHalf3},
++    {"rgb32f",  PL_FMT_FLOAT, 3, 32, MTLPixelFormatInvalid, MTLVertexFormatFloat3},
++};
++
++static enum pl_fmt_caps mtl_fmt_caps(const struct mtl_fmt_map *map, bool fl32_filter)
++{
++    enum pl_fmt_caps caps = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_HOST_READABLE |
++                            PL_FMT_CAP_VERTEX;
++
++    switch (map->type) {
++    case PL_FMT_UNORM:
++    case PL_FMT_SNORM:
++        caps |= PL_FMT_CAP_LINEAR | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLENDABLE;
++        break;
++    case PL_FMT_FLOAT:
++        caps |= PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLENDABLE;
++        if (map->depth == 16 || fl32_filter)
++            caps |= PL_FMT_CAP_LINEAR;
++        break;
++    case PL_FMT_UINT:
++    case PL_FMT_SINT:
++        caps |= PL_FMT_CAP_RENDERABLE; // integer formats aren't filterable/blendable
++        break;
++    case PL_FMT_UNKNOWN:
++    case PL_FMT_TYPE_COUNT:
++        pl_unreachable();
++    }
++
++    // Blits are a blit-encoder copy, or a raster pass when scaling; clears
++    // are a render pass — all renderable formats qualify
++    if (caps & PL_FMT_CAP_RENDERABLE)
++        caps |= PL_FMT_CAP_BLITTABLE;
++
++    return caps;
++}
++
++// Note: PL_FMT_CAP_READWRITE is deliberately not advertised. Metal's
++// read-write texture tiers cover R and RGBA variants but not RG, and
++// heterogeneous caps between component-count siblings of the same format
++// family break `pl_renderer`'s FBO format probing (which matches the full
++// cap set of the 4-component format). Revisit if read-write storage images
++// become load-bearing.
++
++void mtl_setup_formats(struct pl_gpu_t *gpu, id<MTLDevice> dev)
++{
++    bool fl32_filter = false;
++    if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *))
++        fl32_filter = dev.supports32BitFloatFiltering;
++
++    PL_ARRAY(pl_fmt) formats = {0};
++
++    for (int n = 0; n < PL_ARRAY_SIZE(mtl_regular_formats); n++) {
++        const struct mtl_fmt_map *map = &mtl_regular_formats[n];
++
++        struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct pl_fmt_mtl);
++        struct pl_fmt_mtl *fmtp = PL_PRIV(fmt);
++        fmtp->mtl_fmt = map->mtl_fmt;
++        fmtp->mtl_vfmt = map->mtl_vfmt;
++
++        *fmt = (struct pl_fmt_t) {
++            .name           = map->name,
++            .type           = map->type,
++            .num_components = map->comps,
++            .opaque         = false,
++            .gatherable     = true,
++            .internal_size  = map->comps * map->depth / 8,
++            .texel_size     = map->comps * map->depth / 8,
++            .texel_align    = 1,
++            .caps           = mtl_fmt_caps(map, fl32_filter),
++        };
++
++        for (int i = 0; i < map->comps; i++) {
++            fmt->component_depth[i] = map->depth;
++            fmt->host_bits[i] = map->depth;
++            fmt->sample_order[i] = i;
++        }
++
++        fmt->glsl_type = pl_var_glsl_type_name(pl_var_from_fmt(fmt, ""));
++        fmt->glsl_format = pl_fmt_glsl_format(fmt, map->comps);
++        fmt->fourcc = pl_fmt_fourcc(fmt);
++        if (gpu->glsl.compute && fmt->glsl_format)
++            fmt->caps |= PL_FMT_CAP_STORABLE;
++        PL_ARRAY_APPEND(gpu, formats, fmt);
++    }
++
++    for (int n = 0; n < PL_ARRAY_SIZE(mtl_vertex_only_formats); n++) {
++        const struct mtl_fmt_map *map = &mtl_vertex_only_formats[n];
++
++        struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct pl_fmt_mtl);
++        struct pl_fmt_mtl *fmtp = PL_PRIV(fmt);
++        fmtp->mtl_fmt = MTLPixelFormatInvalid;
++        fmtp->mtl_vfmt = map->mtl_vfmt;
++
++        *fmt = (struct pl_fmt_t) {
++            .name           = map->name,
++            .type           = map->type,
++            .num_components = map->comps,
++            .opaque         = false,
++            .internal_size  = map->comps * map->depth / 8,
++            .texel_size     = map->comps * map->depth / 8,
++            .texel_align    = 1,
++            .caps           = PL_FMT_CAP_VERTEX,
++        };
++
++        for (int i = 0; i < map->comps; i++) {
++            fmt->component_depth[i] = map->depth;
++            fmt->host_bits[i] = map->depth;
++            fmt->sample_order[i] = i;
++        }
++
++        fmt->glsl_type = pl_var_glsl_type_name(pl_var_from_fmt(fmt, ""));
++        fmt->fourcc = pl_fmt_fourcc(fmt);
++        PL_ARRAY_APPEND(gpu, formats, fmt);
++    }
++
++    // bgra8: like rgba8, but with swapped sampling order (no vertex usage)
++    {
++        struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct pl_fmt_mtl);
++        struct pl_fmt_mtl *fmtp = PL_PRIV(fmt);
++        fmtp->mtl_fmt = MTLPixelFormatBGRA8Unorm;
++        fmtp->mtl_vfmt = MTLVertexFormatInvalid;
++
++        *fmt = (struct pl_fmt_t) {
++            .name           = "bgra8",
++            .type           = PL_FMT_UNORM,
++            .num_components = 4,
++            .opaque         = false,
++            .gatherable     = true,
++            .internal_size  = 4,
++            .texel_size     = 4,
++            .texel_align    = 1,
++            .caps           = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR |
++                              PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLENDABLE |
++                              PL_FMT_CAP_BLITTABLE | PL_FMT_CAP_HOST_READABLE,
++            .sample_order   = {2, 1, 0, 3},
++        };
++
++        for (int i = 0; i < 4; i++) {
++            fmt->component_depth[i] = 8;
++            fmt->host_bits[i] = 8;
++        }
++
++        fmt->glsl_type = pl_var_glsl_type_name(pl_var_from_fmt(fmt, ""));
++        fmt->glsl_format = pl_fmt_glsl_format(fmt, 4);
++        fmt->fourcc = pl_fmt_fourcc(fmt);
++        PL_ARRAY_APPEND(gpu, formats, fmt);
++    }
++
++    // rgb10a2: packed 32-bit, not usable as a vertex or variable type
++    {
++        struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct pl_fmt_mtl);
++        struct pl_fmt_mtl *fmtp = PL_PRIV(fmt);
++        fmtp->mtl_fmt = MTLPixelFormatRGB10A2Unorm;
++        fmtp->mtl_vfmt = MTLVertexFormatInvalid;
++
++        *fmt = (struct pl_fmt_t) {
++            .name            = "rgb10a2",
++            .type            = PL_FMT_UNORM,
++            .num_components  = 4,
++            .opaque          = false,
++            .gatherable      = true,
++            .internal_size   = 4,
++            .texel_size      = 4,
++            .texel_align     = 4,
++            .caps            = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR |
++                               PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLENDABLE |
++                               PL_FMT_CAP_BLITTABLE | PL_FMT_CAP_HOST_READABLE,
++            .component_depth = {10, 10, 10, 2},
++            .host_bits       = {10, 10, 10, 2},
++            .sample_order    = {0, 1, 2, 3},
++        };
++
++        fmt->fourcc = pl_fmt_fourcc(fmt);
++        PL_ARRAY_APPEND(gpu, formats, fmt);
++    }
++
++    // bgr10a2: like rgb10a2, but with swapped sampling order (the layout
++    // shared 10-bit IOSurfaces use, kCVPixelFormatType_ARGB2101010LEPacked)
++    {
++        struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct pl_fmt_mtl);
++        struct pl_fmt_mtl *fmtp = PL_PRIV(fmt);
++        fmtp->mtl_fmt = MTLPixelFormatBGR10A2Unorm;
++        fmtp->mtl_vfmt = MTLVertexFormatInvalid;
++
++        *fmt = (struct pl_fmt_t) {
++            .name            = "bgr10a2",
++            .type            = PL_FMT_UNORM,
++            .num_components  = 4,
++            .opaque          = false,
++            .gatherable      = true,
++            .internal_size   = 4,
++            .texel_size      = 4,
++            .texel_align     = 4,
++            .caps            = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR |
++                               PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLENDABLE |
++                               PL_FMT_CAP_BLITTABLE | PL_FMT_CAP_HOST_READABLE,
++            .component_depth = {10, 10, 10, 2},
++            .host_bits       = {10, 10, 10, 2},
++            .sample_order    = {2, 1, 0, 3},
++        };
++
++        fmt->fourcc = pl_fmt_fourcc(fmt);
++        PL_ARRAY_APPEND(gpu, formats, fmt);
++    }
++
++    gpu->formats = formats.elem;
++    gpu->num_formats = formats.num;
++}
+diff --git a/src/metal/gpu.m b/src/metal/gpu.m
+new file mode 100644
+index 00000000..750eb4bd
+--- /dev/null
++++ b/src/metal/gpu.m
+@@ -0,0 +1,395 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "common.h"
++
++static const struct pl_gpu_fns pl_fns_mtl;
++static void mtl_gpu_destroy(pl_gpu gpu);
++static void mtl_recent_sweep(struct mtl_ctx *ctx);
++
++pl_gpu mtl_gpu_create(struct mtl_ctx *ctx)
++{
++    id<MTLDevice> dev = ctx->dev;
++
++    struct pl_gpu_t *gpu = pl_zalloc_obj(NULL, gpu, struct pl_gpu_mtl);
++    gpu->log = ctx->log;
++
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    p->impl = pl_fns_mtl;
++    p->ctx = ctx;
++
++    // External MTLTextures (e.g. from CVMetalTextureCache) can be imported
++    gpu->import_caps.tex = PL_HANDLE_MTL_TEX;
++
++    const MTLSize max_group = dev.maxThreadsPerThreadgroup;
++
++    // Shaders are consumed as vulkan-dialect SPIR-V and cross-compiled to MSL.
++    // 512 is a conservative per-pipeline total-threads floor; the queryable
++    // device maximum only holds for pipelines without register pressure.
++    gpu->glsl = (struct pl_glsl_version) {
++        .version = 450,
++        .vulkan = true,
++        .compute = true,
++        .max_shmem_size = dev.maxThreadgroupMemoryLength,
++        .max_group_threads = 512,
++        .max_group_size = { max_group.width, max_group.height, max_group.depth },
++    };
++
++    uint32_t max_tex_2d = 8192;
++    if ([dev supportsFamily:MTLGPUFamilyApple3] ||
++        [dev supportsFamily:MTLGPUFamilyMac2])
++    {
++        max_tex_2d = 16384;
++    }
++
++    gpu->limits = (struct pl_gpu_limits) {
++        // The pending-use tracking is not internally synchronized
++        .thread_safe        = false,
++
++        // pl_buf
++        .max_buf_size       = dev.maxBufferLength,
++        .max_ubo_size       = dev.maxBufferLength,
++        .max_ssbo_size      = dev.maxBufferLength,
++        .max_vbo_size       = dev.maxBufferLength,
++        .max_mapped_size    = dev.maxBufferLength,
++        .host_cached        = true,
++
++        // pl_tex
++        .max_tex_1d_dim     = max_tex_2d,
++        .max_tex_2d_dim     = max_tex_2d,
++        .max_tex_3d_dim     = 2048,
++        .buf_transfer       = true,
++        .align_tex_xfer_pitch = 1,
++        .align_tex_xfer_offset = 16,
++
++        // pl_pass
++        .max_pushc_size     = 4096, // setBytes limit
++        .align_vertex_stride = 4,
++        .max_dispatch       = { 65535, 65535, 65535 },
++        .fragment_queues    = 1,
++        .compute_queues     = 1,
++    };
++
++    const uint32_t spirv_ver = PL_MAX_SPIRV_VER;
++    p->spirv = pl_spirv_create(ctx->log, (struct pl_spirv_version) {
++        .env_version = pl_spirv_version_to_vulkan(spirv_ver),
++        .spv_version = spirv_ver,
++    });
++
++    if (!p->spirv) {
++        PL_FATAL(ctx, "Failed initializing a GLSL to SPIR-V compiler!");
++        goto error;
++    }
++
++    @autoreleasepool {
++        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
++        static const MTLSamplerAddressMode address_modes[PL_TEX_ADDRESS_MODE_COUNT] = {
++            [PL_TEX_ADDRESS_CLAMP]  = MTLSamplerAddressModeClampToEdge,
++            [PL_TEX_ADDRESS_REPEAT] = MTLSamplerAddressModeRepeat,
++            [PL_TEX_ADDRESS_MIRROR] = MTLSamplerAddressModeMirrorRepeat,
++        };
++
++        for (int s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
++            const MTLSamplerMinMagFilter filter = s == PL_TEX_SAMPLE_LINEAR
++                ? MTLSamplerMinMagFilterLinear
++                : MTLSamplerMinMagFilterNearest;
++            for (int a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++) {
++                sd.minFilter = filter;
++                sd.magFilter = filter;
++                sd.sAddressMode = address_modes[a];
++                sd.tAddressMode = address_modes[a];
++                sd.rAddressMode = address_modes[a];
++                p->samplers[s][a] = [dev newSamplerStateWithDescriptor:sd];
++                if (!p->samplers[s][a]) {
++                    PL_FATAL(ctx, "Failed creating sampler states!");
++                    [sd release];
++                    goto error;
++                }
++            }
++        }
++        [sd release];
++    }
++
++    mtl_setup_formats(gpu, dev);
++    return pl_gpu_finalize(gpu);
++
++error:
++    mtl_gpu_destroy(gpu);
++    return NULL;
++}
++
++static void mtl_gpu_destroy(pl_gpu gpu)
++{
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++
++    // Command buffers on one queue complete in FIFO order, so draining the
++    // most recent commit drains everything
++    if (p->ctx) {
++        mtl_pending_wait(p->ctx, &p->ctx->last_committed);
++        mtl_recent_sweep(p->ctx);
++    }
++
++    for (int s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
++        for (int a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++)
++            [p->samplers[s][a] release];
++    }
++
++    pl_spirv_destroy(&p->spirv);
++    pl_free((void *) gpu);
++}
++
++pl_mtl pl_mtl_get(pl_gpu gpu)
++{
++    const struct pl_gpu_fns *impl = PL_PRIV(gpu);
++    if (impl->destroy == mtl_gpu_destroy) {
++        struct pl_gpu_mtl *p = (struct pl_gpu_mtl *) impl;
++        return p->ctx->mtl;
++    }
++
++    return NULL;
++}
++
++void mtl_cmdbuf_check(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf)
++{
++    if (cmdbuf.status == MTLCommandBufferStatusError) {
++        // Not all callers have an autorelease pool in place
++        @autoreleasepool {
++            PL_ERR(ctx, "Command buffer execution failed: %s",
++                   cmdbuf.error.localizedDescription.UTF8String);
++        }
++    }
++}
++
++// Checks completed submissions in the sweep ring for execution errors
++static void mtl_recent_sweep(struct mtl_ctx *ctx)
++{
++    for (int i = 0; i < (int) PL_ARRAY_SIZE(ctx->recent); i++) {
++        id<MTLCommandBuffer> buf = ctx->recent[i];
++        if (buf && buf.status >= MTLCommandBufferStatusCompleted) {
++            mtl_cmdbuf_check(ctx, buf);
++            [buf release];
++            ctx->recent[i] = nil;
++        }
++    }
++}
++
++struct mtl_pending mtl_commit(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf)
++{
++    struct mtl_pending use = { .cmdbuf = [cmdbuf retain] };
++
++    if (ctx->event) {
++        use.value = ++ctx->event_value;
++        [cmdbuf encodeSignalEvent:ctx->event value:use.value];
++    }
++
++    [cmdbuf commit];
++    mtl_mark_pending(&ctx->last_committed, &use);
++
++    mtl_recent_sweep(ctx);
++    id<MTLCommandBuffer> *slot = &ctx->recent[ctx->recent_idx];
++    // Only ever non-nil with a full ring of submissions still in flight
++    [*slot release];
++    *slot = [cmdbuf retain];
++    ctx->recent_idx = (ctx->recent_idx + 1) % (int) PL_ARRAY_SIZE(ctx->recent);
++
++    return use;
++}
++
++void mtl_mark_pending(struct mtl_pending *slot, const struct mtl_pending *use)
++{
++    [use->cmdbuf retain];
++    [slot->cmdbuf release];
++    *slot = *use;
++}
++
++void mtl_pending_release(struct mtl_pending *p)
++{
++    [p->cmdbuf release];
++    *p = (struct mtl_pending) {0};
++}
++
++bool mtl_pending_busy(struct mtl_ctx *ctx, const struct mtl_pending *p)
++{
++    if (!p->cmdbuf)
++        return false;
++    if (ctx->event && p->value)
++        return ctx->event.signaledValue < p->value;
++    return p->cmdbuf.status < MTLCommandBufferStatusCompleted;
++}
++
++void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot)
++{
++    if (!slot->cmdbuf)
++        return;
++
++    [slot->cmdbuf waitUntilCompleted];
++    mtl_cmdbuf_check(ctx, slot->cmdbuf);
++    mtl_pending_release(slot);
++}
++
++bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
++                              uint64_t timeout)
++{
++    if (!slot->cmdbuf)
++        return false;
++
++    if (!mtl_pending_busy(ctx, slot)) {
++        mtl_cmdbuf_check(ctx, slot->cmdbuf);
++        mtl_pending_release(slot);
++        return false;
++    }
++
++    if (!timeout)
++        return true;
++
++    if (timeout == UINT64_MAX) {
++        mtl_pending_wait(ctx, slot);
++        return false;
++    }
++
++    bool busy = true;
++    if (ctx->event && slot->value) {
++        if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
++            const uint64_t ms = (timeout + 999999) / 1000000;
++            busy = ![ctx->event waitUntilSignaledValue:slot->value timeoutMS:ms];
++        }
++    }
++
++    if (!busy) {
++        mtl_cmdbuf_check(ctx, slot->cmdbuf);
++        mtl_pending_release(slot);
++    }
++
++    return busy;
++}
++
++struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx,
++                                   void (^block)(id<MTLBlitCommandEncoder> enc))
++{
++    @autoreleasepool {
++        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++        id<MTLBlitCommandEncoder> enc = [cmdbuf blitCommandEncoder];
++        block(enc);
++        [enc endEncoding];
++        return mtl_commit(ctx, cmdbuf);
++    }
++}
++
++static int mtl_desc_namespace(pl_gpu gpu, enum pl_desc_type type)
++{
++    // Single namespace: bindings are unique across all descriptor types, so
++    // each binding number maps 1:1 onto the Metal argument-table indices
++    return 0;
++}
++
++static pl_timer mtl_timer_create(pl_gpu gpu)
++{
++    return pl_zalloc(NULL, sizeof(struct pl_timer_t));
++}
++
++static void mtl_timer_destroy(pl_gpu gpu, pl_timer timer)
++{
++    for (int i = 0; i < timer->num_pending; i++)
++        mtl_pending_release(&timer->pending[i]);
++    pl_free(timer);
++}
++
++void mtl_timer_record(pl_timer timer, const struct mtl_pending *use)
++{
++    if (!timer)
++        return;
++
++    // Best-effort: drop the oldest measurement when the ring is full
++    if (timer->num_pending == MTL_TIMER_SLOTS) {
++        mtl_pending_release(&timer->pending[0]);
++        memmove(&timer->pending[0], &timer->pending[1],
++                (MTL_TIMER_SLOTS - 1) * sizeof(timer->pending[0]));
++        timer->num_pending--;
++    }
++
++    timer->pending[timer->num_pending] = (struct mtl_pending) {0};
++    mtl_mark_pending(&timer->pending[timer->num_pending], use);
++    timer->num_pending++;
++}
++
++static uint64_t mtl_timer_query(pl_gpu gpu, pl_timer timer)
++{
++    // Harvest all completed submissions, in order
++    int done = 0;
++    while (done < timer->num_pending) {
++        id<MTLCommandBuffer> cmdbuf = timer->pending[done].cmdbuf;
++        if (cmdbuf.status < MTLCommandBufferStatusCompleted)
++            break;
++
++        if (cmdbuf.status == MTLCommandBufferStatusCompleted &&
++            timer->num_results < MTL_TIMER_SLOTS)
++        {
++            const double duration = cmdbuf.GPUEndTime - cmdbuf.GPUStartTime;
++            if (duration > 0)
++                timer->results[timer->num_results++] = duration * 1e9;
++        }
++
++        mtl_pending_release(&timer->pending[done]);
++        done++;
++    }
++
++    if (done) {
++        memmove(&timer->pending[0], &timer->pending[done],
++                (timer->num_pending - done) * sizeof(timer->pending[0]));
++        timer->num_pending -= done;
++    }
++
++    if (!timer->num_results)
++        return 0;
++
++    const uint64_t result = timer->results[0];
++    timer->num_results--;
++    memmove(&timer->results[0], &timer->results[1],
++            timer->num_results * sizeof(timer->results[0]));
++    return result;
++}
++
++static void mtl_gpu_finish(pl_gpu gpu)
++{
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    mtl_pending_wait(p->ctx, &p->ctx->last_committed);
++}
++
++static const struct pl_gpu_fns pl_fns_mtl = {
++    .destroy        = mtl_gpu_destroy,
++    .tex_create     = mtl_tex_create,
++    .tex_destroy    = mtl_tex_destroy,
++    .tex_clear_ex   = mtl_tex_clear_ex,
++    .tex_blit       = mtl_tex_blit,
++    .tex_upload     = mtl_tex_upload,
++    .tex_download   = mtl_tex_download,
++    .tex_poll       = mtl_tex_poll,
++    .buf_create     = mtl_buf_create,
++    .buf_destroy    = mtl_buf_destroy,
++    .buf_write      = mtl_buf_write,
++    .buf_read       = mtl_buf_read,
++    .buf_copy       = mtl_buf_copy,
++    .buf_poll       = mtl_buf_poll,
++    .desc_namespace = mtl_desc_namespace,
++    .pass_create    = mtl_pass_create,
++    .pass_destroy   = mtl_pass_destroy,
++    .pass_run       = mtl_pass_run,
++    .timer_create   = mtl_timer_create,
++    .timer_destroy  = mtl_timer_destroy,
++    .timer_query    = mtl_timer_query,
++    .gpu_finish     = mtl_gpu_finish,
++};
+diff --git a/src/metal/gpu_buf.m b/src/metal/gpu_buf.m
+new file mode 100644
+index 00000000..c49d510e
+--- /dev/null
++++ b/src/metal/gpu_buf.m
+@@ -0,0 +1,108 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "common.h"
++
++pl_buf mtl_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++
++    struct pl_buf_t *buf = pl_zalloc_obj(NULL, buf, struct pl_buf_mtl);
++    buf->params = *params;
++    buf->params.initial_data = NULL;
++
++    struct pl_buf_mtl *p = PL_PRIV(buf);
++
++    // All buffers use shared storage: every supported device either has
++    // unified memory or supports host-visible buffer mappings
++    const MTLResourceOptions opts = MTLResourceStorageModeShared;
++    const size_t size = PL_MAX(params->size, 1);
++
++    if (params->initial_data) {
++        p->buf = [ctx->dev newBufferWithBytes:params->initial_data
++                                       length:size
++                                      options:opts];
++    } else {
++        p->buf = [ctx->dev newBufferWithLength:size options:opts];
++    }
++
++    if (!p->buf) {
++        PL_ERR(gpu, "Failed creating buffer of size %zu!", params->size);
++        pl_free(buf);
++        return NULL;
++    }
++
++    if (params->host_mapped)
++        buf->data = p->buf.contents;
++
++    return buf;
++}
++
++void mtl_buf_destroy(pl_gpu gpu, pl_buf buf)
++{
++    struct pl_buf_mtl *p = PL_PRIV(buf);
++    // In-flight command buffers keep the MTLBuffer itself alive
++    mtl_pending_release(&p->pending);
++    [p->buf release];
++    pl_free((void *) buf);
++}
++
++void mtl_buf_write(pl_gpu gpu, pl_buf buf, size_t buf_offset,
++                   const void *data, size_t size)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    struct pl_buf_mtl *p = PL_PRIV(buf);
++    mtl_pending_wait(ctx, &p->pending);
++    memcpy((uint8_t *) p->buf.contents + buf_offset, data, size);
++}
++
++bool mtl_buf_read(pl_gpu gpu, pl_buf buf, size_t buf_offset,
++                  void *dest, size_t size)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    struct pl_buf_mtl *p = PL_PRIV(buf);
++    mtl_pending_wait(ctx, &p->pending);
++    memcpy(dest, (const uint8_t *) p->buf.contents + buf_offset, size);
++    return true;
++}
++
++void mtl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
++                  pl_buf src, size_t src_offset, size_t size)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    struct pl_buf_mtl *dstp = PL_PRIV(dst);
++    struct pl_buf_mtl *srcp = PL_PRIV(src);
++
++    struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++        [enc copyFromBuffer:srcp->buf
++               sourceOffset:src_offset
++                   toBuffer:dstp->buf
++          destinationOffset:dst_offset
++                       size:size];
++    });
++
++    mtl_mark_pending(&srcp->pending, &use);
++    mtl_mark_pending(&dstp->pending, &use);
++    mtl_pending_release(&use);
++}
++
++bool mtl_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    struct pl_buf_mtl *p = PL_PRIV(buf);
++    return mtl_pending_wait_timeout(ctx, &p->pending, timeout);
++}
+diff --git a/src/metal/gpu_pass.m b/src/metal/gpu_pass.m
+new file mode 100644
+index 00000000..a2d83609
+--- /dev/null
++++ b/src/metal/gpu_pass.m
+@@ -0,0 +1,596 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <spirv_cross_c.h>
++
++#include "common.h"
++
++static SpvExecutionModel stage_to_spv(enum glsl_shader_stage stage)
++{
++    static const SpvExecutionModel spv_execution_model[] = {
++        [GLSL_SHADER_VERTEX]   = SpvExecutionModelVertex,
++        [GLSL_SHADER_FRAGMENT] = SpvExecutionModelFragment,
++        [GLSL_SHADER_COMPUTE]  = SpvExecutionModelGLCompute,
++    };
++    return spv_execution_model[stage];
++}
++
++#define SC(cmd)                                                             \
++    do {                                                                    \
++        spvc_result res = (cmd);                                            \
++        if (res != SPVC_SUCCESS) {                                          \
++            PL_ERR(gpu, "%s: %s (%d) (%s:%d)",                              \
++                   #cmd, sc ? spvc_context_get_last_error_string(sc) : "",  \
++                   res, __FILE__, __LINE__);                                \
++            goto error;                                                     \
++        }                                                                   \
++    } while (0)
++
++struct mtl_shader {
++    char *msl;        // MSL source (allocated on `alloc`)
++    char *entrypoint; // entry point name (allocated on `alloc`)
++    MTLSize group_size;
++};
++
++// GLSL -> SPIR-V -> MSL, with all pass descriptors remapped 1:1 onto the
++// matching Metal argument-table indices
++static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
++                               const struct pl_pass_params *params,
++                               enum glsl_shader_stage stage, const char *glsl,
++                               struct mtl_shader *out)
++{
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    spvc_context sc = NULL;
++    void *tmp = pl_tmp(NULL);
++
++    pl_str spirv = pl_spirv_compile_glsl(p->spirv, tmp, gpu->glsl, stage, glsl);
++    if (!spirv.len)
++        goto error;
++
++    SC(spvc_context_create(&sc));
++
++    spvc_parsed_ir ir;
++    SC(spvc_context_parse_spirv(sc, (const SpvId *) spirv.buf,
++                                spirv.len / sizeof(SpvId), &ir));
++
++    spvc_compiler comp;
++    SC(spvc_context_create_compiler(sc, SPVC_BACKEND_MSL, ir,
++                                    SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &comp));
++
++    spvc_compiler_options opts;
++    SC(spvc_compiler_create_compiler_options(comp, &opts));
++    SC(spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_VERSION,
++                                      SPVC_MAKE_MSL_VERSION(2, 2, 0)));
++    // Like D3D, Metal's clip space is y-flipped relative to Vulkan's
++    SC(spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_FLIP_VERTEX_Y,
++                                      SPVC_TRUE));
++#if TARGET_OS_IPHONE
++    SC(spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_PLATFORM,
++                                      SPVC_MSL_PLATFORM_IOS));
++#endif
++    SC(spvc_compiler_install_compiler_options(comp, opts));
++
++    const SpvExecutionModel model = stage_to_spv(stage);
++
++    for (int i = 0; i < params->num_descriptors; i++) {
++        const struct pl_desc *desc = &params->descriptors[i];
++        spvc_msl_resource_binding binding;
++        spvc_msl_resource_binding_init(&binding);
++        binding.stage = model;
++        binding.desc_set = 0;
++        binding.binding = desc->binding;
++        binding.msl_buffer = desc->binding;
++        binding.msl_texture = desc->binding;
++        binding.msl_sampler = desc->binding;
++        SC(spvc_compiler_msl_add_resource_binding(comp, &binding));
++    }
++
++    if (params->push_constants_size) {
++        spvc_msl_resource_binding binding;
++        spvc_msl_resource_binding_init(&binding);
++        binding.stage = model;
++        binding.desc_set = SPVC_MSL_PUSH_CONSTANT_DESC_SET;
++        binding.binding = SPVC_MSL_PUSH_CONSTANT_BINDING;
++        binding.msl_buffer = MTL_PUSHC_INDEX;
++        SC(spvc_compiler_msl_add_resource_binding(comp, &binding));
++    }
++
++    const char *msl;
++    SC(spvc_compiler_compile(comp, &msl));
++
++    const char *entry = spvc_compiler_get_cleansed_entry_point_name(comp,
++                            "main", model);
++
++    out->msl = pl_str0dup0(alloc, msl);
++    out->entrypoint = pl_str0dup0(alloc, entry ? entry : "main0");
++
++    if (stage == GLSL_SHADER_COMPUTE) {
++        out->group_size = MTLSizeMake(
++            spvc_compiler_get_execution_mode_argument_by_index(comp,
++                SpvExecutionModeLocalSize, 0),
++            spvc_compiler_get_execution_mode_argument_by_index(comp,
++                SpvExecutionModeLocalSize, 1),
++            spvc_compiler_get_execution_mode_argument_by_index(comp,
++                SpvExecutionModeLocalSize, 2));
++    }
++
++    spvc_context_destroy(sc);
++    pl_free(tmp);
++    return true;
++
++error:
++    if (sc)
++        spvc_context_destroy(sc);
++    pl_free(tmp);
++    return false;
++}
++
++// Owned (+1) MTLFunction compiled from MSL source, or nil on failure
++static id<MTLFunction> mtl_compile_function(pl_gpu gpu, const struct mtl_shader *sh)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    id<MTLFunction> fn = nil;
++
++    @autoreleasepool {
++        MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
++        copts.languageVersion = MTLLanguageVersion2_2;
++
++        NSError *err = nil;
++        id<MTLLibrary> lib = [ctx->dev newLibraryWithSource:@(sh->msl)
++                                                    options:copts
++                                                      error:&err];
++        [copts release];
++        if (!lib) {
++            PL_ERR(gpu, "Failed compiling MSL: %s",
++                   err.localizedDescription.UTF8String);
++            PL_DEBUG(gpu, "MSL source:\n%s", sh->msl);
++            return nil;
++        }
++
++        fn = [lib newFunctionWithName:@(sh->entrypoint)];
++        [lib release];
++        if (!fn)
++            PL_ERR(gpu, "Entry point '%s' not found in MSL library!", sh->entrypoint);
++    }
++
++    return fn;
++}
++
++static const MTLBlendFactor blend_factors[PL_BLEND_MODE_COUNT] = {
++    [PL_BLEND_ZERO]                = MTLBlendFactorZero,
++    [PL_BLEND_ONE]                 = MTLBlendFactorOne,
++    [PL_BLEND_SRC_ALPHA]           = MTLBlendFactorSourceAlpha,
++    [PL_BLEND_ONE_MINUS_SRC_ALPHA] = MTLBlendFactorOneMinusSourceAlpha,
++};
++
++pl_pass mtl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++
++    pl_assert(params->num_variables == 0); // max_variable_comps == 0
++    pl_assert(params->num_constants == 0); // max_constants == 0
++
++    // The top argument-table slots are reserved for vertex data and push
++    // constants; descriptors map 1:1 onto the remaining indices
++    for (int i = 0; i < params->num_descriptors; i++) {
++        if (params->descriptors[i].binding >= MTL_VBUF_INDEX) {
++            PL_ERR(gpu, "Descriptor binding %d collides with the reserved "
++                   "argument-table slots (max %d)!",
++                   params->descriptors[i].binding, MTL_VBUF_INDEX - 1);
++            return NULL;
++        }
++    }
++
++    struct pl_pass_t *pass = pl_zalloc_obj(NULL, pass, struct pl_pass_mtl);
++    pass->params = pl_pass_params_copy(pass, params);
++    struct pl_pass_mtl *p = PL_PRIV(pass);
++
++    if (params->push_constants_size) {
++        p->pushc_size = PL_ALIGN2(params->push_constants_size, 16);
++        p->pushc = pl_zalloc(pass, p->pushc_size);
++    }
++
++    void *tmp = pl_tmp(NULL);
++    id<MTLFunction> vert_fn = nil, frag_fn = nil, comp_fn = nil;
++
++    @autoreleasepool {
++        NSError *err = nil;
++
++        switch (params->type) {
++        case PL_PASS_RASTER: {
++            struct mtl_shader vert = {0}, frag = {0};
++            if (!mtl_compile_shader(gpu, tmp, params, GLSL_SHADER_VERTEX,
++                                    params->vertex_shader, &vert))
++                goto error;
++            if (!mtl_compile_shader(gpu, tmp, params, GLSL_SHADER_FRAGMENT,
++                                    params->glsl_shader, &frag))
++                goto error;
++
++            vert_fn = mtl_compile_function(gpu, &vert);
++            frag_fn = mtl_compile_function(gpu, &frag);
++            if (!vert_fn || !frag_fn)
++                goto error;
++
++            MTLRenderPipelineDescriptor *rpd = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
++            rpd.vertexFunction = vert_fn;
++            rpd.fragmentFunction = frag_fn;
++
++            const struct pl_fmt_mtl *fmtp = PL_PRIV(params->target_format);
++            MTLRenderPipelineColorAttachmentDescriptor *col = rpd.colorAttachments[0];
++            col.pixelFormat = fmtp->mtl_fmt;
++
++            const struct pl_blend_params *blend = params->blend_params;
++            if (blend) {
++                col.blendingEnabled = YES;
++                col.rgbBlendOperation = MTLBlendOperationAdd;
++                col.alphaBlendOperation = MTLBlendOperationAdd;
++                col.sourceRGBBlendFactor = blend_factors[blend->src_rgb];
++                col.destinationRGBBlendFactor = blend_factors[blend->dst_rgb];
++                col.sourceAlphaBlendFactor = blend_factors[blend->src_alpha];
++                col.destinationAlphaBlendFactor = blend_factors[blend->dst_alpha];
++            }
++
++            if (params->num_vertex_attribs) {
++                MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
++                for (int i = 0; i < params->num_vertex_attribs; i++) {
++                    const struct pl_vertex_attrib *va = &params->vertex_attribs[i];
++                    const struct pl_fmt_mtl *vap = PL_PRIV(va->fmt);
++                    pl_assert(vap->mtl_vfmt != MTLVertexFormatInvalid);
++                    vd.attributes[va->location].format = vap->mtl_vfmt;
++                    vd.attributes[va->location].offset = va->offset;
++                    vd.attributes[va->location].bufferIndex = MTL_VBUF_INDEX;
++                }
++                vd.layouts[MTL_VBUF_INDEX].stride = params->vertex_stride;
++                vd.layouts[MTL_VBUF_INDEX].stepFunction = MTLVertexStepFunctionPerVertex;
++                rpd.vertexDescriptor = vd;
++            }
++
++            p->rps = [ctx->dev newRenderPipelineStateWithDescriptor:rpd error:&err];
++            if (!p->rps) {
++                PL_ERR(gpu, "Failed creating render pipeline state: %s",
++                       err.localizedDescription.UTF8String);
++                goto error;
++            }
++
++            static const MTLPrimitiveType prim_map[PL_PRIM_TYPE_COUNT] = {
++                [PL_PRIM_TRIANGLE_LIST]  = MTLPrimitiveTypeTriangle,
++                [PL_PRIM_TRIANGLE_STRIP] = MTLPrimitiveTypeTriangleStrip,
++            };
++            p->prim = prim_map[params->vertex_type];
++            break;
++        }
++
++        case PL_PASS_COMPUTE: {
++            struct mtl_shader comp = {0};
++            if (!mtl_compile_shader(gpu, tmp, params, GLSL_SHADER_COMPUTE,
++                                    params->glsl_shader, &comp))
++                goto error;
++
++            comp_fn = mtl_compile_function(gpu, &comp);
++            if (!comp_fn)
++                goto error;
++
++            p->cps = [ctx->dev newComputePipelineStateWithFunction:comp_fn error:&err];
++            if (!p->cps) {
++                PL_ERR(gpu, "Failed creating compute pipeline state: %s",
++                       err.localizedDescription.UTF8String);
++                goto error;
++            }
++
++            // The per-pipeline thread limit can drop below the advertised
++            // device maximum under register pressure
++            const NSUInteger threads = comp.group_size.width *
++                                       comp.group_size.height *
++                                       comp.group_size.depth;
++            if (threads > p->cps.maxTotalThreadsPerThreadgroup) {
++                PL_ERR(gpu, "Compute group size %zu exceeds the pipeline "
++                       "limit %zu!", (size_t) threads,
++                       (size_t) p->cps.maxTotalThreadsPerThreadgroup);
++                goto error;
++            }
++
++            p->group_size = comp.group_size;
++            break;
++        }
++
++        case PL_PASS_INVALID:
++        case PL_PASS_TYPE_COUNT:
++            pl_unreachable();
++        }
++    }
++
++    [vert_fn release];
++    [frag_fn release];
++    [comp_fn release];
++    pl_free(tmp);
++    return pass;
++
++error:
++    [vert_fn release];
++    [frag_fn release];
++    [comp_fn release];
++    pl_free(tmp);
++    mtl_pass_destroy(gpu, pass);
++    return NULL;
++}
++
++void mtl_pass_destroy(pl_gpu gpu, pl_pass pass)
++{
++    struct pl_pass_mtl *p = PL_PRIV(pass);
++    [p->rps release];
++    [p->cps release];
++    pl_free((void *) pass);
++}
++
++// Binds a descriptor to `slot` for every relevant stage. `enc` is either a
++// render or a compute command encoder.
++static void mtl_bind_desc(pl_gpu gpu, id enc, bool compute,
++                          const struct pl_desc *desc,
++                          const struct pl_desc_binding *db)
++{
++    struct pl_gpu_mtl *p = PL_PRIV(gpu);
++    const int slot = desc->binding;
++
++    switch (desc->type) {
++    case PL_DESC_SAMPLED_TEX: {
++        pl_tex tex = db->object;
++        struct pl_tex_mtl *texp = PL_PRIV(tex);
++        id<MTLSamplerState> sampler = p->samplers[db->sample_mode][db->address_mode];
++        if (compute) {
++            [(id<MTLComputeCommandEncoder>) enc setTexture:texp->tex atIndex:slot];
++            [(id<MTLComputeCommandEncoder>) enc setSamplerState:sampler atIndex:slot];
++        } else {
++            [(id<MTLRenderCommandEncoder>) enc setVertexTexture:texp->tex atIndex:slot];
++            [(id<MTLRenderCommandEncoder>) enc setVertexSamplerState:sampler atIndex:slot];
++            [(id<MTLRenderCommandEncoder>) enc setFragmentTexture:texp->tex atIndex:slot];
++            [(id<MTLRenderCommandEncoder>) enc setFragmentSamplerState:sampler atIndex:slot];
++        }
++        return;
++    }
++    case PL_DESC_STORAGE_IMG: {
++        pl_tex tex = db->object;
++        struct pl_tex_mtl *texp = PL_PRIV(tex);
++        if (compute) {
++            [(id<MTLComputeCommandEncoder>) enc setTexture:texp->tex atIndex:slot];
++        } else {
++            [(id<MTLRenderCommandEncoder>) enc setVertexTexture:texp->tex atIndex:slot];
++            [(id<MTLRenderCommandEncoder>) enc setFragmentTexture:texp->tex atIndex:slot];
++        }
++        return;
++    }
++    case PL_DESC_BUF_UNIFORM:
++    case PL_DESC_BUF_STORAGE: {
++        pl_buf buf = db->object;
++        struct pl_buf_mtl *bufp = PL_PRIV(buf);
++        if (compute) {
++            [(id<MTLComputeCommandEncoder>) enc setBuffer:bufp->buf offset:0 atIndex:slot];
++        } else {
++            [(id<MTLRenderCommandEncoder>) enc setVertexBuffer:bufp->buf offset:0 atIndex:slot];
++            [(id<MTLRenderCommandEncoder>) enc setFragmentBuffer:bufp->buf offset:0 atIndex:slot];
++        }
++        return;
++    }
++    case PL_DESC_BUF_TEXEL_UNIFORM:
++    case PL_DESC_BUF_TEXEL_STORAGE:
++        PL_ERR(gpu, "Texel buffers are not supported by the Metal backend!");
++        return;
++    case PL_DESC_INVALID:
++    case PL_DESC_TYPE_COUNT:
++        break;
++    }
++
++    pl_unreachable();
++}
++
++void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    pl_pass pass = params->pass;
++    struct pl_pass_mtl *p = PL_PRIV(pass);
++
++    @autoreleasepool {
++        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++        id<MTLBuffer> vbuf_tmp = nil, ibuf_tmp = nil;
++
++        if (pass->params.type == PL_PASS_COMPUTE) {
++            id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
++            [enc setComputePipelineState:p->cps];
++
++            for (int i = 0; i < pass->params.num_descriptors; i++) {
++                mtl_bind_desc(gpu, enc, true, &pass->params.descriptors[i],
++                              &params->desc_bindings[i]);
++            }
++
++            if (pass->params.push_constants_size) {
++                memcpy(p->pushc, params->push_constants,
++                       pass->params.push_constants_size);
++                [enc setBytes:p->pushc length:p->pushc_size atIndex:MTL_PUSHC_INDEX];
++            }
++
++            [enc dispatchThreadgroups:MTLSizeMake(params->compute_groups[0],
++                                                  params->compute_groups[1],
++                                                  params->compute_groups[2])
++                threadsPerThreadgroup:p->group_size];
++            [enc endEncoding];
++        } else {
++            pl_tex target = params->target;
++            struct pl_tex_mtl *targetp = PL_PRIV(target);
++
++            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
++            rpd.colorAttachments[0].texture = targetp->tex;
++            rpd.colorAttachments[0].loadAction = pass->params.load_target
++                ? MTLLoadActionLoad : MTLLoadActionDontCare;
++            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
++
++            id<MTLRenderCommandEncoder> enc = [cmdbuf renderCommandEncoderWithDescriptor:rpd];
++            [enc setRenderPipelineState:p->rps];
++
++            [enc setViewport:(MTLViewport) {
++                .originX = params->viewport.x0,
++                .originY = params->viewport.y0,
++                .width   = pl_rect_w(params->viewport),
++                .height  = pl_rect_h(params->viewport),
++                .znear   = 0.0,
++                .zfar    = 1.0,
++            }];
++
++            [enc setScissorRect:(MTLScissorRect) {
++                .x      = params->scissors.x0,
++                .y      = params->scissors.y0,
++                .width  = pl_rect_w(params->scissors),
++                .height = pl_rect_h(params->scissors),
++            }];
++
++            for (int i = 0; i < pass->params.num_descriptors; i++) {
++                mtl_bind_desc(gpu, enc, false, &pass->params.descriptors[i],
++                              &params->desc_bindings[i]);
++            }
++
++            if (pass->params.push_constants_size) {
++                memcpy(p->pushc, params->push_constants,
++                       pass->params.push_constants_size);
++                [enc setVertexBytes:p->pushc length:p->pushc_size
++                            atIndex:MTL_PUSHC_INDEX];
++                [enc setFragmentBytes:p->pushc length:p->pushc_size
++                              atIndex:MTL_PUSHC_INDEX];
++            }
++
++            if (params->vertex_data) {
++                const size_t size = pl_vertex_buf_size(params);
++                if (size <= 4096) {
++                    [enc setVertexBytes:params->vertex_data
++                                 length:size
++                                atIndex:MTL_VBUF_INDEX];
++                } else {
++                    vbuf_tmp = [ctx->dev newBufferWithBytes:params->vertex_data
++                                                     length:size
++                                                    options:MTLResourceStorageModeShared];
++                    [enc setVertexBuffer:vbuf_tmp offset:0 atIndex:MTL_VBUF_INDEX];
++                }
++            } else {
++                struct pl_buf_mtl *bufp = PL_PRIV(params->vertex_buf);
++                [enc setVertexBuffer:bufp->buf
++                              offset:params->buf_offset
++                             atIndex:MTL_VBUF_INDEX];
++            }
++
++            const MTLIndexType index_type = params->index_fmt == PL_INDEX_UINT32
++                ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
++
++            if (params->index_data) {
++                ibuf_tmp = [ctx->dev newBufferWithBytes:params->index_data
++                                                 length:pl_index_buf_size(params)
++                                                options:MTLResourceStorageModeShared];
++                [enc drawIndexedPrimitives:p->prim
++                                indexCount:params->vertex_count
++                                 indexType:index_type
++                               indexBuffer:ibuf_tmp
++                         indexBufferOffset:0];
++            } else if (params->index_buf) {
++                struct pl_buf_mtl *bufp = PL_PRIV(params->index_buf);
++                [enc drawIndexedPrimitives:p->prim
++                                indexCount:params->vertex_count
++                                 indexType:index_type
++                               indexBuffer:bufp->buf
++                         indexBufferOffset:params->index_offset];
++            } else {
++                [enc drawPrimitives:p->prim
++                         vertexStart:0
++                         vertexCount:params->vertex_count];
++            }
++
++            [enc endEncoding];
++        }
++
++#if TARGET_OS_OSX
++        // Keep CPU views coherent after GPU writes on managed storage
++        id<MTLBlitCommandEncoder> sync = nil;
++        #define MTL_SYNC_MANAGED(mtltex)                                    \
++            do {                                                            \
++                if ((mtltex).storageMode == MTLStorageModeManaged) {        \
++                    if (!sync)                                              \
++                        sync = [cmdbuf blitCommandEncoder];                 \
++                    [sync synchronizeResource:(mtltex)];                    \
++                }                                                           \
++            } while (0)
++
++        if (pass->params.type == PL_PASS_RASTER) {
++            struct pl_tex_mtl *targetp = PL_PRIV(params->target);
++            MTL_SYNC_MANAGED(targetp->tex);
++        }
++        for (int i = 0; i < pass->params.num_descriptors; i++) {
++            if (pass->params.descriptors[i].type != PL_DESC_STORAGE_IMG)
++                continue;
++            struct pl_tex_mtl *texp = PL_PRIV((pl_tex) params->desc_bindings[i].object);
++            MTL_SYNC_MANAGED(texp->tex);
++        }
++        if (sync)
++            [sync endEncoding];
++        #undef MTL_SYNC_MANAGED
++#endif
++
++        // Release the one-shot upload buffers once the GPU is done with them
++        if (vbuf_tmp || ibuf_tmp) {
++            [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++                [vbuf_tmp release];
++                [ibuf_tmp release];
++            }];
++        }
++
++        struct mtl_pending use = mtl_commit(ctx, cmdbuf);
++        mtl_timer_record(params->timer, &use);
++
++        // Track the last GPU use of everything this pass touches, so CPU
++        // accesses and polls can synchronize against it
++        for (int i = 0; i < pass->params.num_descriptors; i++) {
++            const struct pl_desc *desc = &pass->params.descriptors[i];
++            const struct pl_desc_binding *db = &params->desc_bindings[i];
++            switch (desc->type) {
++            case PL_DESC_SAMPLED_TEX:
++            case PL_DESC_STORAGE_IMG: {
++                struct pl_tex_mtl *texp = PL_PRIV((pl_tex) db->object);
++                mtl_mark_pending(&texp->pending, &use);
++                break;
++            }
++            case PL_DESC_BUF_UNIFORM:
++            case PL_DESC_BUF_STORAGE: {
++                struct pl_buf_mtl *bufp = PL_PRIV((pl_buf) db->object);
++                mtl_mark_pending(&bufp->pending, &use);
++                break;
++            }
++            default:
++                break;
++            }
++        }
++
++        if (pass->params.type == PL_PASS_RASTER) {
++            struct pl_tex_mtl *targetp = PL_PRIV(params->target);
++            mtl_mark_pending(&targetp->pending, &use);
++
++            if (params->vertex_buf) {
++                struct pl_buf_mtl *bufp = PL_PRIV(params->vertex_buf);
++                mtl_mark_pending(&bufp->pending, &use);
++            }
++            if (params->index_buf) {
++                struct pl_buf_mtl *bufp = PL_PRIV(params->index_buf);
++                mtl_mark_pending(&bufp->pending, &use);
++            }
++        }
++
++        mtl_pending_release(&use);
++    }
++}
+diff --git a/src/metal/gpu_tex.m b/src/metal/gpu_tex.m
+new file mode 100644
+index 00000000..95a1c90d
+--- /dev/null
++++ b/src/metal/gpu_tex.m
+@@ -0,0 +1,453 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "common.h"
++
++static MTLRegion mtl_tex_region(const struct pl_tex_transfer_params *params)
++{
++    const pl_rect3d *rc = &params->rc;
++    return MTLRegionMake3D(rc->x0, rc->y0, rc->z0,
++                           pl_rect_w(*rc),
++                           PL_MAX(pl_rect_h(*rc), 1),
++                           PL_MAX(pl_rect_d(*rc), 1));
++}
++
++// Metal expects 0 for the pitches of the missing texture dimensions
++static void mtl_tex_pitches(pl_tex tex, const struct pl_tex_transfer_params *params,
++                            size_t *row_pitch, size_t *depth_pitch)
++{
++    *row_pitch = tex->params.h ? params->row_pitch : 0;
++    *depth_pitch = tex->params.d ? params->depth_pitch : 0;
++}
++
++pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    const struct pl_fmt_mtl *fmtp = PL_PRIV(params->format);
++
++    if (fmtp->mtl_fmt == MTLPixelFormatInvalid) {
++        PL_ERR(gpu, "Format %s is vertex-only, not usable for textures!",
++               params->format->name);
++        return NULL;
++    }
++
++    if (params->import_handle) {
++        pl_assert(params->import_handle == PL_HANDLE_MTL_TEX);
++        id<MTLTexture> mtex = (id<MTLTexture>) params->shared_mem.handle.handle;
++        if (!mtex) {
++            PL_ERR(gpu, "No texture handle given to import!");
++            return NULL;
++        }
++
++        if (mtex.pixelFormat != fmtp->mtl_fmt) {
++            PL_ERR(gpu, "Imported texture pixel format %lu does not match "
++                   "format %s!", (unsigned long) mtex.pixelFormat,
++                   params->format->name);
++            return NULL;
++        }
++
++        if (mtex.width != (NSUInteger) params->w ||
++            mtex.height != (NSUInteger) PL_MAX(params->h, 1) ||
++            mtex.depth != (NSUInteger) PL_MAX(params->d, 1))
++        {
++            PL_ERR(gpu, "Imported texture size %dx%dx%d does not match "
++                   "%dx%dx%d!", (int) mtex.width, (int) mtex.height,
++                   (int) mtex.depth, params->w, params->h, params->d);
++            return NULL;
++        }
++
++        const MTLTextureType expected = params->d ? MTLTextureType3D :
++                                        params->h ? MTLTextureType2D :
++                                                    MTLTextureType1D;
++        if (mtex.textureType != expected || mtex.arrayLength > 1 ||
++            mtex.mipmapLevelCount > 1 || mtex.sampleCount > 1)
++        {
++            PL_ERR(gpu, "Imported textures must be plain (non-array, "
++                   "non-mipmapped, non-multisampled) 1D/2D/3D textures!");
++            return NULL;
++        }
++
++        struct pl_tex_t *tex = pl_zalloc_obj(NULL, tex, struct pl_tex_mtl);
++        struct pl_tex_mtl *texp = PL_PRIV(tex);
++        texp->tex = [mtex retain];
++        tex->params = *params;
++        tex->params.initial_data = NULL;
++        tex->sampler_type = PL_SAMPLER_NORMAL;
++        return tex;
++    }
++
++    struct pl_tex_t *tex = pl_zalloc_obj(NULL, tex, struct pl_tex_mtl);
++    tex->params = *params;
++    tex->params.initial_data = NULL;
++    tex->sampler_type = PL_SAMPLER_NORMAL;
++
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++
++    @autoreleasepool {
++        MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
++        desc.pixelFormat = fmtp->mtl_fmt;
++        desc.textureType = params->d ? MTLTextureType3D :
++                           params->h ? MTLTextureType2D : MTLTextureType1D;
++        desc.width  = params->w;
++        desc.height = PL_MAX(params->h, 1);
++        desc.depth  = PL_MAX(params->d, 1);
++        desc.mipmapLevelCount = 1;
++        desc.sampleCount = 1;
++        desc.arrayLength = 1;
++
++        MTLStorageMode storage = MTLStorageModeShared;
++#if TARGET_OS_OSX
++        // Discrete-GPU Macs cannot allocate shared-storage textures
++        if (!ctx->dev.hasUnifiedMemory)
++            storage = MTLStorageModeManaged;
++#endif
++        desc.storageMode = storage;
++
++        MTLTextureUsage usage = 0;
++        if (params->sampleable)
++            usage |= MTLTextureUsageShaderRead;
++        if (params->renderable)
++            usage |= MTLTextureUsageRenderTarget;
++        if (params->storable)
++            usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++        // Clears and scaling blits run as render passes; scaling blits also
++        // sample the source
++        if (params->blit_dst)
++            usage |= MTLTextureUsageRenderTarget;
++        if (params->blit_src)
++            usage |= MTLTextureUsageShaderRead;
++        desc.usage = usage ? usage : MTLTextureUsageShaderRead;
++
++        p->tex = [ctx->dev newTextureWithDescriptor:desc];
++        [desc release];
++    }
++
++    if (!p->tex) {
++        PL_ERR(gpu, "Failed creating %dx%dx%d texture with format %s!",
++               params->w, params->h, params->d, params->format->name);
++        pl_free(tex);
++        return NULL;
++    }
++
++    if (params->initial_data) {
++        pl_fmt fmt = params->format;
++        size_t row_pitch = (size_t) params->w * fmt->texel_size;
++        bool ok = mtl_tex_upload(gpu, &(struct pl_tex_transfer_params) {
++            .tex = tex,
++            .rc = {
++                .x1 = params->w,
++                .y1 = PL_MAX(params->h, 1),
++                .z1 = PL_MAX(params->d, 1),
++            },
++            .row_pitch = row_pitch,
++            .depth_pitch = row_pitch * PL_MAX(params->h, 1),
++            .ptr = (void *) params->initial_data,
++        });
++
++        if (!ok) {
++            mtl_tex_destroy(gpu, tex);
++            return NULL;
++        }
++    }
++
++    return tex;
++}
++
++void mtl_tex_destroy(pl_gpu gpu, pl_tex tex)
++{
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++    // In-flight command buffers keep the MTLTexture itself alive
++    mtl_pending_release(&p->pending);
++    [p->tex release];
++    pl_free((void *) tex);
++}
++
++bool mtl_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++    return mtl_pending_wait_timeout(ctx, &p->pending, timeout);
++}
++
++pl_tex pl_mtl_wrap(pl_gpu gpu, const struct pl_mtl_wrap_params *params)
++{
++    id<MTLTexture> mtex = params->tex;
++
++    pl_fmt fmt = NULL;
++    for (int i = 0; i < gpu->num_formats; i++) {
++        const struct pl_fmt_mtl *fmtp = PL_PRIV(gpu->formats[i]);
++        if (fmtp->mtl_fmt != MTLPixelFormatInvalid &&
++            fmtp->mtl_fmt == mtex.pixelFormat)
++        {
++            fmt = gpu->formats[i];
++            break;
++        }
++    }
++
++    if (!fmt) {
++        PL_ERR(gpu, "Failed mapping MTLPixelFormat %lu to a pl_fmt!",
++               (unsigned long) mtex.pixelFormat);
++        return NULL;
++    }
++
++    if (mtex.textureType != MTLTextureType1D &&
++        mtex.textureType != MTLTextureType2D &&
++        mtex.textureType != MTLTextureType3D)
++    {
++        PL_ERR(gpu, "Only plain 1D/2D/3D textures can be wrapped!");
++        return NULL;
++    }
++
++    if (mtex.mipmapLevelCount > 1 || mtex.sampleCount > 1 || mtex.arrayLength > 1) {
++        PL_ERR(gpu, "Mipmapped, multisampled or array textures cannot be "
++               "wrapped!");
++        return NULL;
++    }
++
++    struct pl_tex_t *tex = pl_zalloc_obj(NULL, tex, struct pl_tex_mtl);
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++    p->tex = [mtex retain];
++
++    const MTLTextureUsage usage = mtex.usage;
++    const bool host_access = mtex.storageMode != MTLStorageModePrivate;
++
++    tex->sampler_type = PL_SAMPLER_NORMAL;
++    tex->params = (struct pl_tex_params) {
++        .w = mtex.width,
++        .h = mtex.textureType != MTLTextureType1D ? mtex.height : 0,
++        .d = mtex.textureType == MTLTextureType3D ? mtex.depth : 0,
++        .format        = fmt,
++        .sampleable    = (usage & MTLTextureUsageShaderRead) &&
++                         (fmt->caps & PL_FMT_CAP_SAMPLEABLE),
++        .renderable    = (usage & MTLTextureUsageRenderTarget) &&
++                         (fmt->caps & PL_FMT_CAP_RENDERABLE),
++        .storable      = (usage & MTLTextureUsageShaderWrite) &&
++                         (fmt->caps & PL_FMT_CAP_STORABLE),
++        .blit_src      = fmt->caps & PL_FMT_CAP_BLITTABLE,
++        .blit_dst      = (usage & MTLTextureUsageRenderTarget) &&
++                         (fmt->caps & PL_FMT_CAP_BLITTABLE),
++        .host_writable = host_access,
++        .host_readable = host_access,
++        .debug_tag     = PL_DEBUG_TAG,
++    };
++
++    return tex;
++}
++
++void mtl_tex_clear_ex(pl_gpu gpu, pl_tex tex, const union pl_clear_color color)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++
++    MTLClearColor cc;
++    switch (tex->params.format->type) {
++    case PL_FMT_UINT:
++        cc = MTLClearColorMake(color.u[0], color.u[1], color.u[2], color.u[3]);
++        break;
++    case PL_FMT_SINT:
++        cc = MTLClearColorMake(color.i[0], color.i[1], color.i[2], color.i[3]);
++        break;
++    default:
++        cc = MTLClearColorMake(color.f[0], color.f[1], color.f[2], color.f[3]);
++        break;
++    }
++
++    @autoreleasepool {
++        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
++        rpd.colorAttachments[0].texture = p->tex;
++        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
++        rpd.colorAttachments[0].clearColor = cc;
++        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
++
++        id<MTLRenderCommandEncoder> enc = [cmdbuf renderCommandEncoderWithDescriptor:rpd];
++        [enc endEncoding];
++
++#if TARGET_OS_OSX
++        if (p->tex.storageMode == MTLStorageModeManaged) {
++            id<MTLBlitCommandEncoder> blit = [cmdbuf blitCommandEncoder];
++            [blit synchronizeResource:p->tex];
++            [blit endEncoding];
++        }
++#endif
++
++        struct mtl_pending use = mtl_commit(ctx, cmdbuf);
++        mtl_mark_pending(&p->pending, &use);
++        mtl_pending_release(&use);
++    }
++}
++
++void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    struct pl_tex_mtl *srcp = PL_PRIV(params->src);
++    struct pl_tex_mtl *dstp = PL_PRIV(params->dst);
++
++    const pl_rect3d src_rc = params->src_rc, dst_rc = params->dst_rc;
++    const int sw = pl_rect_w(src_rc), sh = pl_rect_h(src_rc), sd = pl_rect_d(src_rc);
++    const int dw = pl_rect_w(dst_rc), dh = pl_rect_h(dst_rc), dd = pl_rect_d(dst_rc);
++
++    // Same size, same pixel format, no flips: a plain blit-encoder copy.
++    // Everything else (scaling, mirroring, format casts) goes through the
++    // shared raster-pass helper.
++    if (srcp->tex.pixelFormat == dstp->tex.pixelFormat &&
++        sw == dw && sh == dh && sd == dd && sw > 0 && sh >= 0 && sd >= 0)
++    {
++        struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++            [enc copyFromTexture:srcp->tex
++                     sourceSlice:0
++                     sourceLevel:0
++                    sourceOrigin:MTLOriginMake(src_rc.x0, src_rc.y0, src_rc.z0)
++                      sourceSize:MTLSizeMake(sw, PL_MAX(sh, 1), PL_MAX(sd, 1))
++                       toTexture:dstp->tex
++                destinationSlice:0
++                destinationLevel:0
++              destinationOrigin:MTLOriginMake(dst_rc.x0, dst_rc.y0, dst_rc.z0)];
++#if TARGET_OS_OSX
++            if (dstp->tex.storageMode == MTLStorageModeManaged)
++                [enc synchronizeResource:dstp->tex];
++#endif
++        });
++        mtl_mark_pending(&srcp->pending, &use);
++        mtl_mark_pending(&dstp->pending, &use);
++        mtl_pending_release(&use);
++        return;
++    }
++
++    pl_tex_blit_raster(gpu, params);
++}
++
++bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    pl_tex tex = params->tex;
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++    pl_fmt fmt = tex->params.format;
++
++    const MTLRegion region = mtl_tex_region(params);
++    size_t row_pitch, depth_pitch;
++    mtl_tex_pitches(tex, params, &row_pitch, &depth_pitch);
++
++    if (params->buf) {
++        struct pl_buf_mtl *bufp = PL_PRIV(params->buf);
++
++        // The blit encoder requires texel-aligned pitches and offsets; fall
++        // back to the CPU path through the shared-storage contents otherwise
++        if (params->row_pitch % fmt->texel_size == 0 &&
++            params->buf_offset % fmt->texel_size == 0)
++        {
++            struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++                [enc copyFromBuffer:bufp->buf
++                       sourceOffset:params->buf_offset
++                  sourceBytesPerRow:params->row_pitch
++                sourceBytesPerImage:params->depth_pitch
++                         sourceSize:region.size
++                          toTexture:p->tex
++                   destinationSlice:0
++                   destinationLevel:0
++                  destinationOrigin:region.origin];
++#if TARGET_OS_OSX
++                // Keep the CPU view coherent after a GPU write on managed storage
++                if (p->tex.storageMode == MTLStorageModeManaged)
++                    [enc synchronizeResource:p->tex];
++#endif
++            });
++            mtl_mark_pending(&bufp->pending, &use);
++            mtl_mark_pending(&p->pending, &use);
++            mtl_timer_record(params->timer, &use);
++            mtl_pending_release(&use);
++            return true;
++        }
++
++        mtl_pending_wait(ctx, &bufp->pending);
++        mtl_pending_wait(ctx, &p->pending);
++        const uint8_t *src = (const uint8_t *) bufp->buf.contents + params->buf_offset;
++        [p->tex replaceRegion:region
++                  mipmapLevel:0
++                        slice:0
++                    withBytes:src
++                  bytesPerRow:row_pitch
++                bytesPerImage:depth_pitch];
++        return true;
++    }
++
++    mtl_pending_wait(ctx, &p->pending);
++    [p->tex replaceRegion:region
++              mipmapLevel:0
++                    slice:0
++                withBytes:params->ptr
++              bytesPerRow:row_pitch
++            bytesPerImage:depth_pitch];
++    return true;
++}
++
++bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    pl_tex tex = params->tex;
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++    pl_fmt fmt = tex->params.format;
++
++    const MTLRegion region = mtl_tex_region(params);
++    size_t row_pitch, depth_pitch;
++    mtl_tex_pitches(tex, params, &row_pitch, &depth_pitch);
++
++    if (params->buf) {
++        struct pl_buf_mtl *bufp = PL_PRIV(params->buf);
++
++        if (params->row_pitch % fmt->texel_size == 0 &&
++            params->buf_offset % fmt->texel_size == 0)
++        {
++            struct mtl_pending use = mtl_blit_submit(ctx, ^(id<MTLBlitCommandEncoder> enc) {
++                [enc copyFromTexture:p->tex
++                         sourceSlice:0
++                         sourceLevel:0
++                        sourceOrigin:region.origin
++                          sourceSize:region.size
++                            toBuffer:bufp->buf
++                   destinationOffset:params->buf_offset
++              destinationBytesPerRow:params->row_pitch
++            destinationBytesPerImage:params->depth_pitch];
++            });
++            mtl_mark_pending(&p->pending, &use);
++            mtl_mark_pending(&bufp->pending, &use);
++            mtl_timer_record(params->timer, &use);
++            mtl_pending_release(&use);
++            return true;
++        }
++
++        mtl_pending_wait(ctx, &p->pending);
++        mtl_pending_wait(ctx, &bufp->pending);
++        uint8_t *dst = (uint8_t *) bufp->buf.contents + params->buf_offset;
++        [p->tex getBytes:dst
++             bytesPerRow:row_pitch
++           bytesPerImage:depth_pitch
++              fromRegion:region
++             mipmapLevel:0
++                   slice:0];
++        return true;
++    }
++
++    mtl_pending_wait(ctx, &p->pending);
++    [p->tex getBytes:params->ptr
++         bytesPerRow:row_pitch
++       bytesPerImage:depth_pitch
++          fromRegion:region
++         mipmapLevel:0
++               slice:0];
++    return true;
++}
+diff --git a/src/metal/meson.build b/src/metal/meson.build
+new file mode 100644
+index 00000000..73f2cead
+--- /dev/null
++++ b/src/metal/meson.build
+@@ -0,0 +1,53 @@
++metal = get_option('metal')
++metal = metal.require(host_machine.system() == 'darwin',
++                      error_message: 'Metal requires an Apple platform')
++
++if metal.allowed()
++  metal = metal.require(add_languages('objc', native: false, required: metal))
++endif
++
++metal_deps = dependency('appleframeworks',
++                        modules: ['Metal', 'Foundation', 'QuartzCore', 'CoreGraphics', 'IOSurface'],
++                        required: metal)
++metal = metal.require(metal_deps.found())
++
++# SPIRV-Cross provides the SPIR-V -> MSL cross-compilation for the shader path
++metal_spvc = disabler()
++if metal.allowed()
++  metal_spvc = dependency('spirv-cross-c-shared', version: '>=0.29.0', required: false)
++  if not metal_spvc.found()
++    # Homebrew ships only the static spirv-cross-c, whose pkg-config file does
++    # not declare the sibling archives it needs at link time
++    metal_spvc = dependency('spirv-cross-c', version: '>=0.29.0', required: metal)
++    if metal_spvc.found()
++      spvc_libdir = metal_spvc.get_variable(pkgconfig: 'libdir', default_value: '')
++      spvc_extra = []
++      foreach l : ['spirv-cross-msl', 'spirv-cross-hlsl', 'spirv-cross-glsl',
++                   'spirv-cross-reflect', 'spirv-cross-cpp', 'spirv-cross-util',
++                   'spirv-cross-core']
++        spvc_extra += cxx.find_library(l, dirs: spvc_libdir, required: false)
++      endforeach
++      metal_spvc = declare_dependency(dependencies: [metal_spvc] + spvc_extra)
++    endif
++  endif
++  metal = metal.require(metal_spvc.found())
++endif
++
++components.set('metal', metal.allowed())
++if metal.allowed()
++  # Mirror the project-wide C warning setup for the Objective-C sources
++  add_project_arguments(build_opts + c_opts, language: 'objc')
++  build_deps += [metal_deps, metal_spvc]
++  tests += ['metal.c', 'metal_swapchain.m']
++  sources += [
++    'metal/context.m',
++    'metal/formats.m',
++    'metal/gpu.m',
++    'metal/gpu_buf.m',
++    'metal/gpu_pass.m',
++    'metal/gpu_tex.m',
++    'metal/swapchain.m',
++  ]
++else
++  sources += 'metal/stubs.c'
++endif
+diff --git a/src/metal/stubs.c b/src/metal/stubs.c
+new file mode 100644
+index 00000000..7867aac9
+--- /dev/null
++++ b/src/metal/stubs.c
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "../common.h"
++#include "log.h"
++
++#include <libplacebo/metal.h>
++
++const struct pl_mtl_params pl_mtl_default_params = { PL_MTL_DEFAULTS };
++
++pl_mtl pl_mtl_create(pl_log log, const struct pl_mtl_params *params)
++{
++    pl_fatal(log, "libplacebo compiled without Metal support!");
++    return NULL;
++}
++
++void pl_mtl_destroy(pl_mtl *pmtl)
++{
++    pl_mtl mtl = *pmtl;
++    pl_assert(!mtl);
++}
++
++pl_mtl pl_mtl_get(pl_gpu gpu)
++{
++    return NULL;
++}
++
++pl_swapchain pl_mtl_create_swapchain(pl_mtl mtl,
++    const struct pl_mtl_swapchain_params *params)
++{
++    pl_unreachable();
++}
++
++void pl_mtl_swapchain_set_frame_mirror_crop(pl_swapchain sw, int x, int y,
++                                            int w, int h)
++{
++    // no-op on non-Metal swapchains
++}
++
++pl_tex pl_mtl_wrap(pl_gpu gpu, const struct pl_mtl_wrap_params *params)
++{
++    pl_unreachable();
++}
+diff --git a/src/metal/swapchain.m b/src/metal/swapchain.m
+new file mode 100644
+index 00000000..2a4b5176
+--- /dev/null
++++ b/src/metal/swapchain.m
+@@ -0,0 +1,614 @@
++/*
++ * This file is part of libplacebo.
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * libplacebo is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <IOSurface/IOSurfaceRef.h>
++
++#include "common.h"
++
++#include "../pl_thread.h"
++
++// Round-robin pool of IOSurface-backed textures in the swapchain's format,
++// owned by the swapchain and handed to the frame-mirror callback
++struct mtl_sw_pool {
++    IOSurfaceRef surfaces[3];
++    pl_tex textures[3];
++    MTLPixelFormat pixfmt;
++    int w, h;
++    int idx;
++};
++
++struct mtl_sw_priv {
++    struct pl_sw_fns impl;
++    struct mtl_ctx *ctx;
++    CAMetalLayer *layer;
++    pl_mutex lock;
++
++    // current target configuration (see mtl_sw_configure)
++    pl_fmt fbo_fmt;
++    struct pl_color_space csp;
++
++    // in-flight frame state (between start_frame and submit_frame); the fbo
++    // is borrowed from the mirror pool for offscreen frames
++    id<CAMetalDrawable> drawable;
++    pl_tex fbo;
++    bool fbo_borrowed;
++
++    // most recently committed present, drained on destroy
++    id<MTLCommandBuffer> last_present;
++
++    // optional frame-mirror callback (see pl_mtl_swapchain_params.frame_callback)
++    pl_mtl_frame_cb frame_cb;
++    void *frame_cb_priv;
++
++    // in-flight mirror callback invocations, drained on destroy
++    pl_cond mirror_drained;
++    int mirror_inflight;
++
++    // full-frame mirror pool: blit target for mirrored drawable frames, and
++    // render target when the layer cannot vend drawables (e.g. the app is
++    // backgrounded with Picture in Picture active)
++    struct mtl_sw_pool mirror_pool;
++
++    // IOSurface of the in-flight offscreen frame (NULL when rendering to a drawable)
++    IOSurfaceRef frame_surface;
++
++    // mirror crop in surface pixels (empty = full frame), see
++    // pl_mtl_swapchain_set_frame_mirror_crop
++    struct pl_rect2d mirror_crop;
++
++    // cropped-mirror pool: blit targets handed to the callback when a crop is set
++    struct mtl_sw_pool crop_pool;
++};
++
++static const struct pl_sw_fns mtl_sw_fns;
++
++static void mtl_sw_pool_release(pl_swapchain sw, struct mtl_sw_pool *pool);
++
++static pl_fmt mtl_sw_find_fmt(pl_gpu gpu, MTLPixelFormat pixfmt)
++{
++    for (int i = 0; i < gpu->num_formats; i++) {
++        const struct pl_fmt_mtl *fmtp = PL_PRIV(gpu->formats[i]);
++        if (fmtp->mtl_fmt == pixfmt)
++            return gpu->formats[i];
++    }
++
++    return NULL;
++}
++
++// (Re)configures the layer's pixel format and color space for the hinted
++// input color space, falling back to SDR for anything unsupported
++static void mtl_sw_configure(pl_swapchain sw, const struct pl_color_space *csp)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    CAMetalLayer *layer = p->layer;
++
++    MTLPixelFormat pixfmt = MTLPixelFormatBGRA8Unorm;
++    CFStringRef space = kCGColorSpaceSRGB;
++    bool edr = false;
++    struct pl_color_space out = pl_color_space_monitor;
++    const char *desc = "SDR";
++
++    if (csp && pl_color_transfer_is_hdr(csp->transfer)) {
++        if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
++            switch (csp->transfer) {
++            case PL_COLOR_TRC_PQ:
++                pixfmt = MTLPixelFormatBGR10A2Unorm;
++                space = kCGColorSpaceITUR_2100_PQ;
++                edr = true;
++                out = (struct pl_color_space) {
++                    .primaries = PL_COLOR_PRIM_BT_2020,
++                    .transfer = PL_COLOR_TRC_PQ,
++                    .hdr = csp->hdr,
++                };
++                desc = "HDR (PQ)";
++                break;
++            case PL_COLOR_TRC_HLG:
++                pixfmt = MTLPixelFormatBGR10A2Unorm;
++                space = kCGColorSpaceITUR_2100_HLG;
++                edr = true;
++                out = (struct pl_color_space) {
++                    .primaries = PL_COLOR_PRIM_BT_2020,
++                    .transfer = PL_COLOR_TRC_HLG,
++                    .hdr = csp->hdr,
++                };
++                desc = "HDR (HLG)";
++                break;
++            default:
++                break; // e.g. scene-referred HDR curves: keep SDR + tonemap
++            }
++        }
++    }
++
++    pl_fmt fmt = mtl_sw_find_fmt(sw->gpu, pixfmt);
++    if (!fmt) {
++        pl_err(sw->log, "No pl_fmt for the requested swapchain pixel format!");
++        return;
++    }
++
++    @autoreleasepool {
++        layer.pixelFormat = pixfmt;
++        CGColorSpaceRef cgspace = CGColorSpaceCreateWithName(space);
++        layer.colorspace = cgspace;
++        CGColorSpaceRelease(cgspace);
++
++#if TARGET_OS_OSX
++        layer.wantsExtendedDynamicRangeContent = edr;
++#else
++        if (@available(iOS 16.0, tvOS 16.0, *))
++            layer.wantsExtendedDynamicRangeContent = edr;
++#endif
++
++        if (@available(macOS 10.15, iOS 16.0, tvOS 16.0, *)) {
++            CAEDRMetadata *metadata = nil;
++            if (out.transfer == PL_COLOR_TRC_PQ && out.hdr.max_luma > 0) {
++                metadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:out.hdr.min_luma
++                                                           maxLuminance:out.hdr.max_luma
++                                                     opticalOutputScale:10000];
++            } else if (out.transfer == PL_COLOR_TRC_HLG) {
++                metadata = [CAEDRMetadata HLGMetadata];
++            }
++            layer.EDRMetadata = metadata;
++        }
++    }
++
++    if (p->fbo_fmt != fmt)
++        pl_info(sw->log, "Configured swapchain for %s output", desc);
++
++    p->fbo_fmt = fmt;
++    p->csp = out;
++}
++
++pl_swapchain pl_mtl_create_swapchain(pl_mtl mtl,
++                                     const struct pl_mtl_swapchain_params *params)
++{
++    struct mtl_ctx *ctx = PL_PRIV(mtl);
++    pl_gpu gpu = mtl->gpu;
++
++    CAMetalLayer *layer = params->layer;
++    if (!layer) {
++        pl_fatal(ctx->log, "pl_mtl_swapchain_params.layer must be set!");
++        return NULL;
++    }
++
++    struct pl_swapchain_t *sw = pl_zalloc_obj(NULL, sw, struct mtl_sw_priv);
++    sw->log = ctx->log;
++    sw->gpu = gpu;
++
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    p->impl = mtl_sw_fns;
++    p->ctx = ctx;
++    p->layer = [layer retain];
++    p->frame_cb = params->frame_callback;
++    p->frame_cb_priv = params->frame_callback_priv;
++    pl_mutex_init(&p->lock);
++    pl_cond_init(&p->mirror_drained);
++
++    layer.device = ctx->dev;
++    // Drawables must also work as blit destinations, not just render targets
++    layer.framebufferOnly = NO;
++
++    pl_info(ctx->log, "metal: swapchain bound to CAMetalLayer %p (device %s, drawableSize %dx%d)",
++            (void *) layer, ctx->dev.name.UTF8String ? ctx->dev.name.UTF8String : "?",
++            (int) layer.drawableSize.width, (int) layer.drawableSize.height);
++
++    mtl_sw_configure(sw, NULL);
++    if (!p->fbo_fmt) {
++        pl_cond_destroy(&p->mirror_drained);
++        pl_mutex_destroy(&p->lock);
++        [p->layer release];
++        pl_free(sw);
++        return NULL;
++    }
++
++    return sw;
++}
++
++static void mtl_sw_colorspace_hint(pl_swapchain sw, const struct pl_color_space *csp)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    pl_mutex_lock(&p->lock);
++    mtl_sw_configure(sw, csp);
++    pl_mutex_unlock(&p->lock);
++}
++
++static void mtl_sw_destroy(pl_swapchain sw)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++
++    // Drain all outstanding presents. Command buffers on the same queue
++    // complete in FIFO order, so waiting on the last one suffices.
++    [p->last_present waitUntilCompleted];
++    [p->last_present release];
++
++    // Completion handlers can outlive waitUntilCompleted: block until no
++    // mirror callback invocation is still in flight
++    pl_mutex_lock(&p->lock);
++    while (p->mirror_inflight)
++        pl_cond_wait(&p->mirror_drained, &p->lock);
++    pl_mutex_unlock(&p->lock);
++
++    if (p->fbo && !p->fbo_borrowed)
++        pl_tex_destroy(sw->gpu, &p->fbo);
++    [p->drawable release];
++    mtl_sw_pool_release(sw, &p->mirror_pool);
++    mtl_sw_pool_release(sw, &p->crop_pool);
++
++    [p->layer release];
++    pl_cond_destroy(&p->mirror_drained);
++    pl_mutex_destroy(&p->lock);
++    pl_free((void *) sw);
++}
++
++static bool mtl_sw_resize(pl_swapchain sw, int *width, int *height)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    pl_mutex_lock(&p->lock);
++
++    @autoreleasepool {
++        if (*width && *height)
++            p->layer.drawableSize = CGSizeMake(*width, *height);
++
++        const CGSize size = p->layer.drawableSize;
++        *width = size.width;
++        *height = size.height;
++        pl_debug(sw->log, "metal: swapchain resize -> %dx%d", *width, *height);
++    }
++
++    pl_mutex_unlock(&p->lock);
++    return true;
++}
++
++static void mtl_sw_pool_release(pl_swapchain sw, struct mtl_sw_pool *pool)
++{
++    for (int i = 0; i < (int) PL_ARRAY_SIZE(pool->textures); i++) {
++        if (pool->textures[i])
++            pl_tex_destroy(sw->gpu, &pool->textures[i]);
++        if (pool->surfaces[i]) {
++            CFRelease(pool->surfaces[i]);
++            pool->surfaces[i] = NULL;
++        }
++    }
++    *pool = (struct mtl_sw_pool) {0};
++}
++
++// IOSurface pixel format matching a swapchain pixel format, or 0
++static uint32_t mtl_sw_iosurface_fmt(MTLPixelFormat pixfmt)
++{
++    switch (pixfmt) {
++    case MTLPixelFormatBGRA8Unorm:
++        return 0x42475241; // 'BGRA', kCVPixelFormatType_32BGRA
++    case MTLPixelFormatBGR10A2Unorm:
++        return 0x6C313072; // 'l10r', kCVPixelFormatType_ARGB2101010LEPacked
++    default:
++        return 0;
++    }
++}
++
++static bool mtl_sw_pool_ensure(pl_swapchain sw, struct mtl_sw_pool *pool,
++                               int w, int h)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    struct mtl_ctx *ctx = p->ctx;
++    const struct pl_fmt_mtl *fmtp = PL_PRIV(p->fbo_fmt);
++    const MTLPixelFormat pixfmt = fmtp->mtl_fmt;
++    if (pool->w == w && pool->h == h && pool->pixfmt == pixfmt && pool->textures[0])
++        return true;
++
++    mtl_sw_pool_release(sw, pool);
++
++    const uint32_t iosurface_fmt = mtl_sw_iosurface_fmt(pixfmt);
++    if (!iosurface_fmt) {
++        pl_err(sw->log, "metal: no IOSurface pixel format matching swapchain "
++               "format %lu!", (unsigned long) pixfmt);
++        return false;
++    }
++
++    const size_t bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t) w * 4);
++
++    for (int i = 0; i < (int) PL_ARRAY_SIZE(pool->textures); i++) {
++        NSDictionary *props = @{
++            (__bridge NSString *) kIOSurfaceWidth: @(w),
++            (__bridge NSString *) kIOSurfaceHeight: @(h),
++            (__bridge NSString *) kIOSurfaceBytesPerElement: @4,
++            (__bridge NSString *) kIOSurfaceBytesPerRow: @(bpr),
++            (__bridge NSString *) kIOSurfacePixelFormat: @(iosurface_fmt),
++        };
++        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) props);
++        if (!surface)
++            goto fail;
++
++        MTLTextureDescriptor *desc = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:pixfmt
++                                         width:w height:h mipmapped:NO];
++        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        MTLStorageMode storage = MTLStorageModeShared;
++#if TARGET_OS_OSX
++        // Discrete-GPU Macs require managed storage for IOSurface textures
++        if (!ctx->dev.hasUnifiedMemory)
++            storage = MTLStorageModeManaged;
++#endif
++        desc.storageMode = storage;
++        id<MTLTexture> tex = [ctx->dev newTextureWithDescriptor:desc iosurface:surface plane:0];
++        if (!tex) {
++            CFRelease(surface);
++            goto fail;
++        }
++
++        pl_tex wrapped = pl_mtl_wrap(sw->gpu, pl_mtl_wrap_params(.tex = tex));
++        [tex release]; // pl_mtl_wrap holds its own reference
++        if (!wrapped) {
++            CFRelease(surface);
++            goto fail;
++        }
++
++        pool->surfaces[i] = surface;
++        pool->textures[i] = wrapped;
++    }
++
++    pool->pixfmt = pixfmt;
++    pool->w = w;
++    pool->h = h;
++    pool->idx = 0;
++    pl_info(sw->log, "metal: created %dx%d mirror pool", w, h);
++    return true;
++
++fail:
++    pl_err(sw->log, "metal: failed creating the %dx%d mirror pool", w, h);
++    mtl_sw_pool_release(sw, pool);
++    return false;
++}
++
++// Picks the next pool slot, preferring surfaces no consumer still holds
++static int mtl_sw_pool_pick(pl_swapchain sw, struct mtl_sw_pool *pool)
++{
++    const int size = (int) PL_ARRAY_SIZE(pool->surfaces);
++    int idx = pool->idx;
++    for (int i = 0; i < size; i++) {
++        const int cand = (pool->idx + i) % size;
++        if (!IOSurfaceIsInUse(pool->surfaces[cand])) {
++            idx = cand;
++            break;
++        }
++        pl_trace(sw->log, "metal: mirror pool surface %d still in use - skipping", cand);
++    }
++
++    pool->idx = (idx + 1) % size;
++    return idx;
++}
++
++// Fallback target when the layer cannot vend drawables: renders into the
++// mirror pool so the frame callback keeps firing (e.g. Picture in Picture
++// while the app is backgrounded)
++static bool mtl_sw_start_offscreen_frame(pl_swapchain sw,
++                                         struct pl_swapchain_frame *out_frame)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    const CGSize size = p->layer.drawableSize;
++    const int w = size.width, h = size.height;
++    if (w <= 0 || h <= 0)
++        return false;
++
++    if (!mtl_sw_pool_ensure(sw, &p->mirror_pool, w, h))
++        return false;
++
++    const int idx = mtl_sw_pool_pick(sw, &p->mirror_pool);
++
++    p->drawable = nil;
++    p->fbo = p->mirror_pool.textures[idx];
++    p->fbo_borrowed = true;
++    p->frame_surface = p->mirror_pool.surfaces[idx];
++
++    const int bits = p->fbo_fmt->component_depth[0];
++    struct pl_color_repr repr = pl_color_repr_rgb;
++    repr.bits.sample_depth = bits;
++    repr.bits.color_depth = bits;
++
++    *out_frame = (struct pl_swapchain_frame) {
++        .fbo = p->fbo,
++        .flipped = false,
++        .color_repr = repr,
++        .color_space = p->csp,
++    };
++
++    return true;
++}
++
++static bool mtl_sw_start_frame(pl_swapchain sw,
++                               struct pl_swapchain_frame *out_frame)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    pl_mutex_lock(&p->lock);
++
++    @autoreleasepool {
++        // This blocks while all of the layer's drawables are in flight,
++        // which is also what paces the rendering loop
++        id<CAMetalDrawable> drawable = [[p->layer nextDrawable] retain];
++        if (!drawable) {
++            // Normal when the layer is off-screen / backgrounded or its drawable pool is exhausted.
++            // With a frame mirror installed, fall back to the offscreen pool so the mirror keeps
++            // receiving frames (Picture in Picture while backgrounded); otherwise skip the frame,
++            // traced (not warned) so a legitimately paused surface does not spam the log.
++            if (p->frame_cb && mtl_sw_start_offscreen_frame(sw, out_frame)) {
++                pl_mutex_unlock(&p->lock);
++                return true;
++            }
++            pl_trace(sw->log, "metal: nextDrawable returned nil (drawableSize %dx%d) - skipping frame",
++                     (int) p->layer.drawableSize.width, (int) p->layer.drawableSize.height);
++            pl_mutex_unlock(&p->lock);
++            return false;
++        }
++        p->frame_surface = NULL;
++        p->fbo_borrowed = false;
++
++        struct pl_tex_t *fbo = pl_zalloc_obj(NULL, fbo, struct pl_tex_mtl);
++        struct pl_tex_mtl *texp = PL_PRIV(fbo);
++        texp->tex = [drawable.texture retain];
++
++        fbo->sampler_type = PL_SAMPLER_NORMAL;
++        fbo->params = (struct pl_tex_params) {
++            .w          = texp->tex.width,
++            .h          = texp->tex.height,
++            .format     = p->fbo_fmt,
++            .sampleable = true,
++            .renderable = true,
++            .blit_src   = true,
++            .blit_dst   = true,
++            .debug_tag  = PL_DEBUG_TAG,
++        };
++
++        p->drawable = drawable;
++        p->fbo = fbo;
++
++        const int bits = p->fbo_fmt->component_depth[0];
++        struct pl_color_repr repr = pl_color_repr_rgb;
++        repr.bits.sample_depth = bits;
++        repr.bits.color_depth = bits;
++
++        *out_frame = (struct pl_swapchain_frame) {
++            .fbo = fbo,
++            .flipped = false,
++            .color_repr = repr,
++            .color_space = p->csp,
++        };
++    }
++
++    pl_mutex_unlock(&p->lock);
++    return true;
++}
++
++static bool mtl_sw_submit_frame(pl_swapchain sw)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    struct mtl_ctx *ctx = p->ctx;
++    pl_mutex_lock(&p->lock);
++
++    @autoreleasepool {
++        id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++        if (p->drawable)
++            [cmdbuf presentDrawable:p->drawable];
++
++        // Mirror the frame into a pool surface (the crop region with a crop
++        // set) and hand it to the callback once the GPU has finished. The
++        // pools follow the swapchain's format, so the blits are plain copies.
++        if (p->frame_cb) {
++            IOSurfaceRef surface = NULL;
++            int w = p->fbo->params.w;
++            int h = p->fbo->params.h;
++
++            struct pl_rect2d crop = p->mirror_crop;
++            crop.x0 = PL_CLAMP(crop.x0, 0, p->fbo->params.w);
++            crop.x1 = PL_CLAMP(crop.x1, 0, p->fbo->params.w);
++            crop.y0 = PL_CLAMP(crop.y0, 0, p->fbo->params.h);
++            crop.y1 = PL_CLAMP(crop.y1, 0, p->fbo->params.h);
++            const int cw = pl_rect_w(crop), ch = pl_rect_h(crop);
++            const bool cropped = cw > 0 && ch > 0 &&
++                !(cw == p->fbo->params.w && ch == p->fbo->params.h);
++
++            if (cropped && mtl_sw_pool_ensure(sw, &p->crop_pool, cw, ch)) {
++                const int idx = mtl_sw_pool_pick(sw, &p->crop_pool);
++                pl_tex_blit(sw->gpu, &(struct pl_tex_blit_params) {
++                    .src    = p->fbo,
++                    .dst    = p->crop_pool.textures[idx],
++                    .src_rc = { crop.x0, crop.y0, 0, crop.x1, crop.y1, 1 },
++                    .dst_rc = { 0, 0, 0, cw, ch, 1 },
++                });
++                surface = p->crop_pool.surfaces[idx];
++                w = cw;
++                h = ch;
++            } else if (p->frame_surface) {
++                // Offscreen frames are already rendered into a pool surface
++                surface = p->frame_surface;
++            } else if (mtl_sw_pool_ensure(sw, &p->mirror_pool, w, h)) {
++                // Never hand out the drawable's own backing surface: Core
++                // Animation recycles it while the consumer may still show it
++                const int idx = mtl_sw_pool_pick(sw, &p->mirror_pool);
++                pl_tex_blit(sw->gpu, &(struct pl_tex_blit_params) {
++                    .src = p->fbo,
++                    .dst = p->mirror_pool.textures[idx],
++                });
++                surface = p->mirror_pool.surfaces[idx];
++            }
++
++            if (surface) {
++                // The mirror blits committed before this command buffer, so
++                // FIFO order guarantees they finish before the handler fires
++                CFRetain(surface);
++                const pl_mtl_frame_cb cb = p->frame_cb;
++                void *const cb_priv = p->frame_cb_priv;
++                const int cb_w = w, cb_h = h;
++                const struct pl_color_space cb_csp = p->csp;
++                p->mirror_inflight++;
++                [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> buf) {
++                    cb(cb_priv, (void *) surface, cb_w, cb_h, &cb_csp);
++                    CFRelease(surface);
++                    pl_mutex_lock(&p->lock);
++                    p->mirror_inflight--;
++                    pl_cond_signal(&p->mirror_drained);
++                    pl_mutex_unlock(&p->lock);
++                }];
++            }
++        }
++
++        struct mtl_pending use = mtl_commit(ctx, cmdbuf);
++        [p->last_present release];
++        p->last_present = [use.cmdbuf retain];
++        mtl_pending_release(&use);
++    }
++
++    if (p->fbo_borrowed) {
++        p->fbo = NULL;
++        p->fbo_borrowed = false;
++    } else {
++        pl_tex_destroy(sw->gpu, &p->fbo);
++    }
++    [p->drawable release];
++    p->drawable = nil;
++    p->frame_surface = NULL;
++
++    pl_mutex_unlock(&p->lock);
++    return true;
++}
++
++static void mtl_sw_swap_buffers(pl_swapchain sw)
++{
++    // Pacing happens in `nextDrawable`, which blocks while the layer's
++    // drawable pool is exhausted
++}
++
++static const struct pl_sw_fns mtl_sw_fns = {
++    .destroy          = mtl_sw_destroy,
++    .resize           = mtl_sw_resize,
++    .colorspace_hint  = mtl_sw_colorspace_hint,
++    .start_frame      = mtl_sw_start_frame,
++    .submit_frame     = mtl_sw_submit_frame,
++    .swap_buffers     = mtl_sw_swap_buffers,
++};
++
++void pl_mtl_swapchain_set_frame_mirror_crop(pl_swapchain sw, int x, int y, int w, int h)
++{
++    struct mtl_sw_priv *p = PL_PRIV(sw);
++    if (p->impl.start_frame != mtl_sw_start_frame)
++        return; // not a Metal swapchain
++
++    pl_mutex_lock(&p->lock);
++    if (w > 0 && h > 0) {
++        p->mirror_crop = (struct pl_rect2d) { x, y, x + w, y + h };
++    } else {
++        p->mirror_crop = (struct pl_rect2d) {0};
++    }
++    pl_mutex_unlock(&p->lock);
++}
+diff --git a/src/tests/meson.build b/src/tests/meson.build
+index d5a7ed6c..fc87060c 100644
+--- a/src/tests/meson.build
++++ b/src/tests/meson.build
+@@ -1,5 +1,5 @@
+ gpu_tests = [
+-  'vulkan.c', 'opengl_surfaceless.c', 'd3d11.c', 'dummy.c'
++  'vulkan.c', 'opengl_surfaceless.c', 'd3d11.c', 'metal.c', 'dummy.c'
+ ]
+ 
+ ts = []
+diff --git a/src/tests/metal.c b/src/tests/metal.c
+new file mode 100644
+index 00000000..0c852825
+--- /dev/null
++++ b/src/tests/metal.c
+@@ -0,0 +1,30 @@
++#include "gpu_tests.h"
++
++#include <libplacebo/metal.h>
++
++int main()
++{
++    pl_log log = pl_test_logger();
++    pl_mtl mtl = pl_mtl_create(log, NULL);
++    if (!mtl)
++        return SKIP;
++
++    pl_gpu gpu = mtl->gpu;
++    REQUIRE(gpu);
++    REQUIRE(gpu->num_formats > 0);
++    REQUIRE_CMP(gpu->glsl.version, ==, 450, "d");
++    REQUIRE(gpu->limits.max_tex_2d_dim >= 8192);
++
++    // The p010/norm16 story: 16-bit unorm formats must exist and filter
++    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16,
++                             PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
++    REQUIRE(fmt);
++
++    pl_buffer_tests(gpu);
++    pl_texture_tests(gpu);
++    gpu_shader_tests(gpu);
++
++    pl_mtl_destroy(&mtl);
++    pl_log_destroy(&log);
++    return 0;
++}
+diff --git a/src/tests/metal_swapchain.m b/src/tests/metal_swapchain.m
+new file mode 100644
+index 00000000..958f75a5
+--- /dev/null
++++ b/src/tests/metal_swapchain.m
+@@ -0,0 +1,165 @@
++#include "utils.h"
++
++#include <stdatomic.h>
++#include <unistd.h>
++
++#include <libplacebo/metal.h>
++
++#import <QuartzCore/CAMetalLayer.h>
++#include <IOSurface/IOSurfaceRef.h>
++
++struct mirror_state {
++    _Atomic int frames;
++    _Atomic int bad;
++    int expect_w, expect_h;
++    uint32_t expect_fourcc;
++    enum pl_color_transfer expect_trc;
++};
++
++static void frame_cb(void *priv, void *iosurface, int width, int height,
++                     const struct pl_color_space *csp)
++{
++    struct mirror_state *st = priv;
++    IOSurfaceRef surface = (IOSurfaceRef) iosurface;
++    if (!surface || !csp || width != st->expect_w || height != st->expect_h ||
++        (int) IOSurfaceGetWidth(surface) != width ||
++        (int) IOSurfaceGetHeight(surface) != height ||
++        IOSurfaceGetPixelFormat(surface) != st->expect_fourcc ||
++        csp->transfer != st->expect_trc)
++    {
++        atomic_fetch_add(&st->bad, 1);
++    }
++    atomic_fetch_add(&st->frames, 1);
++}
++
++static void render_frames(pl_gpu gpu, pl_swapchain sw, int count)
++{
++    for (int i = 0; i < count; i++) {
++        struct pl_swapchain_frame frame;
++        REQUIRE(pl_swapchain_start_frame(sw, &frame));
++        REQUIRE(frame.fbo);
++        pl_tex_clear(gpu, frame.fbo, (float[4]) { 1.0f, 0.0f, 0.0f, 1.0f });
++        REQUIRE(pl_swapchain_submit_frame(sw));
++        pl_swapchain_swap_buffers(sw);
++    }
++}
++
++// The mirror fires from GPU completion handlers; give the queue a bounded
++// window to drain instead of asserting on a race.
++static int await_frames(struct mirror_state *st, int want)
++{
++    for (int i = 0; i < 500; i++) {
++        if (atomic_load(&st->frames) >= want)
++            break;
++        usleep(10000);
++    }
++    return atomic_load(&st->frames);
++}
++
++int main()
++{
++    pl_log log = pl_test_logger();
++    pl_mtl mtl = pl_mtl_create(log, NULL);
++    if (!mtl)
++        return SKIP;
++
++    const int width = 320, height = 240;
++    int w, h;
++
++    @autoreleasepool {
++        CAMetalLayer *layer = [CAMetalLayer layer];
++        layer.drawableSize = CGSizeMake(width, height);
++
++        struct mirror_state st = {
++            .expect_w = width,
++            .expect_h = height,
++            .expect_fourcc = 0x42475241, // 'BGRA'
++            .expect_trc = PL_COLOR_TRC_UNKNOWN,
++        };
++
++        // Without a mirror the swapchain must behave exactly as before
++        pl_swapchain plain = pl_mtl_create_swapchain(mtl, pl_mtl_swapchain_params(
++            .layer = layer,
++        ));
++        REQUIRE(plain);
++        w = width; h = height;
++        REQUIRE(pl_swapchain_resize(plain, &w, &h));
++        REQUIRE_CMP(w, ==, width, "d");
++        REQUIRE_CMP(h, ==, height, "d");
++        render_frames(mtl->gpu, plain, 2);
++        pl_swapchain_destroy(&plain);
++        REQUIRE_CMP(atomic_load(&st.frames), ==, 0, "d");
++
++        // With a mirror the callback must fire once per submitted frame, with
++        // the frame's real IOSurface and pixel dimensions
++        pl_swapchain sw = pl_mtl_create_swapchain(mtl, pl_mtl_swapchain_params(
++            .layer = layer,
++            .frame_callback = frame_cb,
++            .frame_callback_priv = &st,
++        ));
++        REQUIRE(sw);
++        w = width; h = height;
++        REQUIRE(pl_swapchain_resize(sw, &w, &h));
++
++        const int num_frames = 4;
++        render_frames(mtl->gpu, sw, num_frames);
++        REQUIRE_CMP(await_frames(&st, num_frames), ==, num_frames, "d");
++        REQUIRE_CMP(atomic_load(&st.bad), ==, 0, "d");
++
++        // With a mirror crop the callback must receive the crop region's dimensions
++        const int crop_w = 160, crop_h = 120;
++        pl_mtl_swapchain_set_frame_mirror_crop(sw, 80, 60, crop_w, crop_h);
++        st.expect_w = crop_w;
++        st.expect_h = crop_h;
++        render_frames(mtl->gpu, sw, 2);
++        REQUIRE_CMP(await_frames(&st, num_frames + 2), ==, num_frames + 2, "d");
++        REQUIRE_CMP(atomic_load(&st.bad), ==, 0, "d");
++
++        // Clearing the crop restores the full-frame mirror
++        pl_mtl_swapchain_set_frame_mirror_crop(sw, 0, 0, 0, 0);
++        st.expect_w = width;
++        st.expect_h = height;
++        render_frames(mtl->gpu, sw, 1);
++        REQUIRE_CMP(await_frames(&st, num_frames + 3), ==, num_frames + 3, "d");
++        REQUIRE_CMP(atomic_load(&st.bad), ==, 0, "d");
++
++        // An HDR colorspace hint must move the mirror to the 10-bit swapchain
++        // format and report the hinted color space
++        pl_swapchain_colorspace_hint(sw, &(struct pl_color_space) {
++            .primaries = PL_COLOR_PRIM_BT_2020,
++            .transfer  = PL_COLOR_TRC_PQ,
++            .hdr = { .max_luma = 1000 },
++        });
++        st.expect_fourcc = 0x6C313072; // 'l10r'
++        st.expect_trc = PL_COLOR_TRC_PQ;
++        render_frames(mtl->gpu, sw, 2);
++        REQUIRE_CMP(await_frames(&st, num_frames + 5), ==, num_frames + 5, "d");
++        REQUIRE_CMP(atomic_load(&st.bad), ==, 0, "d");
++
++        // Destroy with the mirror installed must drain cleanly
++        pl_swapchain_destroy(&sw);
++        REQUIRE_CMP(atomic_load(&st.frames), ==, num_frames + 5, "d");
++
++        // Destroy without awaiting the callbacks: every submitted frame's
++        // invocation must have returned by the time destroy returns
++        atomic_store(&st.frames, 0);
++        st.expect_fourcc = 0x42475241; // 'BGRA'
++        st.expect_trc = PL_COLOR_TRC_UNKNOWN;
++        pl_swapchain rush = pl_mtl_create_swapchain(mtl, pl_mtl_swapchain_params(
++            .layer = layer,
++            .frame_callback = frame_cb,
++            .frame_callback_priv = &st,
++        ));
++        REQUIRE(rush);
++        w = width; h = height;
++        REQUIRE(pl_swapchain_resize(rush, &w, &h));
++        render_frames(mtl->gpu, rush, 3);
++        pl_swapchain_destroy(&rush);
++        REQUIRE_CMP(atomic_load(&st.frames), ==, 3, "d");
++        REQUIRE_CMP(atomic_load(&st.bad), ==, 0, "d");
++    }
++
++    pl_mtl_destroy(&mtl);
++    pl_log_destroy(&log);
++    return 0;
++}

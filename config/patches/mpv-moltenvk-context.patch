@@ -110,7 +110,7 @@ new file mode 100644
 index 0000000..c12a8e4
 --- /dev/null
 +++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,976 @@
+@@ -0,0 +1,999 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -275,6 +275,7 @@ index 0000000..c12a8e4
 +    double scale;
 +    bool valid;
 +    bool dpi_changed;
++    bool exposed;
 +    bool screen_changed;
 +    bool hidden;
 +    bool in_background;
@@ -305,6 +306,7 @@ index 0000000..c12a8e4
 +    screenChanged:(bool *)out_screen;
 +- (double)copyScale;
 +- (bool)isVisible;
++- (bool)takeExposed;
 +- (double)currentDisplayFPS;
 +- (void)fillVsync:(struct vo_vsync_info *)info;
 +@end
@@ -535,6 +537,7 @@ index 0000000..c12a8e4
 +    CADisplayLink *link = nil;
 +    pthread_mutex_lock(&lock);
 +    in_background = false;
++    exposed = true;
 +    if (display_link)
 +        link = [display_link retain];
 +    if (!detached && vo)
@@ -801,6 +804,8 @@ index 0000000..c12a8e4
 +        dpi_changed = true;
 +    }
 +    hidden = new_hidden;
++    if (became_visible)
++        exposed = true;
 +#if !TARGET_OS_IPHONE
 +    need_display_refresh = !detached && (!display_resolved || scale_changed);
 +#endif
@@ -860,6 +865,16 @@ index 0000000..c12a8e4
 +    bool vis = !hidden && !in_background;
 +    pthread_mutex_unlock(&lock);
 +    return vis;
++}
++
++// Nothing was drawn while out of sight, so a paused picture may be stale.
++- (bool)takeExposed
++{
++    pthread_mutex_lock(&lock);
++    bool ret = exposed;
++    exposed = false;
++    pthread_mutex_unlock(&lock);
++    return ret;
 +}
 +
 +- (double)currentDisplayFPS
@@ -965,6 +980,8 @@ index 0000000..c12a8e4
 +        }
 +        if (dpi_changed)
 +            *events |= VO_EVENT_DPI;
++        if ([p->observer takeExposed])
++            *events |= VO_EVENT_EXPOSE;
 +        if (screen_changed)
 +            *events |= VO_EVENT_WIN_STATE;
 +        return VO_TRUE;
@@ -1006,7 +1023,13 @@ index 0000000..c12a8e4
 +
 +    if (p->observer) {
 +        [p->observer detachFromLayer:p->layer];
-+        [p->observer release];
++        // The main thread may still be inside a KVO or notification callback,
++        // and neither keeps the observer alive: release it a little later.
++        MpvMoltenVKLayerObserver *observer = p->observer;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
++                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
++            [observer release];
++        });
 +        p->observer = nil;
 +    }
 +

@@ -1,0 +1,40 @@
+What: Do not touch the layer when a color space hint changes nothing. Renderers hint before every frame.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/swapchain.m b/src/metal/swapchain.m
+index 2d2bd7b..d6edf0a 100644
+--- a/src/metal/swapchain.m
++++ b/src/metal/swapchain.m
+@@ -40,6 +40,8 @@ struct mtl_sw_priv {
+     // current target configuration (see mtl_sw_configure)
+     pl_fmt fbo_fmt;
+     struct pl_color_space csp;
++    CFStringRef space;
++    bool edr;
+ 
+     // in-flight frame state (between start_frame and submit_frame); the fbo
+     // is borrowed from the mirror pool for offscreen frames
+@@ -217,6 +219,12 @@ static void mtl_sw_configure(pl_swapchain sw, const struct pl_color_space *csp)
+     const struct mtl_sw_config cfg = mtl_sw_pick(csp);
+     const bool hdr = pl_color_transfer_is_hdr(cfg.csp.transfer);
+ 
++    // Renderers hint before every frame: leave the layer alone unless
++    // something actually changed
++    if (p->fbo_fmt && cfg.space == p->space && cfg.edr == p->edr &&
++        pl_color_space_equal(&cfg.csp, &p->csp))
++        return;
++
+     @autoreleasepool {
+         layer.pixelFormat = pixfmt;
+         CGColorSpaceRef cgspace = CGColorSpaceCreateWithName(cfg.space);
+@@ -230,6 +238,8 @@ static void mtl_sw_configure(pl_swapchain sw, const struct pl_color_space *csp)
+ 
+     p->fbo_fmt = fmt;
+     p->csp = cfg.csp;
++    p->space = cfg.space;
++    p->edr = cfg.edr;
+ }
+ 
+ pl_swapchain pl_mtl_create_swapchain(pl_mtl mtl,

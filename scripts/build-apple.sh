@@ -121,7 +121,7 @@ DIST_ROOT="${VELOX_DIST_ROOT:-${REPO_ROOT}/dist}"
 DIST_DIR="${DIST_ROOT}/${SLICE}"
 
 [ -d "${SRC_DIR}/mpv" ] || die "source tree missing: ${SRC_DIR}/mpv (run scripts/fetch-sources.sh --platform apple first)"
-for name in dav1d freetype fribidi harfbuzz libunibreak libass xxhash glslang libplacebo ffmpeg mpv moltenvk-all; do
+for name in dav1d freetype fribidi harfbuzz libunibreak libass xxhash glslang spirv-cross libplacebo ffmpeg mpv moltenvk-all; do
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform apple first)"
 done
 
@@ -230,13 +230,15 @@ fi
 DEP_MPV_LINK_ARGS+=(-framework Foundation -framework Metal -lc++)
 DEP_MPV_OBJC_LINK_ARGS=("${DEP_MPV_LINK_ARGS[@]}")
 DEP_PLACEBO_OPENGL="disabled"
+DEP_PLACEBO_METAL="enabled"
 
 # shellcheck source=scripts/lib/deps.sh
 . "${REPO_ROOT}/scripts/lib/deps.sh"
 # shellcheck source=scripts/lib/frames.sh
 . "${REPO_ROOT}/scripts/lib/frames.sh"
 
-apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch
+apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
+  mpv-metal-context.patch mpv-no-fstatfs-on-ios.patch
 DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
@@ -542,6 +544,11 @@ PYDSYM
   list_exports "$fw_bin" > "${DEP_BUILD_ROOT}/libmpv.exports.unstripped" || die "cannot list Libmpv exports"
   strip_symbols Libmpv "$fw_bin"
 
+  # Apple asks every embedded library for its own privacy manifest.
+  local resources="$fw"
+  [ "$SLICE_OS" != "macos" ] || resources="${fw}/Versions/A/Resources"
+  cp "${CONFIG_DIR}/privacy/Libmpv.xcprivacy" "${resources}/PrivacyInfo.xcprivacy"
+
   codesign --force --sign - "$fw"
 
   rm -rf "${DIST_DIR}/MoltenVK.framework"
@@ -551,6 +558,11 @@ PYDSYM
     mvk_bin="${DIST_DIR}/MoltenVK.framework/Versions/A/MoltenVK"
   fi
   strip_symbols MoltenVK "$mvk_bin"
+  resources="${DIST_DIR}/MoltenVK.framework"
+  if [ "$SLICE_MOLTENVK_VERSIONED" -eq 1 ]; then
+    resources="${resources}/Versions/A/Resources"
+  fi
+  cp "${CONFIG_DIR}/privacy/MoltenVK.xcprivacy" "${resources}/PrivacyInfo.xcprivacy"
   codesign --force --sign - "${DIST_DIR}/MoltenVK.framework"
   log_info "packaged ${fw} and MoltenVK.framework"
 }
@@ -820,6 +832,7 @@ build_libunibreak
 build_libass
 build_xxhash
 build_glslang
+build_spirv_cross
 build_libplacebo
 build_ffmpeg
 build_frames
@@ -854,6 +867,9 @@ for check in check_exports check_undefined_symbols check_dependencies check_weak
     failures=$((failures + 1))
   fi
 done
+if ! "${REPO_ROOT}/tests/apple/check-privacy.sh" "$DIST_DIR"; then
+  failures=$((failures + 1))
+fi
 if [ "$failures" -ne 0 ]; then
   die "artifact verification failed with ${failures} failure(s)"
 fi

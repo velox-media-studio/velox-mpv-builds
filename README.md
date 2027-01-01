@@ -73,10 +73,43 @@ The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
 `mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
 Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
-`mpv-no-subprocess.patch` and `mpv-utils-mac-without-cocoa.patch` (Apple only).
+`mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
+`mpv-metal-context.patch` and `mpv-no-fstatfs-on-ios.patch` (Apple only).
 
-Apple builds use MoltenVK (`gpu-context=moltenvk` with a `CAMetalLayer`),
-VideoToolbox hardware decode and the LGPL configuration. The iOS build uses
+The libplacebo patches are applied in the order of their numbers, to the Apple
+build only:
+
+- `libplacebo-01-no-host-pointers-in-the-simulator.patch`
+- `libplacebo-02-metal-backend.patch`: the native Metal backend, taken from a
+  fork; its header names the source.
+- `libplacebo-03-metal-match-moltenvk-colors.patch`
+- `libplacebo-04-metal-skip-unchanged-hints.patch`
+- `libplacebo-05-metal-commit-layer-changes.patch`
+- `libplacebo-06-metal-failed-commands-are-not-busy.patch`
+- `libplacebo-07-metal-format-signatures.patch`: pipelines built for one pixel
+  format are not reused for another.
+
+Apple builds have two renderers that draw into a `CAMetalLayer` passed as
+`--wid`:
+
+- `gpu-context=moltenvk` (the default): Vulkan on MoltenVK.
+- `gpu-context=metal`: libplacebo's Metal backend, which turns its shaders into
+  MSL with SPIRV-Cross. It needs `gpu-api=auto` or `gpu-api=metal`;
+  `gpu-api=vulkan` filters it out. `gpu-context=metal,moltenvk` with
+  `gpu-api=auto` falls back to MoltenVK if Metal cannot start, and
+  `current-gpu-context` tells which one is in use.
+
+SPIRV-Cross is offered under Apache-2.0 or MIT (see the SPDX lines in its
+sources and its `LICENSES` directory); this build uses it under MIT.
+
+The Android build applies no libplacebo patch and has no Metal code.
+
+Both Apple frameworks carry a `PrivacyInfo.xcprivacy` (at the framework root
+on iOS, in `Resources` on macOS) from `config/privacy/`. `build-apple.sh` checks
+with `tests/apple/check-privacy.sh` that the declared categories match the
+system functions each library imports.
+
+Apple builds use VideoToolbox hardware decode and the LGPL configuration. The iOS build uses
 `audiounit` for audio. It turns off AppKit (`cocoa`), the CoreAudio HAL,
 AVFoundation audio, the `fork`/`exec` subprocess feature (the mpv build option
 removes the subprocess code entirely rather than using a stub) and the `libproc`
@@ -122,11 +155,22 @@ and libmp3lame), then opens, seeks and plays every one with libmpv. It draws
 into an offscreen layer and writes the sound to a file, and it fails on a wrong
 duration, a flat picture, silence or a logged error. Formats that `ffmpeg` cannot
 write (Indeo, Sorenson 3 and QDesign among them) have no sample. Set `KEEP_DIR`
-to keep the samples, the result table and a thumbnail of each. It draws
-with `vo=gpu-next` and VideoToolbox like the player. `FORMAT_VO=null` checks the
+to keep the samples, the result tables and a thumbnail of each. It draws
+with `vo=gpu-next` and VideoToolbox like the player, once with
+`gpu-context=moltenvk` and once with `metal` (`VELOX_CONTEXTS` picks them). `FORMAT_VO=null` checks the
 decoded frames without the GPU. With `--simulator UDID` the same samples are
 played by the simulator slice; `run-ios.sh` does that with `FORMAT_VO=null`,
 because drawing them crashes in the simulator GPU driver.
+
+`tests/apple/run.sh --framework-dir dist/macos-arm64` draws two pictures into a
+`CAMetalLayer` with both renderers, on `vo=gpu` and `vo=gpu-next`, and checks
+their pixels before and after a resize.
+
+`tests/apple/run-metal.sh --framework-dir dist/macos-arm64` tests
+`gpu-context=metal` against `moltenvk`: what each sets on the layer for SDR, PQ
+and HLG, a pixel comparison of the same frames (at most 1 apart), presentation,
+resize and 40 opens, leaks, Metal API validation, the fallback from Metal to
+MoltenVK and changing `gpu-context` on a running player.
 
 `tests/apple/run-audio-devices.sh --framework-dir dist/macos-arm64` reads the
 audio device list and opens a device that does not exist, without making sound.
@@ -135,7 +179,8 @@ libraries provides.
 
 `tests/apple/run-ios.sh --framework-dir dist/ios-arm64-simulator` compiles the
 smoke, subtitle, format and render tests as arm64 simulator executables and runs them with
-`xcrun simctl spawn` on iOS 18.5 and 27.0. The render test checks the same
+`xcrun simctl spawn` on iOS 18.5 and 27.0. The render test runs with both
+renderers and checks the same
 four-color and letterbox pixel patterns as macOS and writes
 `quadrants.png`/`portrait.png`. On the simulator it reads back the actually
 presented `CAMetalLayer` drawable because MoltenVK's host-visible buffer path
