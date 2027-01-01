@@ -54,7 +54,8 @@ typedef struct {
 typedef struct {
     int32_t longest_side; /* longest side of the picture in pixels, 1..4096 */
     /* Non-zero = hardware decoding may be used. Apple platforms use
-     * VideoToolbox; Android ignores this and always decodes in software. */
+     * VideoToolbox; Android uses MediaCodec when a Java VM was registered via
+     * av_jni_set_java_vm, and falls back to software otherwise. */
     int32_t hardware;
 } velox_frames_options;
 

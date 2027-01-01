@@ -71,8 +71,9 @@ Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 
 The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
-`mpv-moltenvk-context.patch` (Apple and Android), then `mpv-no-subprocess.patch`,
-`mpv-utils-mac-without-cocoa.patch` and `mpv-metal-context.patch` (Apple only).
+`mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
+Android), then `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch` and
+`mpv-metal-context.patch` (Apple only).
 
 The libplacebo patches are applied in the order of their numbers, to the Apple
 build only:
@@ -84,6 +85,8 @@ build only:
 - `libplacebo-04-metal-skip-unchanged-hints.patch`
 - `libplacebo-05-metal-commit-layer-changes.patch`
 - `libplacebo-06-metal-failed-commands-are-not-busy.patch`
+- `libplacebo-07-metal-format-signatures.patch`: pipelines built for one pixel
+  format are not reused for another.
 
 Apple builds have two renderers that draw into a `CAMetalLayer` passed as
 `--wid`:

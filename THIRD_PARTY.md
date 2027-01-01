@@ -15,6 +15,7 @@ mpv is built from the upstream source below plus the patches in `config/patches/
 | fribidi | 1.0.18 | LGPL-2.1-or-later | all | https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz |
 | libunibreak | 8.0 | Zlib | all | https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz |
 | dav1d | 1.5.5 | BSD-2-Clause | all | https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz |
+| xxhash | 0.8.4 | BSD-2-Clause | all | https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz |
 | glslang | 1.4.370.0 | BSD-3-Clause AND BSD-2-Clause AND MIT AND Apache-2.0 AND (GPL-3.0-or-later WITH Bison-exception-2.2) AND AML-glslang AND MIT-Khronos-old | all | https://github.com/KhronosGroup/glslang/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz |
 | moltenvk-all | 1.4.2 | Apache-2.0 | apple | https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-all.tar |
 | spirv-cross | 1.4.370.0 | MIT | apple | https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz |
