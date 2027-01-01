@@ -140,7 +140,7 @@ for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak d
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform android first)"
 done
 
-apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch
+apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-android-vulkan-zerocopy.patch
 
 ABI_BUILD_DIR="${BUILD_DIR}/android/${ABI}"
 DEP_PREFIX="${ABI_BUILD_DIR}/prefix"
@@ -184,8 +184,8 @@ DEP_PLATFORM="android"
 DEP_FONT_BACKEND="fontconfig"
 DEP_MESON_CROSS="${ABI_BUILD_DIR}/meson-cross.ini"
 DEP_HOST="$CLANG_TRIPLE"
-DEP_CFLAGS="-O3 -fPIC -ffunction-sections -fdata-sections -DXML_STATIC${_map_cflags}"
-DEP_LDFLAGS="-O3 -fPIC"
+DEP_CFLAGS="-O3 -flto=thin -fPIC -ffunction-sections -fdata-sections -DXML_STATIC${_map_cflags}"
+DEP_LDFLAGS="-O3 -flto=thin -fPIC"
 DEP_CMAKE_ARGS=(
   "-DCMAKE_TOOLCHAIN_FILE=${NDK_ROOT}/build/cmake/android.toolchain.cmake"
   "-DANDROID_ABI=${ABI}"
@@ -225,7 +225,7 @@ _write_meson_arg_list() {
 
 _generate_meson_cross_file() {
   local -a args
-  args=(-O3 -fPIC -ffunction-sections -fdata-sections -DXML_STATIC "-I${DEP_PREFIX}/include")
+  args=(-O3 -flto=thin -fPIC -ffunction-sections -fdata-sections -DXML_STATIC "-I${DEP_PREFIX}/include")
   local flag
   while IFS= read -r flag; do
     [ -n "$flag" ] || continue
@@ -256,6 +256,8 @@ endian = 'little'
 prefer_static = true
 c_args = [${arg_list}]
 cpp_args = [${arg_list}]
+c_link_args = ['-flto=thin']
+cpp_link_args = ['-flto=thin']
 EOF
   log_info "generated meson cross file: ${DEP_MESON_CROSS}"
 }
@@ -329,9 +331,11 @@ PC
 _link_args() {
   local -a args
   args=(
+    "-flto=thin"
     "-L${DEP_PREFIX}/lib"
     "-Wl,--no-undefined"
     "-Wl,--gc-sections"
+    "-Wl,--icf=safe"
     "-Wl,--version-script=${CONFIG_DIR}/libmpv-android.map"
     "-Wl,--undefined=av_jni_set_java_vm"
     "-Wl,--build-id=sha1"

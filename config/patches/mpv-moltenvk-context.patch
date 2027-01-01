@@ -110,7 +110,7 @@ new file mode 100644
 index 0000000..c12a8e4
 --- /dev/null
 +++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,644 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -134,7 +134,9 @@ index 0000000..c12a8e4
 +#include <TargetConditionals.h>
 +#import <Foundation/Foundation.h>
 +#import <QuartzCore/QuartzCore.h>
-+#if !TARGET_OS_IPHONE
++#if TARGET_OS_IPHONE
++#include <dispatch/dispatch.h>
++#else
 +#include <CoreGraphics/CoreGraphics.h>
 +#include <CoreVideo/CoreVideo.h>
 +#endif
@@ -155,10 +157,14 @@ index 0000000..c12a8e4
 +    return (int)(val - remainder(val, 1.0));
 +}
 +
-+static bool compute_layer_size(CAMetalLayer *layer, int *width, int *height)
++static bool compute_layer_geometry(CAMetalLayer *layer, int *width, int *height,
++                                   double *out_scale)
 +{
 +    CGSize size = layer.bounds.size;
 +    double scale = layer.contentsScale;
++    if (out_scale)
++        *out_scale = scale;
++
 +    int w = round_half_to_even(size.width * scale);
 +    int h = round_half_to_even(size.height * scale);
 +
@@ -170,21 +176,80 @@ index 0000000..c12a8e4
 +    return true;
 +}
 +
-+// Observes CAMetalLayer geometry changes on whichever thread updates them and
-+// wakes the VO thread immediately without idle polling or per-frame CA reads.
++// Observes CAMetalLayer geometry, visibility, scale, and display vsync ticks
++// without idle polling, per-frame CA reads, or UIKit/AppKit link dependencies.
 +@interface MpvMoltenVKLayerObserver : NSObject {
 +@public
 +    pthread_mutex_t lock;
 +    struct vo *vo;
 +    int width;
 +    int height;
++    double scale;
 +    bool valid;
++    bool dpi_changed;
++    bool hidden;
++    bool in_background;
 +    bool detached;
++
++    int64_t last_display_time;
++    int64_t vsync_duration;
++#if TARGET_OS_IPHONE
++    CADisplayLink *display_link;
++#else
++    CVDisplayLinkRef display_link;
++    int64_t prev_host_ns;
++#endif
 +}
 +- (instancetype)initWithVO:(struct vo *)vo layer:(CAMetalLayer *)layer;
 +- (void)detachFromLayer:(CAMetalLayer *)layer;
-+- (bool)copyWidth:(int *)width height:(int *)height;
++- (bool)copyWidth:(int *)width height:(int *)height dpiChanged:(bool *)out_dpi;
++- (double)copyScale;
++- (bool)isVisible;
++- (void)fillVsync:(struct vo_vsync_info *)info;
 +@end
++
++#if !TARGET_OS_IPHONE
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++static CVReturn moltenvk_display_link_cb(CVDisplayLinkRef link,
++                                         const CVTimeStamp *inNow,
++                                         const CVTimeStamp *inOutputTime,
++                                         CVOptionFlags flagsIn,
++                                         CVOptionFlags *flagsOut,
++                                         void *ctx)
++{
++    MpvMoltenVKLayerObserver *obs = (MpvMoltenVKLayerObserver *)ctx;
++    if (!obs || !inOutputTime)
++        return kCVReturnSuccess;
++
++    int64_t out_ns = mp_time_ns_from_raw_time(
++        mp_raw_time_ns_from_mach(inOutputTime->hostTime));
++    int64_t nominal_ns = 0;
++    if (inOutputTime->videoTimeScale > 0 && inOutputTime->videoRefreshPeriod > 0) {
++        nominal_ns = (int64_t)llround(
++            (double)inOutputTime->videoRefreshPeriod * 1e9 /
++            (double)inOutputTime->videoTimeScale);
++    }
++
++    pthread_mutex_lock(&obs->lock);
++    if (!obs->detached) {
++        int64_t dur_ns = nominal_ns;
++        if (obs->prev_host_ns > 0 && out_ns > obs->prev_host_ns) {
++            int64_t delta = out_ns - obs->prev_host_ns;
++            if (delta >= MP_TIME_MS_TO_NS(2) && delta <= MP_TIME_MS_TO_NS(100))
++                dur_ns = delta;
++        }
++        obs->prev_host_ns = out_ns;
++        if (out_ns > 0)
++            obs->last_display_time = out_ns;
++        if (dur_ns > 0)
++            obs->vsync_duration = dur_ns;
++    }
++    pthread_mutex_unlock(&obs->lock);
++    return kCVReturnSuccess;
++}
++#pragma clang diagnostic pop
++#endif
 +
 +@implementation MpvMoltenVKLayerObserver
 +
@@ -197,7 +262,10 @@ index 0000000..c12a8e4
 +    pthread_mutex_init(&lock, NULL);
 +    self->vo = vo;
 +    detached = false;
-+    valid = compute_layer_size(layer, &width, &height);
++    dpi_changed = false;
++    in_background = false;
++    hidden = layer.hidden;
++    valid = compute_layer_geometry(layer, &width, &height, &scale);
 +
 +    [layer addObserver:self
 +            forKeyPath:@"bounds"
@@ -207,8 +275,126 @@ index 0000000..c12a8e4
 +            forKeyPath:@"contentsScale"
 +               options:0
 +               context:kMpvMoltenVKLayerContext];
++    [layer addObserver:self
++            forKeyPath:@"hidden"
++               options:0
++               context:kMpvMoltenVKLayerContext];
++
++#if TARGET_OS_IPHONE
++    // Observe UIKit lifecycle notifications by string name to avoid linking UIKit.
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++    [nc addObserver:self
++           selector:@selector(onAppDidEnterBackground:)
++               name:@"UIApplicationDidEnterBackgroundNotification"
++             object:nil];
++    [nc addObserver:self
++           selector:@selector(onAppWillEnterForeground:)
++               name:@"UIApplicationWillEnterForegroundNotification"
++             object:nil];
++
++    // Attach CADisplayLink asynchronously on the main runloop without blocking
++    // headless callers that do not pump the main queue.
++    dispatch_async(dispatch_get_main_queue(), ^{
++        pthread_mutex_lock(&self->lock);
++        bool is_detached = self->detached;
++        bool paused = self->in_background;
++        pthread_mutex_unlock(&self->lock);
++
++        if (!is_detached) {
++            CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self
++                                                              selector:@selector(onDisplayLink:)];
++            if (link) {
++                link.paused = paused;
++                [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
++                pthread_mutex_lock(&self->lock);
++                if (self->detached) {
++                    pthread_mutex_unlock(&self->lock);
++                    [link invalidate];
++                } else {
++                    self->display_link = [link retain];
++                    pthread_mutex_unlock(&self->lock);
++                }
++            }
++        }
++    });
++#else
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    CVDisplayLinkRef link = NULL;
++    if (CVDisplayLinkCreateWithCGDisplay(CGMainDisplayID(), &link) == kCVReturnSuccess && link) {
++        if (CVDisplayLinkSetOutputCallback(link, moltenvk_display_link_cb, self) == kCVReturnSuccess &&
++            CVDisplayLinkStart(link) == kCVReturnSuccess)
++        {
++            display_link = link;
++        } else {
++            CVDisplayLinkRelease(link);
++        }
++    }
++#pragma clang diagnostic pop
++#endif
++
 +    return self;
 +}
++
++#if TARGET_OS_IPHONE
++- (void)onDisplayLink:(CADisplayLink *)link
++{
++    CFTimeInterval target_ts = link.targetTimestamp;
++    CFTimeInterval ts = link.timestamp;
++    CFTimeInterval now_ca = CACurrentMediaTime();
++    int64_t now_mp = mp_time_ns();
++
++    int64_t out_ns = now_mp + (int64_t)llround((target_ts - now_ca) * 1e9);
++    int64_t dur_ns = 0;
++    if (target_ts > ts)
++        dur_ns = (int64_t)llround((target_ts - ts) * 1e9);
++    else if (link.duration > 0.0)
++        dur_ns = (int64_t)llround(link.duration * 1e9);
++
++    pthread_mutex_lock(&lock);
++    if (!detached) {
++        if (out_ns > 0)
++            last_display_time = out_ns;
++        if (dur_ns >= MP_TIME_MS_TO_NS(2) && dur_ns <= MP_TIME_MS_TO_NS(100))
++            vsync_duration = dur_ns;
++    }
++    pthread_mutex_unlock(&lock);
++}
++
++- (void)onAppDidEnterBackground:(NSNotification *)note
++{
++    (void)note;
++    CADisplayLink *link = nil;
++    pthread_mutex_lock(&lock);
++    in_background = true;
++    if (display_link)
++        link = [display_link retain];
++    pthread_mutex_unlock(&lock);
++
++    if (link) {
++        link.paused = YES;
++        [link release];
++    }
++}
++
++- (void)onAppWillEnterForeground:(NSNotification *)note
++{
++    (void)note;
++    CADisplayLink *link = nil;
++    pthread_mutex_lock(&lock);
++    in_background = false;
++    if (display_link)
++        link = [display_link retain];
++    if (!detached && vo)
++        vo_wakeup(vo);
++    pthread_mutex_unlock(&lock);
++
++    if (link) {
++        link.paused = NO;
++        [link release];
++    }
++}
++#endif
 +
 +- (void)detachFromLayer:(CAMetalLayer *)layer
 +{
@@ -219,11 +405,49 @@ index 0000000..c12a8e4
 +        [layer removeObserver:self
 +                   forKeyPath:@"contentsScale"
 +                      context:kMpvMoltenVKLayerContext];
++        [layer removeObserver:self
++                   forKeyPath:@"hidden"
++                      context:kMpvMoltenVKLayerContext];
 +    }
++
++#if TARGET_OS_IPHONE
++    [[NSNotificationCenter defaultCenter] removeObserver:self];
++    CADisplayLink *link = nil;
 +    pthread_mutex_lock(&lock);
 +    detached = true;
 +    vo = NULL;
++    link = display_link;
++    display_link = nil;
 +    pthread_mutex_unlock(&lock);
++
++    if (link) {
++        if ([NSThread isMainThread]) {
++            [link invalidate];
++            [link release];
++        } else {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                [link invalidate];
++                [link release];
++            });
++        }
++    }
++#else
++    CVDisplayLinkRef link = NULL;
++    pthread_mutex_lock(&lock);
++    detached = true;
++    vo = NULL;
++    link = display_link;
++    display_link = NULL;
++    pthread_mutex_unlock(&lock);
++
++    if (link) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        CVDisplayLinkStop(link);
++        CVDisplayLinkRelease(link);
++#pragma clang diagnostic pop
++    }
++#endif
 +}
 +
 +- (void)observeValueForKeyPath:(NSString *)keyPath
@@ -239,22 +463,32 @@ index 0000000..c12a8e4
 +        return;
 +    }
 +
++    CAMetalLayer *layer = (CAMetalLayer *)object;
 +    int w = 0, h = 0;
-+    bool ok = compute_layer_size((CAMetalLayer *)object, &w, &h);
++    double new_scale = 0.0;
++    bool ok = compute_layer_geometry(layer, &w, &h, &new_scale);
++    bool new_hidden = layer.hidden;
 +
 +    pthread_mutex_lock(&lock);
-+    bool changed = ok && (!valid || w != width || h != height);
++    bool geom_changed = ok && (!valid || w != width || h != height);
++    bool scale_changed = new_scale > 0.0 && fabs(new_scale - scale) > 1e-6;
++    bool became_visible = hidden && !new_hidden;
 +    if (ok) {
 +        width = w;
 +        height = h;
 +        valid = true;
 +    }
-+    if (!detached && changed && vo)
++    if (scale_changed) {
++        scale = new_scale;
++        dpi_changed = true;
++    }
++    hidden = new_hidden;
++    if (!detached && (geom_changed || scale_changed || became_visible) && vo)
 +        vo_wakeup(vo);
 +    pthread_mutex_unlock(&lock);
 +}
 +
-+- (bool)copyWidth:(int *)out_width height:(int *)out_height
++- (bool)copyWidth:(int *)out_width height:(int *)out_height dpiChanged:(bool *)out_dpi
 +{
 +    pthread_mutex_lock(&lock);
 +    bool ok = valid && width > 0 && height > 0;
@@ -262,8 +496,56 @@ index 0000000..c12a8e4
 +        *out_width = width;
 +        *out_height = height;
 +    }
++    if (out_dpi) {
++        *out_dpi = dpi_changed;
++        dpi_changed = false;
++    }
 +    pthread_mutex_unlock(&lock);
 +    return ok;
++}
++
++- (double)copyScale
++{
++    pthread_mutex_lock(&lock);
++    double s = scale;
++    pthread_mutex_unlock(&lock);
++    return s;
++}
++
++- (bool)isVisible
++{
++    pthread_mutex_lock(&lock);
++    bool vis = !hidden && !in_background;
++    pthread_mutex_unlock(&lock);
++    return vis;
++}
++
++- (void)fillVsync:(struct vo_vsync_info *)info
++{
++    int64_t display_time = 0;
++    int64_t duration = 0;
++
++    pthread_mutex_lock(&lock);
++    display_time = last_display_time;
++    duration = vsync_duration;
++    pthread_mutex_unlock(&lock);
++
++    if (display_time <= 0 || duration <= 0)
++        return;
++
++    int64_t now = mp_time_ns();
++    // Ignore stale ticks (e.g. display link paused or headless environment).
++    if (now - display_time > MP_TIME_MS_TO_NS(500))
++        return;
++
++    if (display_time <= now) {
++        int64_t steps = (now - display_time) / duration + 1;
++        display_time += steps * duration;
++    }
++
++    info->last_queue_display_time = display_time;
++    info->vsync_duration = duration;
++    info->skipped_vsyncs = -1;
 +}
 +
 +- (void)dealloc
@@ -318,12 +600,26 @@ index 0000000..c12a8e4
 +#endif
 +}
 +
++static bool moltenvk_check_visible(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    if (ctx->vo->opts->force_render)
++        return true;
++    return [p->observer isVisible];
++}
++
++static void moltenvk_get_vsync(struct ra_ctx *ctx, struct vo_vsync_info *info)
++{
++    struct priv *p = ctx->priv;
++    [p->observer fillVsync:info];
++}
++
 +static bool moltenvk_reconfig(struct ra_ctx *ctx)
 +{
 +    struct priv *p = ctx->priv;
 +    int w, h;
 +
-+    if ([p->observer copyWidth:&w height:&h])
++    if ([p->observer copyWidth:&w height:&h dpiChanged:NULL])
 +        ra_vk_ctx_resize(ctx, w, h);
 +
 +    return true;
@@ -337,19 +633,30 @@ index 0000000..c12a8e4
 +    switch (request) {
 +    case VOCTRL_CHECK_EVENTS: {
 +        int w, h;
-+        if ([p->observer copyWidth:&w height:&h] &&
++        bool dpi_changed = false;
++        if ([p->observer copyWidth:&w height:&h dpiChanged:&dpi_changed] &&
 +            (w != ctx->vo->dwidth || h != ctx->vo->dheight))
 +        {
 +            if (!ra_vk_ctx_resize(ctx, w, h))
 +                return VO_ERROR;
 +            *events |= VO_EVENT_RESIZE;
 +        }
++        if (dpi_changed)
++            *events |= VO_EVENT_DPI;
 +        return VO_TRUE;
 +    }
 +    case VOCTRL_GET_DISPLAY_FPS: {
 +        double fps = get_display_fps();
 +        if (fps > 0.0) {
 +            *(double *)arg = fps;
++            return VO_TRUE;
++        }
++        return VO_NOTIMPL;
++    }
++    case VOCTRL_GET_HIDPI_SCALE: {
++        double scale = [p->observer copyScale];
++        if (scale > 0.0) {
++            *(double *)arg = scale;
 +            return VO_TRUE;
 +        }
 +        return VO_NOTIMPL;
@@ -417,7 +724,10 @@ index 0000000..c12a8e4
 +        .pLayer = p->layer,
 +    };
 +
-+    struct ra_ctx_params params = {0};
++    struct ra_ctx_params params = {
++        .check_visible = moltenvk_check_visible,
++        .get_vsync = moltenvk_get_vsync,
++    };
 +
 +    VkInstance inst = vk->vkinst->instance;
 +    VkResult res = vkCreateMetalSurfaceEXT(inst, &info, NULL, &vk->surface);

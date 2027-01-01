@@ -72,7 +72,8 @@ Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
 patches from `config/patches/`, applied by the build scripts in this order:
 `mpv-moltenvk-context.patch` and `mpv-vulkan-dynamic-1.1.patch` (Apple and
-Android), then `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
+Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
+`mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
 `mpv-metal-context.patch` and `mpv-no-fstatfs-on-ios.patch` (Apple only).
 
 The libplacebo patches are applied in the order of their numbers, to the Apple

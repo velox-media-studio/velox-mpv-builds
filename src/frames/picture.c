@@ -11,11 +11,14 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/mem.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 
 #define VF_WHITE_NITS 203.0f /* HDR level shown as SDR white */
 #define VF_EOTF_SIZE 4096
 #define VF_OETF_SIZE 4096
+#define VF_SWS_THREADS 4
+#define VF_SWS_THREAD_PIXELS (1280 * 720)
 
 struct vf_tables {
     enum vf_hdr hdr;
@@ -155,13 +158,48 @@ static enum AVPixelFormat plain_format(enum AVPixelFormat format, int *full_rang
     }
 }
 
+static struct SwsContext *ensure_sws(struct vf_converter *c, int src_w, int src_h,
+                                     enum AVPixelFormat src_fmt, int dst_w, int dst_h,
+                                     enum AVPixelFormat dst_fmt) {
+    if (c->sws && c->sws_src_w == src_w && c->sws_src_h == src_h &&
+        c->sws_src_fmt == src_fmt && c->sws_dst_w == dst_w && c->sws_dst_h == dst_h &&
+        c->sws_dst_fmt == dst_fmt)
+        return c->sws;
+    sws_freeContext(c->sws);
+    c->sws = NULL;
+    c->sws_configured = NULL;
+
+    struct SwsContext *sws = sws_alloc_context();
+    if (!sws)
+        return NULL;
+    int threads = (int64_t)src_w * src_h >= VF_SWS_THREAD_PIXELS ? VF_SWS_THREADS : 1;
+    if (av_opt_set_int(sws, "srcw", src_w, 0) < 0 ||
+        av_opt_set_int(sws, "srch", src_h, 0) < 0 ||
+        av_opt_set_int(sws, "src_format", src_fmt, 0) < 0 ||
+        av_opt_set_int(sws, "dstw", dst_w, 0) < 0 ||
+        av_opt_set_int(sws, "dsth", dst_h, 0) < 0 ||
+        av_opt_set_int(sws, "dst_format", dst_fmt, 0) < 0 ||
+        av_opt_set_int(sws, "sws_flags", SWS_AREA, 0) < 0 ||
+        av_opt_set_int(sws, "threads", threads, 0) < 0 ||
+        sws_init_context(sws, NULL, NULL) < 0) {
+        sws_freeContext(sws);
+        return NULL;
+    }
+    c->sws = sws;
+    c->sws_src_w = src_w;
+    c->sws_src_h = src_h;
+    c->sws_src_fmt = src_fmt;
+    c->sws_dst_w = dst_w;
+    c->sws_dst_h = dst_h;
+    c->sws_dst_fmt = dst_fmt;
+    return sws;
+}
+
 static int scale(struct vf_converter *c, const AVFrame *frame, const struct vf_color *color,
                  int width, int height, enum AVPixelFormat target, uint8_t *to, int to_stride) {
     int full_range = color->full_range;
     enum AVPixelFormat format = plain_format(frame->format, &full_range);
-    c->sws = sws_getCachedContext(c->sws, frame->width, frame->height, format, width, height,
-                                  target, SWS_AREA, NULL, NULL, NULL);
-    if (!c->sws)
+    if (!ensure_sws(c, frame->width, frame->height, format, width, height, target))
         return -1;
     int space = SWS_CS_ITU601;
     if (color->matrix == AVCOL_SPC_BT709)
