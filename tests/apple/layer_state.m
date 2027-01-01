@@ -1,11 +1,16 @@
 /*
  * What gpu-context=moltenvk does when the layer is hidden, resized or the app
- * goes to the background, and what it reports about the display. The layer is
- * in no window. Runs on macOS and in the iOS Simulator.
+ * goes to the background, and what it reports about the display. Runs on macOS
+ * and in the iOS Simulator; the layer is in no window except in "window".
  *
- * usage: layer_state FILE runloop|norunloop
+ * usage: layer_state FILE runloop|norunloop|stress|window
  *
  * "runloop" services the main run loop while waiting, as an app does.
+ * "stress" closes players on another thread while the main thread keeps
+ * changing the layer. Run it with NSZombieEnabled=YES and MallocScribble=1.
+ * "window" (macOS) puts the layer in a transparent window that never takes
+ * focus, checks which screen is used, and switches the display link on and off
+ * while the screen is being looked up again.
  * Exits non-zero on any unexpected result.
  */
 #import <Foundation/Foundation.h>
@@ -13,6 +18,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #endif
 
@@ -20,14 +26,18 @@
 
 #include <mach/mach.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static atomic_int g_vended, g_width, g_observers_freed;
 static bool g_runloop;
 static int failures;
+static int g_log_window, g_log_fallback;
+static _Atomic(void *) g_observer; // the newest one that drew
 
 @interface CountingLayer : CAMetalLayer
 @end
@@ -52,6 +62,50 @@ static void counting_dealloc(__unsafe_unretained id self, SEL _cmd)
     real_dealloc(self, _cmd);
 }
 
+static BOOL (*real_visible)(__unsafe_unretained id, SEL);
+
+static BOOL noting_visible(__unsafe_unretained id self, SEL _cmd)
+{
+    atomic_store(&g_observer, (__bridge void *)self);
+    return real_visible(self, _cmd);
+}
+
+static void *observer_ivar(const char *name)
+{
+    void *observer = atomic_load(&g_observer);
+    Ivar ivar = class_getInstanceVariable(objc_getClass("MpvMoltenVKLayerObserver"), name);
+    return observer && ivar ? (char *)observer + ivar_getOffset(ivar) : NULL;
+}
+
+static bool has_display_link(void)
+{
+    void **link = observer_ivar("display_link");
+    if (!link) {
+        fprintf(stderr, "FAIL: no observer to look at\n");
+        exit(1);
+    }
+    return *(void *volatile *)link != NULL;
+}
+
+// Threads CoreVideo runs for display links; always 0 on iOS.
+static int link_threads(void)
+{
+    thread_act_array_t threads;
+    mach_msg_type_number_t count = 0;
+    int found = 0;
+    if (task_threads(mach_task_self(), &threads, &count))
+        return -1;
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        char name[64] = "";
+        pthread_t thread = pthread_from_mach_thread_np(threads[i]);
+        if (thread && !pthread_getname_np(thread, name, sizeof(name)))
+            found += strstr(name, "CVDisplayLink") != NULL;
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(*threads));
+    return found;
+}
+
 static void check(bool ok, const char *what)
 {
     printf("%s: %s\n", ok ? "ok" : "FAIL", what);
@@ -70,7 +124,17 @@ static void pump(mpv_handle *ctx, double seconds)
         @autoreleasepool {
             if (g_runloop)
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, false);
-            mpv_wait_event(ctx, 0.005);
+            mpv_event *event = mpv_wait_event(ctx, 0.005);
+            if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
+                const char *text = ((mpv_event_log_message *)event->data)->text;
+                if (strstr(text, "Using display 0x")) {
+                    printf("log: %s", text);
+                    if (strstr(text, "(window screen)"))
+                        g_log_window++;
+                    else
+                        g_log_fallback++;
+                }
+            }
             [CATransaction flush];
         }
     } while (now() < until);
@@ -148,6 +212,9 @@ static void states(const char *file)
     pump(ctx, 1.5);
     snprintf(line, sizeof(line), "playing: %d drawables in 1 s", drawn(ctx, 1.0));
     check(atomic_load(&g_vended) > 10, line);
+    snprintf(line, sizeof(line), "video-sync=audio: display link %s, %d link threads",
+             has_display_link() ? "exists" : "not made", link_threads());
+    check(!has_display_link() && link_threads() == 0, line);
 
     layer.hidden = YES;
     pump(ctx, 0.3);
@@ -228,7 +295,29 @@ static void states(const char *file)
              "display-resample: time moved %.2f s in 1 s, estimated-display-fps %.2f, jitter %.4f",
              moved, number(ctx, "estimated-display-fps"), number(ctx, "vsync-jitter"));
     check(moved > 0.7 && moved < 1.3, line);
+    // The link needs the main loop only on iOS.
+    if (TARGET_OS_OSX || g_runloop) {
+        snprintf(line, sizeof(line), "display-resample: display link %s, %d link threads",
+                 has_display_link() ? "exists" : "not made", link_threads());
+        check(has_display_link() && (!TARGET_OS_OSX || link_threads() > 0), line);
+        mpv_set_property_string(ctx, "video-sync", "audio");
+        pump(ctx, 1.0);
+        snprintf(line, sizeof(line), "back to audio: display link %s, %d link threads",
+                 has_display_link() ? "exists" : "gone", link_threads());
+        check(!has_display_link() && link_threads() == 0, line);
+    }
     mpv_terminate_destroy(ctx);
+}
+
+// Observers are released a little after their player is gone.
+static void wait_freed(int target)
+{
+    for (int i = 0; i < 500 && atomic_load(&g_observers_freed) < target; i++) {
+        if (g_runloop)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        else
+            usleep(10000);
+    }
 }
 
 static void reopen(const char *file)
@@ -247,32 +336,206 @@ static void reopen(const char *file)
         if (i == 10)
             start_mb = footprint_mb();
     }
-    for (int i = 0; i < 100 && g_runloop; i++)
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+    wait_freed(freed_before + 40);
     int freed = atomic_load(&g_observers_freed) - freed_before;
-    bool need_all = TARGET_OS_OSX || g_runloop;
+    // Without a main loop, work queued there still holds its observer.
+    bool need_all = g_runloop;
     snprintf(line, sizeof(line),
              "40 opens: %d observers freed%s, footprint %.1f -> %.1f MB", freed,
              need_all ? "" : " (they wait for a main loop)", start_mb, footprint_mb());
     check(!need_all || freed == 40, line);
 }
 
+enum { STRESS_OPENS = 200 };
+
+struct stress {
+    const char *file;
+    CountingLayer *layer;
+    atomic_int opened, closed;
+};
+
+static void *stress_player(void *arg)
+{
+    struct stress *s = arg;
+    for (int i = 0; i < STRESS_OPENS; i++) {
+        @autoreleasepool {
+            mpv_handle *ctx = open_player(s->layer, s->file);
+            // Wait for the video output, which owns the observer.
+            double until = now() + 30.0;
+            while (now() < until) {
+                mpv_event *event = mpv_wait_event(ctx, 0.1);
+                if (event->event_id == MPV_EVENT_VIDEO_RECONFIG) {
+                    atomic_fetch_add(&s->opened, 1);
+                    break;
+                }
+            }
+            usleep(arc4random_uniform(30000));
+            mpv_terminate_destroy(ctx);
+        }
+    }
+    atomic_store(&s->closed, 1);
+    return NULL;
+}
+
+static void stress(const char *file)
+{
+    char line[256];
+    struct stress s = {.file = file, .layer = make_layer()};
+    int freed_before = atomic_load(&g_observers_freed);
+    pthread_t thread;
+    pthread_create(&thread, NULL, stress_player, &s);
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    long changes = 0;
+    while (!atomic_load(&s.closed)) {
+        @autoreleasepool {
+            for (int i = 0; i < 50; i++, changes++) {
+                s.layer.bounds = CGRectMake(0, 0, 640 + (changes % 2) * 160,
+                                            360 + (changes % 2) * 90);
+                s.layer.contentsScale = 2.0 + (changes % 3 == 0);
+                s.layer.hidden = changes % 7 == 0;
+            }
+            s.layer.hidden = NO;
+#if TARGET_OS_OSX
+            [nc postNotificationName:@"NSWindowDidChangeScreenNotification" object:nil];
+            [nc postNotificationName:@"NSApplicationDidChangeScreenParametersNotification"
+                              object:nil];
+#else
+            [nc postNotificationName:@"UIApplicationDidEnterBackgroundNotification" object:nil];
+            [nc postNotificationName:@"UIApplicationWillEnterForegroundNotification" object:nil];
+#endif
+            [CATransaction flush];
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, false);
+        }
+    }
+    pthread_join(thread, NULL);
+    wait_freed(freed_before + STRESS_OPENS);
+    int freed = atomic_load(&g_observers_freed) - freed_before;
+    snprintf(line, sizeof(line),
+             "stress: %d of %d players had video, %d observers freed, %ld layer changes",
+             atomic_load(&s.opened), STRESS_OPENS, freed, changes);
+    check(atomic_load(&s.opened) == STRESS_OPENS && freed == STRESS_OPENS, line);
+}
+
+#if TARGET_OS_OSX
+enum { SWITCHES = 300 };
+
+struct switching {
+    mpv_handle *ctx;
+    atomic_int done, took_effect;
+};
+
+static void *switch_sync(void *arg)
+{
+    struct switching *s = arg;
+    for (int i = 0; i < SWITCHES; i++) {
+        bool on = i % 2 == 0;
+        mpv_set_property_string(s->ctx, "video-sync", on ? "display-resample" : "audio");
+        double until = now() + 2.0;
+        while (has_display_link() != on && now() < until)
+            usleep(1000);
+        if (has_display_link() == on)
+            atomic_fetch_add(&s->took_effect, 1);
+        usleep(arc4random_uniform(5000));
+    }
+    atomic_store(&s->done, 1);
+    return NULL;
+}
+
+static void in_window(const char *file)
+{
+    char line[256];
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 640, 360)
+                                                   styleMask:NSWindowStyleMaskBorderless
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+    window.releasedWhenClosed = NO;
+    window.alphaValue = 0;
+    window.ignoresMouseEvents = YES;
+    window.contentView.wantsLayer = YES;
+    CountingLayer *layer = make_layer();
+    [window.contentView.layer addSublayer:layer];
+    [window orderBack:nil];
+    check(layer.delegate == nil && window.screen != nil, "a sublayer with no delegate, on a screen");
+
+    mpv_handle *ctx = open_player(layer, file);
+    mpv_request_log_messages(ctx, "v");
+    pump(ctx, 2.0);
+    unsigned want = [window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    unsigned *display = observer_ivar("display_id");
+    snprintf(line, sizeof(line), "window screen 0x%x, used 0x%x; logged: %d window, %d fallback",
+             want, display ? *display : 0, g_log_window, g_log_fallback);
+    check(display && *display == want && g_log_window >= 1 && g_log_fallback == 0, line);
+    check(!has_display_link() && link_threads() == 0, "video-sync=audio: no display link");
+    mpv_request_log_messages(ctx, "no");
+
+    struct switching s = {.ctx = ctx};
+    pthread_t thread;
+    double start = now();
+    pthread_create(&thread, NULL, switch_sync, &s);
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    long lookups = 0;
+    while (!atomic_load(&s.done)) {
+        @autoreleasepool {
+            // There may be only one screen: pretend the last one was another, so
+            // that the running link is moved each time.
+            *(volatile unsigned *)observer_ivar("display_id") = want + 1;
+            switch (lookups++ % 3) {
+            case 0: layer.contentsScale = 2.0 + (lookups % 2); break;
+            case 1:
+                [nc postNotificationName:@"NSWindowDidChangeScreenNotification" object:window];
+                break;
+            case 2:
+                [nc postNotificationName:@"NSApplicationDidChangeScreenParametersNotification"
+                                  object:nil];
+                break;
+            }
+            [CATransaction flush];
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, false);
+        }
+    }
+    pthread_join(thread, NULL);
+    snprintf(line, sizeof(line), "%d of %d switches took effect, %ld lookups, %.1f s",
+             atomic_load(&s.took_effect), SWITCHES, lookups, now() - start);
+    check(atomic_load(&s.took_effect) == SWITCHES, line);
+    int before = atomic_load(&g_vended);
+    pump(ctx, 1.0);
+    check(atomic_load(&g_vended) - before > 10, "still drawing");
+    mpv_terminate_destroy(ctx);
+    [window close];
+}
+#endif
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     if (argc != 3) {
-        fprintf(stderr, "usage: %s FILE runloop|norunloop\n", argv[0]);
+        fprintf(stderr, "usage: %s FILE runloop|norunloop|stress|window\n", argv[0]);
         return 2;
     }
-    g_runloop = !strcmp(argv[2], "runloop");
+    bool stressing = !strcmp(argv[2], "stress");
+    bool windowed = !strcmp(argv[2], "window");
+    g_runloop = stressing || windowed || !strcmp(argv[2], "runloop");
     @autoreleasepool {
         Class cls = objc_getClass("MpvMoltenVKLayerObserver");
         Method method = cls ? class_getInstanceMethod(cls, sel_registerName("dealloc")) : NULL;
         if (method)
             real_dealloc = (void (*)(__unsafe_unretained id, SEL))method_setImplementation(method, (IMP)counting_dealloc);
         check(method != NULL, "the layer observer class is there");
-        states(argv[1]);
-        reopen(argv[1]);
+        Method visible = cls ? class_getInstanceMethod(cls, sel_registerName("isVisible")) : NULL;
+        if (visible)
+            real_visible = (BOOL (*)(__unsafe_unretained id, SEL))method_setImplementation(visible, (IMP)noting_visible);
+        if (windowed) {
+#if TARGET_OS_OSX
+            in_window(argv[1]);
+#endif
+        } else if (stressing) {
+            stress(argv[1]);
+        } else {
+            states(argv[1]);
+            reopen(argv[1]);
+        }
     }
     printf("layer_state (%s): %s\n", argv[2], failures ? "FAILED" : "all checks passed");
     return failures != 0;

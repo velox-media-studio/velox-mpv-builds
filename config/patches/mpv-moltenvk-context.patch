@@ -110,7 +110,7 @@ new file mode 100644
 index 0000000..c12a8e4
 --- /dev/null
 +++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,993 @@
+@@ -0,0 +1,999 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -1023,7 +1023,13 @@ index 0000000..c12a8e4
 +
 +    if (p->observer) {
 +        [p->observer detachFromLayer:p->layer];
-+        [p->observer release];
++        // The main thread may still be inside a KVO or notification callback,
++        // and neither keeps the observer alive: release it a little later.
++        MpvMoltenVKLayerObserver *observer = p->observer;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
++                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
++            [observer release];
++        });
 +        p->observer = nil;
 +    }
 +

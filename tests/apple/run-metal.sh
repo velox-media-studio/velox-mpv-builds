@@ -91,6 +91,14 @@ for mode in runloop norunloop; do
   "${TMP_ROOT}/layer_state" "${A}/h264-1080.mp4" "$mode" || failed="${failed} layer-state-${mode}"
 done
 
+echo "== display link and screen in a window (moltenvk)"
+perl -e 'alarm 280; exec @ARGV' \
+  "${TMP_ROOT}/layer_state" "${A}/h264-1080.mp4" window || failed="${failed} layer-state-window"
+
+echo "== closing players while the main thread changes the layer"
+NSZombieEnabled=YES MallocScribble=1 perl -e 'alarm 280; exec @ARGV' \
+  "${TMP_ROOT}/layer_state" "${A}/h264-1080.mp4" stress || failed="${failed} layer-state-stress"
+
 if [ -n "$failed" ]; then
   echo "metal tests: FAILED:${failed}" >&2
   exit 1
