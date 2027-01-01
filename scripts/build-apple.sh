@@ -121,7 +121,7 @@ DIST_ROOT="${VELOX_DIST_ROOT:-${REPO_ROOT}/dist}"
 DIST_DIR="${DIST_ROOT}/${SLICE}"
 
 [ -d "${SRC_DIR}/mpv" ] || die "source tree missing: ${SRC_DIR}/mpv (run scripts/fetch-sources.sh --platform apple first)"
-for name in dav1d freetype fribidi harfbuzz libunibreak libass glslang libplacebo ffmpeg mpv moltenvk-all; do
+for name in dav1d freetype fribidi harfbuzz libunibreak libass xxhash glslang libplacebo ffmpeg mpv moltenvk-all; do
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform apple first)"
 done
 
@@ -818,6 +818,7 @@ build_fribidi
 build_harfbuzz
 build_libunibreak
 build_libass
+build_xxhash
 build_glslang
 build_libplacebo
 build_ffmpeg

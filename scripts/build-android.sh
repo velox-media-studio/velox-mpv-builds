@@ -136,7 +136,7 @@ done
 export CC CXX AR RANLIB NM STRIP
 export PATH="${TOOLCHAIN}/bin:${PATH}"
 
-for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak dav1d glslang vulkan-headers fontconfig expat; do
+for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak dav1d xxhash glslang vulkan-headers fontconfig expat; do
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform android first)"
 done
 
@@ -400,6 +400,7 @@ build_harfbuzz
 build_libunibreak
 build_fontconfig
 build_libass
+build_xxhash
 build_glslang
 build_libplacebo
 build_ffmpeg
@@ -691,7 +692,7 @@ cp "${CONFIG_DIR}/android-fonts.conf" "${ABI_DIST_DIR}/fonts.conf"
 
 cp "${REPO_ROOT}/LICENSE" "${ABI_DIST_DIR}/licenses/LICENSE"
 cp "${REPO_ROOT}/THIRD_PARTY.md" "${ABI_DIST_DIR}/licenses/THIRD_PARTY.md"
-for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak dav1d glslang vulkan-headers fontconfig expat; do
+for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak dav1d xxhash glslang vulkan-headers fontconfig expat; do
   _copy_license_files "$name" "${ABI_DIST_DIR}/licenses/${name}"
 done
 
