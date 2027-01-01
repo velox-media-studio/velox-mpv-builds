@@ -5,6 +5,9 @@
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
+#ifdef __ANDROID__
+#include <libavcodec/jni.h>
+#endif
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/mathematics.h>
@@ -12,7 +15,7 @@
 
 #include "picture.h"
 
-#define IO_BUFFER (32 * 1024)
+#define IO_BUFFER (128 * 1024)
 #define OPEN_BYTES (64LL << 20)
 #define KEY_BYTES (32LL << 20)     /* one grab of a keyframe */
 #define KEY_BYTES_MAX (160LL << 20) /* the same in a stream of a high bit rate */
@@ -22,6 +25,7 @@
 #define EXACT_BYTES (256LL << 20) /* one exact grab */
 #define KEY_PACKETS 4000
 #define EXACT_PACKETS 6000
+#define EXACT_SKIP_MARGIN_MS 800   /* skip non-ref B-frames earlier than ms - margin */
 #define TIMED_SAMPLES 1000000 /* most MP4 samples walked for keyframe times */
 #define SENTINEL (INT64_MAX / 4)
 
@@ -74,8 +78,24 @@ struct velox_frames {
     int64_t start;       /* stream time base: what the player calls zero */
     int64_t duration_ms; /* -1 = unknown */
 
+    int using_hw;    /* active decoder is VideoToolbox or Android MediaCodec */
     int hw_failures; /* times a hardware decoder broke */
     int hw_useless;  /* hardware was asked for and software came out */
+
+    /* Last picture and incremental GOP state for fast continuous scrubbing. */
+    int cache_valid;
+    int cache_exact;
+    int64_t cache_key_pts;
+    int64_t cache_time_ms;
+    int64_t cache_next_ms;
+    velox_frames_picture cache_pic;
+
+    int exact_live;
+    int exact_has_held;
+    int64_t exact_key_pts;
+    int64_t exact_step;
+    int64_t exact_next_ts;
+    int exact_draining;
 };
 
 /* ---- Reading ---------------------------------------------------------- */
@@ -357,7 +377,17 @@ static int refuse_open(AVFormatContext *format, AVIOContext **io, const char *ur
     return AVERROR(EPERM);
 }
 
+static void invalidate_cache(velox_frames *f) {
+    f->cache_valid = 0;
+    f->exact_live = 0;
+    f->exact_has_held = 0;
+    f->exact_draining = 0;
+    if (f->held)
+        av_frame_unref(f->held);
+}
+
 static void close_demuxer(velox_frames *f) {
+    invalidate_cache(f);
     avformat_close_input(&f->format);
     if (f->io) {
         av_freep(&f->io->buffer);
@@ -790,15 +820,6 @@ static int index_file(velox_frames *f) {
 
 /* ---- Decoder ---------------------------------------------------------- */
 
-static const AVCodec *find_decoder(enum AVCodecID id) {
-    if (id == AV_CODEC_ID_AV1) {
-        const AVCodec *dav1d = avcodec_find_decoder_by_name("libdav1d");
-        if (dav1d)
-            return dav1d;
-    }
-    return avcodec_find_decoder(id);
-}
-
 #ifdef __APPLE__
 static enum AVPixelFormat choose_format(AVCodecContext *decoder,
                                         const enum AVPixelFormat *formats) {
@@ -821,10 +842,54 @@ static int hardware_capable(const AVCodec *codec) {
 }
 #endif
 
-static int prepare_decoder(velox_frames *f) {
+#ifdef __ANDROID__
+static const char *mediacodec_name(enum AVCodecID id) {
+    switch (id) {
+    case AV_CODEC_ID_H264: return "h264_mediacodec";
+    case AV_CODEC_ID_HEVC: return "hevc_mediacodec";
+    case AV_CODEC_ID_VP8: return "vp8_mediacodec";
+    case AV_CODEC_ID_VP9: return "vp9_mediacodec";
+    case AV_CODEC_ID_AV1: return "av1_mediacodec";
+    case AV_CODEC_ID_MPEG2VIDEO: return "mpeg2_mediacodec";
+    case AV_CODEC_ID_MPEG4: return "mpeg4_mediacodec";
+    default: return NULL;
+    }
+}
+#endif
+
+static const AVCodec *find_decoder(enum AVCodecID id, int try_hw) {
+#ifdef __APPLE__
+    if (id == AV_CODEC_ID_AV1 && try_hw && vf_apple_av1_hw_supported()) {
+        const AVCodec *native = avcodec_find_decoder_by_name("av1");
+        if (native && hardware_capable(native))
+            return native;
+    }
+#elif defined(__ANDROID__)
+    if (try_hw && av_jni_get_java_vm(NULL)) {
+        const char *name = mediacodec_name(id);
+        if (name) {
+            const AVCodec *mc = avcodec_find_decoder_by_name(name);
+            if (mc)
+                return mc;
+        }
+    }
+#else
+    (void)try_hw;
+#endif
+    if (id == AV_CODEC_ID_AV1) {
+        const AVCodec *dav1d = avcodec_find_decoder_by_name("libdav1d");
+        if (dav1d)
+            return dav1d;
+    }
+    return avcodec_find_decoder(id);
+}
+
+static int prepare_decoder_mode(velox_frames *f, int try_hw) {
+    invalidate_cache(f);
     avcodec_free_context(&f->decoder);
+    f->using_hw = 0;
     const AVCodecParameters *par = f->stream->codecpar;
-    const AVCodec *codec = find_decoder(par->codec_id);
+    const AVCodec *codec = find_decoder(par->codec_id, try_hw);
     if (!codec)
         return VELOX_FRAMES_UNSUPPORTED;
     AVCodecContext *d = avcodec_alloc_context3(codec);
@@ -841,8 +906,7 @@ static int prepare_decoder(velox_frames *f) {
 
     int hardware = 0;
 #ifdef __APPLE__
-    if (f->hardware && !f->hw_useless && f->hw_failures < 2 && par->codec_id != AV_CODEC_ID_AV1 &&
-        !vf_needs_luma_only(par) && hardware_capable(codec)) {
+    if (try_hw && hardware_capable(codec)) {
         AVBufferRef *device = NULL;
         if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0) >= 0) {
             d->hw_device_ctx = device;
@@ -850,39 +914,64 @@ static int prepare_decoder(velox_frames *f) {
             hardware = 1;
         }
     }
+#elif defined(__ANDROID__)
+    if (try_hw && strstr(codec->name, "_mediacodec") != NULL)
+        hardware = 1;
 #endif
     if (hardware) {
         d->thread_count = 1;
     } else {
-        d->thread_type = FF_THREAD_SLICE;
+        d->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
         d->thread_count = 4;
         /* dav1d would otherwise hold frames back. */
         if (par->codec_id == AV_CODEC_ID_AV1)
             d->flags |= AV_CODEC_FLAG_LOW_DELAY;
     }
-    return avcodec_open2(d, codec, NULL) < 0 ? VELOX_FRAMES_UNSUPPORTED : 0;
+    if (avcodec_open2(d, codec, NULL) < 0)
+        return VELOX_FRAMES_UNSUPPORTED;
+    f->using_hw = hardware;
+    return 0;
+}
+
+static int prepare_decoder(velox_frames *f) {
+    const AVCodecParameters *par = f->stream->codecpar;
+    int try_hw = f->hardware && !f->hw_useless && f->hw_failures < 2 && !vf_needs_luma_only(par);
+    int result = prepare_decoder_mode(f, try_hw);
+    if (result && try_hw) {
+        /* Hardware rejected this stream at open time: fall back to software. */
+        f->hw_failures = 2;
+        result = prepare_decoder_mode(f, 0);
+    }
+    return result;
 }
 
 /* f->decoder is an open decoder afterwards, or NULL. */
 static int open_decoder(velox_frames *f) {
     int result = prepare_decoder(f);
-    if (result)
+    if (result) {
         avcodec_free_context(&f->decoder);
+        f->using_hw = 0;
+    }
     return result;
 }
 
 /* A hardware session dies, for example, when an app returns from the
  * background: rebuild once, then stay in software. */
 static int recover_hardware(velox_frames *f) {
-    if (!f->decoder->hw_device_ctx)
+    if (!f->using_hw)
         return 0;
     f->hw_failures++;
     return open_decoder(f) == 0;
 }
 
 static void note_output(velox_frames *f, const AVFrame *frame) {
+#ifdef __APPLE__
     if (f->decoder->hw_device_ctx && !frame->hw_frames_ctx)
         f->hw_useless = 1;
+#else
+    (void)f;
+    (void)frame;
+#endif
 }
 
 /* Decodes f->key alone (plus the next packet for field pictures) into
@@ -891,7 +980,8 @@ static int decode_key(velox_frames *f) {
     AVCodecContext *d = f->decoder;
     enum AVFieldOrder order = f->stream->codecpar->field_order;
     int fields = f->mode == MODE_BYTES && order != AV_FIELD_PROGRESSIVE;
-    d->skip_loop_filter = d->hw_device_ctx ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+    d->skip_frame = AVDISCARD_DEFAULT;
+    d->skip_loop_filter = f->using_hw ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     avcodec_flush_buffers(d);
     if (avcodec_send_packet(d, f->key) < 0)
         return VELOX_FRAMES_NO_PICTURE;
@@ -925,25 +1015,57 @@ static int decode_key(velox_frames *f) {
     return result;
 }
 
-/* Decodes forward from f->key to the frame shown at ms into f->frame. */
-static int decode_exact(velox_frames *f, int64_t ms) {
+/* Decodes forward to the frame shown at ms into f->frame. When continuing is
+ * set, resumes from the lookahead frame already in f->held within the same
+ * GOP; when keep_live is set, preserves the decoder/demuxer state and next
+ * frame in f->held for a subsequent forward scrub in the same GOP. */
+static int decode_exact(velox_frames *f, int64_t ms, int continuing, int keep_live) {
     AVCodecContext *d = f->decoder;
-    d->skip_loop_filter = AVDISCARD_DEFAULT;
-    avcodec_flush_buffers(d);
-    av_frame_unref(f->frame);
-    if (av_packet_ref(f->packet, f->key) < 0)
-        return VELOX_FRAMES_FAILED;
-
     int packets = EXACT_PACKETS;
-    int have = 0, draining = 0, errors = 0;
-    /* AVI has no presentation times, so count the frames from the keyframe;
-     * elsewhere this fills in for a frame that lost its time. */
-    int64_t step = f->key->duration > 0 ? f->key->duration : 1;
-    int64_t next = packet_time(f->key);
+    int have = 0, draining = 0, errors = 0, have_packet = 0;
+    int64_t step = 1, next = AV_NOPTS_VALUE;
+
+    if (continuing) {
+        av_frame_unref(f->frame);
+        if (f->exact_has_held) {
+            av_frame_move_ref(f->frame, f->held);
+            f->exact_has_held = 0;
+            have = 1;
+        }
+        step = f->exact_step;
+        next = f->exact_next_ts;
+        draining = f->exact_draining;
+        f->exact_live = 0;
+    } else {
+        d->skip_frame = AVDISCARD_DEFAULT;
+        d->skip_loop_filter = AVDISCARD_DEFAULT;
+        avcodec_flush_buffers(d);
+        av_frame_unref(f->frame);
+        av_frame_unref(f->held);
+        if (av_packet_ref(f->packet, f->key) < 0)
+            return VELOX_FRAMES_FAILED;
+        /* AVI has no presentation times, so count the frames from the keyframe;
+         * elsewhere this fills in for a frame that lost its time. */
+        step = f->key->duration > 0 ? f->key->duration : 1;
+        next = packet_time(f->key);
+        have_packet = 1;
+    }
+
     for (;;) {
-        int sent = avcodec_send_packet(d, draining ? NULL : f->packet);
-        if (!draining) {
+        if (have_packet) {
+            if (!f->avi) {
+                int64_t pts = packet_time(f->packet);
+                int far_before = pts != AV_NOPTS_VALUE && to_ms(f, pts) + EXACT_SKIP_MARGIN_MS < ms;
+                d->skip_frame = far_before ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+                d->skip_loop_filter =
+                    (far_before && !f->using_hw) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+            } else {
+                d->skip_frame = AVDISCARD_DEFAULT;
+                d->skip_loop_filter = AVDISCARD_DEFAULT;
+            }
+            int sent = avcodec_send_packet(d, f->packet);
             av_packet_unref(f->packet);
+            have_packet = 0;
             if (sent < 0 && ++errors > 32)
                 break;
         }
@@ -952,27 +1074,71 @@ static int decode_exact(velox_frames *f, int64_t ms) {
             if (f->avi || ts == AV_NOPTS_VALUE)
                 ts = f->held->best_effort_timestamp = next;
             next = ts == AV_NOPTS_VALUE ? ts : ts + step;
-            int later = ts != AV_NOPTS_VALUE && to_ms(f, ts) > ms;
-            if (later && have)
+            int64_t frame_ms = ts != AV_NOPTS_VALUE ? to_ms(f, ts) : -1;
+            int later = frame_ms >= 0 && frame_ms > ms;
+            if (later && have) {
+                d->skip_frame = AVDISCARD_DEFAULT;
+                d->skip_loop_filter = AVDISCARD_DEFAULT;
+                if (keep_live) {
+                    f->exact_live = 1;
+                    f->exact_has_held = 1;
+                    f->cache_next_ms = frame_ms;
+                    f->exact_step = step;
+                    f->exact_next_ts = next;
+                    f->exact_draining = draining;
+                    return 0;
+                }
                 goto done;
+            }
             av_frame_unref(f->frame);
             av_frame_move_ref(f->frame, f->held);
             have = 1;
             if (later)
                 goto done;
         }
-        if (draining)
+        if (draining) {
+            if (have && keep_live) {
+                d->skip_frame = AVDISCARD_DEFAULT;
+                d->skip_loop_filter = AVDISCARD_DEFAULT;
+                av_frame_unref(f->held);
+                avcodec_flush_buffers(d);
+                f->exact_live = 1;
+                f->exact_has_held = 0;
+                f->cache_next_ms = INT64_MAX;
+                f->exact_step = step;
+                f->exact_next_ts = next;
+                f->exact_draining = 1;
+                return 0;
+            }
             break;
+        }
         int result = next_video(f, &packets);
         if (result) {
-            if (f->stop)
+            if (f->stop) {
+                d->skip_frame = AVDISCARD_DEFAULT;
+                d->skip_loop_filter = AVDISCARD_DEFAULT;
+                av_frame_unref(f->held);
+                avcodec_flush_buffers(d);
                 return f->stop;
-            if (packets < 0)
+            }
+            if (packets < 0) {
+                d->skip_frame = AVDISCARD_DEFAULT;
+                d->skip_loop_filter = AVDISCARD_DEFAULT;
+                av_frame_unref(f->held);
+                avcodec_flush_buffers(d);
                 return VELOX_FRAMES_NO_PICTURE;
+            }
             draining = 1;
+            d->skip_frame = AVDISCARD_DEFAULT;
+            d->skip_loop_filter = AVDISCARD_DEFAULT;
+            avcodec_send_packet(d, NULL);
+        } else {
+            have_packet = 1;
         }
     }
 done:
+    d->skip_frame = AVDISCARD_DEFAULT;
+    d->skip_loop_filter = AVDISCARD_DEFAULT;
     av_frame_unref(f->held);
     avcodec_flush_buffers(d);
     return have ? 0 : VELOX_FRAMES_NO_PICTURE;
@@ -1189,16 +1355,21 @@ static int64_t key_limit(const velox_frames *f) {
 }
 
 /* One try at the picture; leaves it in f->frame. */
-static int fetch(velox_frames *f, int64_t ms, int exact, int64_t *time_ms) {
+static int fetch(velox_frames *f, int64_t ms, int exact, int64_t *time_ms, int64_t *key_pts) {
     av_packet_unref(f->key);
     int result;
+    int keep_live = 0;
+    *key_pts = AV_NOPTS_VALUE;
     if (f->mode == MODE_TABLE) {
         const struct keyframe *k = table_entry(f, ms);
+        *key_pts = k->pts;
         result = seek_table(f, k);
         /* A keyframe the edit list cuts off: show what the player shows. */
         if (!exact && k->pts < f->start) {
             exact = 1;
             ms = 0;
+        } else if (exact) {
+            keep_live = 1;
         }
     } else if (f->mode == MODE_BYTES) {
         result = seek_bytes(f, ms);
@@ -1207,9 +1378,11 @@ static int fetch(velox_frames *f, int64_t ms, int exact, int64_t *time_ms) {
     }
     if (result)
         return result;
-    result = exact ? decode_exact(f, ms) : decode_key(f);
+    result = exact ? decode_exact(f, ms, 0, keep_live) : decode_key(f);
     if (result)
         return result;
+    if (keep_live && f->exact_live)
+        f->exact_key_pts = *key_pts;
     int64_t ts = exact ? f->frame->best_effort_timestamp : packet_time(f->key);
     *time_ms = ts == AV_NOPTS_VALUE ? ms : to_ms(f, ts);
     return 0;
@@ -1285,11 +1458,13 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
         ms = 0;
     if (ms > INT64_MAX / 1000000)
         ms = INT64_MAX / 1000000;
-    begin(f, exact ? EXACT_BYTES : key_limit(f));
+    int want_exact = exact != 0;
+    begin(f, want_exact ? EXACT_BYTES : key_limit(f));
     if (interrupted(f))
         return f->stop;
     if (f->reopen) {
         /* Fragment headers cut off half way cannot be read again in place. */
+        invalidate_cache(f);
         int result = open_demuxer(f);
         if (!result) {
             f->stream = video_stream(f->format);
@@ -1303,13 +1478,63 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
         f->reopen = 0;
     }
 
+    /* Fast path for indexed containers: reuse the last picture when scrubbing
+     * stays on the same keyframe or advances within the same GOP. */
+    if (f->mode == MODE_TABLE && f->cache_valid && f->decoder && !f->hw_useless) {
+        const struct keyframe *k = table_entry(f, ms);
+        if (!want_exact && !f->cache_exact && k->pts == f->cache_key_pts) {
+            *out = f->cache_pic;
+            return VELOX_FRAMES_OK;
+        }
+        if (want_exact && f->cache_exact && f->exact_live && k->pts == f->exact_key_pts &&
+            ms >= f->cache_time_ms) {
+            if (ms < f->cache_next_ms) {
+                *out = f->cache_pic;
+                return VELOX_FRAMES_OK;
+            }
+            int cont = decode_exact(f, ms, 1, 1);
+            if (!cont) {
+                int64_t ts = f->frame->best_effort_timestamp;
+                int64_t cont_ms = ts == AV_NOPTS_VALUE ? ms : to_ms(f, ts);
+                note_output(f, f->frame);
+                AVRational sar = av_guess_sample_aspect_ratio(f->format, f->stream, f->frame);
+                cont = vf_convert(&f->converter, f->frame, f->stream->codecpar, sar, out)
+                           ? VELOX_FRAMES_NO_PICTURE
+                           : 0;
+                av_frame_unref(f->frame);
+                if (!cont && !f->stop) {
+                    out->time_ms = cont_ms;
+                    f->cache_time_ms = cont_ms;
+                    f->cache_pic = *out;
+                    if (f->hw_useless && f->decoder && f->decoder->hw_device_ctx) {
+                        avcodec_free_context(&f->decoder);
+                        f->using_hw = 0;
+                        f->exact_live = 0;
+                        f->exact_has_held = 0;
+                        av_frame_unref(f->held);
+                    }
+                    return VELOX_FRAMES_OK;
+                }
+            }
+            av_frame_unref(f->frame);
+            if (f->stop) {
+                invalidate_cache(f);
+                memset(out, 0, sizeof(*out));
+                return f->stop;
+            }
+            /* Incremental continuation failed; fall through to a fresh seek. */
+        }
+    }
+
+    invalidate_cache(f);
     int64_t time_ms = 0;
+    int64_t key_pts = AV_NOPTS_VALUE;
     int result = VELOX_FRAMES_NO_PICTURE;
     for (int attempt = 0; attempt < 3; attempt++) {
-        int hardware = f->decoder && f->decoder->hw_device_ctx;
         if (!f->decoder && (result = open_decoder(f)))
             break;
-        result = fetch(f, ms, exact != 0, &time_ms);
+        int hardware = f->using_hw;
+        result = fetch(f, ms, want_exact, &time_ms, &key_pts);
         if (!result) {
             note_output(f, f->frame);
             AVRational sar = av_guess_sample_aspect_ratio(f->format, f->stream, f->frame);
@@ -1319,22 +1544,37 @@ int velox_frames_grab(velox_frames *f, int64_t ms, int exact, velox_frames_pictu
         av_frame_unref(f->frame);
         if (result != VELOX_FRAMES_NO_PICTURE || f->stop || !hardware || !recover_hardware(f))
             break;
+        invalidate_cache(f);
     }
     av_packet_unref(f->key);
     av_packet_unref(f->packet);
     /* Hardware that only works for some streams is rebuilt as software. */
-    if (f->hw_useless && f->decoder && f->decoder->hw_device_ctx)
+    if (f->hw_useless && f->decoder && f->decoder->hw_device_ctx) {
         avcodec_free_context(&f->decoder);
+        f->using_hw = 0;
+        f->exact_live = 0;
+        f->exact_has_held = 0;
+        av_frame_unref(f->held);
+    }
 
     if (f->stop) {
         if (f->fragmented)
             f->reopen = 1;
         result = f->stop;
     }
-    if (result)
+    if (result) {
+        invalidate_cache(f);
         memset(out, 0, sizeof(*out));
-    else
+    } else {
         out->time_ms = time_ms;
+        if (f->mode == MODE_TABLE && key_pts != AV_NOPTS_VALUE) {
+            f->cache_valid = 1;
+            f->cache_exact = want_exact;
+            f->cache_key_pts = key_pts;
+            f->cache_time_ms = time_ms;
+            f->cache_pic = *out;
+        }
+    }
     return result;
 }
 
