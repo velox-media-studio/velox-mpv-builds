@@ -574,12 +574,12 @@
       <section id="measured">
         <h2>3. Measured Results <span class="badge badge-green">Measured</span></h2>
         <p>
-          macOS arm64 results for <a href="https://github.com/velox-media-studio/velox-mpv-builds/pull/20">#20</a> were measured before #13–#19 landed and are being re-run on the merged tree.
+          macOS arm64 results for <a href="https://github.com/velox-media-studio/velox-mpv-builds/pull/20">#20</a> were measured before #13–#19 landed. Because #20 has since merged <code>main</code> and is being re-measured, patch line counts, library sizes, and CPU times below will be updated once the refreshed numbers land in #20.
         </p>
 
         <div class="grid-2">
           <div class="card">
-            <h4>Mac arm64 CPU Time (4K60 10-bit, 30 s) <span class="badge badge-green">3 runs each</span></h4>
+            <h4><span>Mac arm64 CPU Time (4K60 10-bit, 30 s)</span> <span class="badge badge-green">3 runs each</span></h4>
             <div class="bar-row">
               <div class="bar-label"><span>MoltenVK (<code>4.2 / 5.0 / 4.9 s</code>)</span><strong>avg 4.70 s</strong></div>
               <div class="bar-track"><div class="bar-fill" style="width: 94%; background: var(--amber);"></div></div>
@@ -594,7 +594,7 @@
           </div>
 
           <div class="card">
-            <h4>iPhone Single-Slice Binary Size <span class="badge badge-green">Measured</span></h4>
+            <h4><span>iPhone Single-Slice Binary Size</span> <span class="badge badge-green">Measured</span></h4>
             <div class="bar-row">
               <div class="bar-label"><span><code>MoltenVK</code> (single slice; 3-slice xcframework ~11 MB)</span><strong>3.58 MB</strong></div>
               <div class="bar-track"><div class="bar-fill" style="width: 17%; background: var(--amber);"></div></div>
@@ -637,15 +637,15 @@
         <h2>4. HDR Layer Choice &amp; Shader Cache First</h2>
         <div class="grid-2">
           <div class="card">
-            <h4>Keep 10-bit PQ + <code>CAEDRMetadata</code></h4>
+            <h4><span>Keep 10-bit PQ + <code>CAEDRMetadata</code></span></h4>
             <ul>
               <li><strong>Half the framebuffer bandwidth:</strong> 10-bit PQ uses <strong>4 B/px</strong> vs. <strong>8 B/px</strong> for <code>RGBA16Float</code>.</li>
-              <li><strong>System-managed headroom:</strong> With PQ + <code>CAEDRMetadata</code>, the OS handles ambient-light and brightness-slider headroom smoothly without visible brightness jumps from manual extended-linear tracking.</li>
+              <li><strong>System-managed headroom:</strong> With PQ + <code>CAEDRMetadata</code>, the OS is expected to handle ambient-light and brightness-slider headroom smoothly without visible brightness jumps from manual extended-linear tracking (not yet verified on a physical iPhone).</li>
               <li><strong>Reference white accuracy:</strong> In extended-range color spaces, <code>1.0</code> tracks the display's current SDR white rather than a fixed 203 nits.</li>
             </ul>
           </div>
           <div class="card">
-            <h4>Test <code>libplacebo</code> Shader Cache First</h4>
+            <h4><span>Test <code>libplacebo</code> Shader Cache First</span></h4>
             <ul>
               <li>First-frame latency has not yet been measured on iPhone.</li>
               <li><code>velox-app</code> currently configures no shader cache directory, and default cache behavior inside the iOS sandbox has not been verified.</li>
