@@ -165,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p libmpv
-          unzip -q "dist/libmpv-windows-${{ matrix.arch }}.zip" -d libmpv
+          python -m zipfile -e "dist/libmpv-windows-${{ matrix.arch }}.zip" libmpv
           tar -xf kit-download/windows-test-kit.tar
       - name: Decode, subtitle, HTTP, video output and frame tests
         shell: bash
