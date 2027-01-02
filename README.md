@@ -151,10 +151,14 @@ build only:
 - `libplacebo-12-metal-half-float-formats.patch`: `r16f`, `rg16f` and
   `rgba16f` textures that take 32-bit floats from the host, so lookup tables
   can be built on GPUs without 32-bit float filtering.
+- `libplacebo-13-metal-nonstalling-staging.patch`: reusable write-combined
+  staging ring and coalesced `MTLBlitCommandEncoder`, eliminating per-frame
+  CPU-GPU stalls on busy buffer/texture uploads and per-draw transient
+  vertex/index buffer allocations.
 
-The patches `ffmpeg-01`, `mpv-vt-metal-device` and `libplacebo-11` are there for
-throughput on every Apple target. Decoded pixel formats, bit depth, color/HDR
-handling, scalers and mpv defaults are unchanged.
+The patches `ffmpeg-01`, `mpv-vt-metal-device`, `libplacebo-11` and
+`libplacebo-13` are there for throughput on every Apple target. Decoded pixel
+formats, bit depth, color/HDR handling, scalers and mpv defaults are unchanged.
 
 Apple builds have two renderers that draw into a `CAMetalLayer` passed as
 `--wid`:
