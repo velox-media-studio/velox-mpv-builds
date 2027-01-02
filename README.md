@@ -21,8 +21,10 @@ for example `v0.42.0-velox.1` (mpv 0.42.0).
 | `dSYMs.zip` | Debug symbols for the Apple slices | macOS, iOS | — |
 | `libmpv-android.zip` | `jniLibs/<abi>/libmpv.so` (stripped) for `arm64-v8a`, `armeabi-v7a` and `x86_64`; `include/mpv/*.h`; `fonts.conf`; `VERSION.txt`; license texts | Android | API 26 |
 | `libmpv-android-symbols.zip` | Unstripped `libmpv.so` for the same ABIs, with the same GNU build IDs as the stripped ones, for crash symbolication | Android | API 26 |
+| `libmpv-linux-<arch>.tar.gz` for `x86_64` and `aarch64` | `lib/libmpv.so.2`, headers, `lib/pkgconfig/mpv.pc`, `VERSION.txt`, license texts | Linux (Wayland) | Ubuntu 24.04, glibc 2.39 |
+| `libmpv-linux-<arch>-symbols.tar.gz` | Debug symbols, linked to the library by `.gnu_debuglink` | Linux | — |
 | `velox-mpv-sources-<version>.tar.zst` | Corresponding source: every locked dependency archive (or git tree), the patches, config, scripts, license and lock files | Any | — |
-| `SHA256SUMS` | SHA-256 checksums of the six files above | — | — |
+| `SHA256SUMS` | SHA-256 checksums of the files above | — | — |
 
 Both Apple libraries are stripped of debug and local symbols; exported symbols
 are unchanged. Symbols for `Libmpv` are in `dSYMs.zip`. The official MoltenVK
@@ -37,7 +39,7 @@ shasum -a 256 -c SHA256SUMS   # macOS
 sha256sum -c SHA256SUMS       # Linux
 ```
 
-The Android libraries and the source archive are built by GitHub Actions and
+The Android and Linux libraries and the source archive are built by GitHub Actions and
 carry build provenance attestations, which you can verify with the GitHub CLI:
 
 ```sh
@@ -75,7 +77,8 @@ patches from `config/patches/`, applied by the build scripts in this order:
 `mpv-ass-full-picture-when-cropped.patch` (Apple and Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
 `mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
 `mpv-metal-context.patch`, `mpv-vt-metal-device.patch` and
-`mpv-no-fstatfs-on-ios.patch` (Apple only).
+`mpv-no-fstatfs-on-ios.patch` (Apple only). Linux applies
+`mpv-ass-full-picture-when-cropped.patch` and `mpv-wayland-1.22.patch`.
 
 `mpv-ass-full-picture-when-cropped.patch` changes how ASS/SSA subtitles are laid
 out under `video-crop`: they are placed and scaled against the picture before the
@@ -278,9 +281,72 @@ The emulator smoke tests compare `screenshot-raw video` and
 `scripts/test-android-emulator.sh` runs `tests/smoke/decode.c` and
 `tests/smoke/subtitles.c` on an API 26 image and on a 16 KB page-size image.
 
+### Linux
+
+Needs Ubuntu 24.04 on the architecture being built; there is no
+cross-compilation.
+
+```sh
+scripts/fetch-sources.sh --platform linux
+scripts/build-linux.sh x86_64        # or aarch64
+scripts/package-linux.sh x86_64      # dist/libmpv-linux-x86_64{,-symbols}.tar.gz
+```
+
+Build packages: `ninja-build nasm pkg-config cmake g++ patch libwayland-dev
+libwayland-bin libxkbcommon-dev libva-dev libdrm-dev libpipewire-0.3-dev
+libpulse-dev libasound2-dev libfontconfig-dev libvulkan1`, and `meson>=1.11.0`.
+
+To use a package, unpack it anywhere and point `pkg-config` at it:
+
+```sh
+PKG_CONFIG_PATH=/path/to/lib/pkgconfig pkg-config --cflags --libs mpv
+```
+
+FFmpeg, libplacebo, libass, FreeType, HarfBuzz, FriBidi, dav1d, zlib,
+libstdc++ and the other dependencies are inside `libmpv.so.2`, and only
+`mpv_*` and `velox_frames_*` are exported, so a process can also load the
+system's own FFmpeg. The system provides, and an app has to depend on:
+
+| Library | Ubuntu package |
+| --- | --- |
+| glibc 2.39 or newer | `libc6` |
+| fontconfig | `libfontconfig1` |
+| Wayland client and cursor | `libwayland-client0`, `libwayland-cursor0` |
+| xkbcommon | `libxkbcommon0` |
+| VA-API, DRM | `libva2`, `libva-wayland2`, `libva-drm2`, `libdrm2` |
+| PipeWire, PulseAudio, ALSA | `libpipewire-0.3-0t64`, `libpulse0`, `libasound2t64` |
+| Vulkan loader | `libvulkan1` |
+
+`config/linux-allowed-libs.txt` is the list the build enforces.
+
+Video goes through `vo=gpu-next` with Vulkan (`gpu-context=waylandvk`). There
+is no X11 output: mpv's X11 code is GPL, so an LGPL build leaves it out.
+Hardware decoding is available through VA-API (`hwdec=vaapi`), NVDEC
+(`hwdec=nvdec`; the driver is loaded at run time) and Vulkan Video
+(`hwdec=vulkan`). Audio goes through PipeWire, PulseAudio or ALSA.
+
+CI tests decoding, subtitles, HTTP, preview frames and Wayland output with a
+software Vulkan driver. Its machines have no GPU or sound card, so hardware
+decoding and audio output are only checked to be built in.
+
+### Adding a platform
+
+1. Add its name to `VELOX_PLATFORMS` in `scripts/lib/common.sh`, and to the
+   platform column of the `sources.lock` entries it needs (comma-separated).
+2. Add its section to `config/ffmpeg-flags.txt`, `config/ffmpeg-components.txt`
+   and `config/mpv-options.txt`.
+3. Write `scripts/build-<platform>.sh`. It sets the `DEP_*` values described at
+   the top of `scripts/lib/deps.sh` (compiler, flags, FFmpeg target arguments,
+   mpv sections and link arguments), lists the mpv patches it needs with
+   `apply_mpv_patches`, and runs the checks on the result. A cross build writes
+   its meson cross file with `scripts/lib/meson-cross.sh`;
+   `scripts/lib/artifacts.sh` has the shared checks and license staging.
+4. Add the patches to `scripts/check-patches.sh`, a workflow, and the files to
+   `release.yml`.
+
 ### Disk space
 
-Both build scripts stop when less than 2 GB is free in the build directory
+The build scripts stop when less than 2 GB is free in the build directory
 (`VELOX_MIN_FREE_KB`, default 2097152 KiB). The scripts do not state a total
 size requirement.
 
@@ -336,11 +402,15 @@ The workflows are in `.github/workflows/`:
   the two zips, and runs `scripts/test-android-emulator.sh` on an API 26 image
   and on an API 35 image with 16 KB pages. The builds and emulators run on x86_64
   Ubuntu because the NDK and emulator have no Linux arm64 host tools.
+- `linux.yml`: runs when `android.yml` does. It builds `x86_64` and `aarch64`,
+  each on a machine of that architecture, checks exports, dependencies, GLIBC
+  version and license, and runs the tests in `tests/smoke`, `tests/frames` and
+  `tests/linux` against the packaged library.
 - `release.yml`: runs on `v*` tags and on manual dispatch. It checks that the
   tag equals `v<MPV_VERSION>-velox.<BUILD_REVISION>` from `versions.env` and that
-  `MPV_VERSION` matches the mpv entry in `sources.lock`. It then runs the android
-  and lint workflows and creates a draft release with the Android zips, the
-  source archive and `SHA256SUMS`.
+  `MPV_VERSION` matches the mpv entry in `sources.lock`. It then runs the android,
+  linux and lint workflows and creates a draft release with the Android zips, the
+  Linux archives, the source archive and `SHA256SUMS`.
 
 No workflow uses a macOS runner.
 

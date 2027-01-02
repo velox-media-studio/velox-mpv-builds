@@ -45,3 +45,17 @@ iconv=disabled
 # Vulkan 1.1 entry points are resolved dynamically via get_proc_addr
 # (config/patches/mpv-vulkan-dynamic-1.1.patch) to keep Android API 26 compatibility.
 vulkan=enabled
+
+[linux]
+# Wayland only: mpv's X11 code is GPL, so -Dgpl=false turns it off.
+gl=disabled
+x11=disabled
+wayland=enabled
+vaapi=enabled
+vaapi-wayland=enabled
+cuda-hwaccel=enabled
+cuda-interop=enabled
+pipewire=enabled
+pulse=enabled
+alsa=enabled
+iconv=enabled

@@ -16,7 +16,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
 #include <mach/mach.h>
+#endif
 
 #include "mpv/client.h"
 #include "velox_frames.h"
@@ -93,11 +95,22 @@ static long long cpu_us(void) {
 }
 
 static double footprint_mb(void) {
+#ifdef __APPLE__
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
         return -1;
     return (double)info.phys_footprint / 1048576.0;
+#else
+    /* Resident pages, the second number of /proc/self/statm. */
+    long size = 0, resident = 0;
+    FILE *file = fopen("/proc/self/statm", "r");
+    if (!file)
+        return -1;
+    int read = fscanf(file, "%ld %ld", &size, &resident);
+    fclose(file);
+    return read == 2 ? (double)resident * (double)sysconf(_SC_PAGESIZE) / 1048576.0 : -1;
+#endif
 }
 
 /* The frame number in the boxes along the top, or -1. */

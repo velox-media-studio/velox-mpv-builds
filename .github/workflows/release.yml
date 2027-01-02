@@ -68,6 +68,14 @@ jobs:
     with:
       concurrency-suffix: android
 
+  linux:
+    needs: validate
+    uses: ./.github/workflows/linux.yml
+    permissions:
+      contents: read
+    with:
+      concurrency-suffix: linux
+
   lint:
     needs: validate
     uses: ./.github/workflows/lint.yml
@@ -77,7 +85,7 @@ jobs:
       concurrency-suffix: lint
 
   release:
-    needs: [validate, android, lint]
+    needs: [validate, android, linux, lint]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     permissions:
@@ -93,6 +101,12 @@ jobs:
         with:
           name: libmpv-android-dist
           path: android-dist
+      - name: Download Linux distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: libmpv-linux-*
+          path: linux-dist
+          merge-multiple: true
       - name: Install packaging tools
         run: |
           set -euo pipefail
@@ -107,12 +121,18 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           cp android-dist/libmpv-android.zip android-dist/libmpv-android-symbols.zip release-assets/
+          cp linux-dist/libmpv-linux-{x86_64,aarch64}.tar.gz \
+            linux-dist/libmpv-linux-{x86_64,aarch64}-symbols.tar.gz release-assets/
           scripts/package-sources.sh --version "$VERSION" --out release-assets
           (
             cd release-assets
             sha256sum \
               libmpv-android.zip \
               libmpv-android-symbols.zip \
+              libmpv-linux-x86_64.tar.gz \
+              libmpv-linux-x86_64-symbols.tar.gz \
+              libmpv-linux-aarch64.tar.gz \
+              libmpv-linux-aarch64-symbols.tar.gz \
               "velox-mpv-sources-${VERSION}.tar.zst" > SHA256SUMS
           )
           cat release-assets/SHA256SUMS
@@ -132,6 +152,10 @@ jobs:
           assets=(
             release-assets/libmpv-android.zip
             release-assets/libmpv-android-symbols.zip
+            release-assets/libmpv-linux-x86_64.tar.gz
+            release-assets/libmpv-linux-x86_64-symbols.tar.gz
+            release-assets/libmpv-linux-aarch64.tar.gz
+            release-assets/libmpv-linux-aarch64-symbols.tar.gz
             "release-assets/velox-mpv-sources-${VERSION}.tar.zst"
             release-assets/SHA256SUMS
           )

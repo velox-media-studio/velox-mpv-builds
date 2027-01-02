@@ -46,7 +46,7 @@ jobs:
           set -euo pipefail
           deps_hash="$({
             sha256sum sources.lock versions.env \
-              scripts/lib/deps.sh scripts/lib/deps-fontconfig.sh scripts/build-android.sh \
+              scripts/lib/deps.sh scripts/lib/deps-fontconfig.sh scripts/lib/meson-cross.sh scripts/build-android.sh \
               config/android-fonts.conf config/ffmpeg-components.txt config/ffmpeg-flags.txt
           } | sha256sum | awk '{ print $1 }')"
           mpv_hash="$({

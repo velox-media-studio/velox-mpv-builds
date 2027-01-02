@@ -51,23 +51,25 @@ _emit_all_or_list() {
   fi
 }
 
+# Set FFMPEG_SECTIONS to the config sections of a platform: common plus its own,
+# or common plus every platform for "all".
+_ffmpeg_sections() {
+  local platform="${1:-}"
+  validate_platform "$platform"
+  if [ "$platform" = "all" ]; then
+    # Word splitting is intentional: a fixed list from common.sh.
+    # shellcheck disable=SC2206
+    FFMPEG_SECTIONS=(common $VELOX_PLATFORMS)
+  else
+    FFMPEG_SECTIONS=(common "$platform")
+  fi
+}
+
 # Print FFmpeg configure arguments derived from config/ffmpeg-components.txt.
-# Platform must be apple or android; "all" merges common + apple + android.
+# The platform is one of VELOX_PLATFORMS, or "all" to merge every section.
 ffmpeg_component_flags() {
   local platform="${1:-}"
-  local -a sections
-  sections=(common)
-  case "$platform" in
-    apple|android)
-      sections+=("$platform")
-      ;;
-    all)
-      sections+=(apple android)
-      ;;
-    *)
-      die "ffmpeg_component_flags: platform must be apple, android or all"
-      ;;
-  esac
+  _ffmpeg_sections "$platform"
 
   local protocols=""
   local muxers=""
@@ -99,7 +101,7 @@ ffmpeg_component_flags() {
       hwaccel) hwaccels="${hwaccels} ${rest}" ;;
       *) die "unknown component key in ${FFMPEG_COMPONENTS_FILE}: ${key}" ;;
     esac
-  done < <(config_section_lines "$FFMPEG_COMPONENTS_FILE" "${sections[@]}")
+  done < <(config_section_lines "$FFMPEG_COMPONENTS_FILE" "${FFMPEG_SECTIONS[@]}")
 
   _emit_csv_flag "--enable-protocol" "$protocols"
   _emit_csv_flag "--enable-muxer" "$muxers"
@@ -115,20 +117,8 @@ ffmpeg_component_flags() {
 # Print platform configure flags from config/ffmpeg-flags.txt.
 ffmpeg_flag_args() {
   local platform="${1:-}"
-  local -a sections
-  sections=(common)
-  case "$platform" in
-    apple|android)
-      sections+=("$platform")
-      ;;
-    all)
-      sections+=(apple android)
-      ;;
-    *)
-      die "ffmpeg_flag_args: platform must be apple, android or all"
-      ;;
-  esac
-  config_section_lines "$FFMPEG_FLAGS_FILE" "${sections[@]}"
+  _ffmpeg_sections "$platform"
+  config_section_lines "$FFMPEG_FLAGS_FILE" "${FFMPEG_SECTIONS[@]}"
 }
 
 # Print all configure arguments for a platform: flags file plus components.
@@ -182,19 +172,7 @@ ffmpeg_verify_components() {
   local build_dir="${1:-}"
   local platform="${2:-}"
   local header="${build_dir}/config_components.h"
-  local -a sections
-  sections=(common)
-  case "$platform" in
-    apple|android)
-      sections+=("$platform")
-      ;;
-    all)
-      sections+=(apple android)
-      ;;
-    *)
-      die "ffmpeg_verify_components: platform must be apple, android or all"
-      ;;
-  esac
+  _ffmpeg_sections "$platform"
   if [ ! -f "$header" ]; then
     log_error "config_components.h not found: ${header}"
     return 1
@@ -239,7 +217,7 @@ ffmpeg_verify_components() {
         failures=$((failures + 1))
       fi
     done
-  done < <(config_section_lines "$FFMPEG_COMPONENTS_FILE" "${sections[@]}")
+  done < <(config_section_lines "$FFMPEG_COMPONENTS_FILE" "${FFMPEG_SECTIONS[@]}")
 
   if [ "$failures" -gt 0 ]; then
     log_error "FFmpeg component verification failed: ${failures} missing or disabled component(s)"

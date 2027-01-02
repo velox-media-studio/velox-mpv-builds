@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Shared static-dependency build recipes for Apple and Android.
+# Shared static-dependency build recipes for every platform.
 # Compatible with macOS bash 3.2 and modern bash on Linux.
 #
 # Caller-provided inputs (canonical names are part of the interface):
 #   DEP_PREFIX          installation prefix
 #   DEP_BUILD_ROOT      build/log/stamp root
-#   DEP_PLATFORM        apple or android (only used to select FFmpeg sections)
+#   DEP_PLATFORM        one of VELOX_PLATFORMS (selects FFmpeg sections)
 #   DEP_FONT_BACKEND    coretext or fontconfig
 #   DEP_MESON_CROSS     meson cross file, empty for native builds
 #   DEP_CMAKE_ARGS      array of extra CMake arguments
@@ -823,7 +823,7 @@ build_mpv() {
     "${DEP_PREFIX}/include/mpv/client.h" "${build}/config.h" \
     "${build}/meson-info/intro-buildoptions.json" \
     && find "${DEP_PREFIX}/lib" -maxdepth 1 -type f \
-         \( -name 'libmpv*.dylib' -o -name 'libmpv*.so' \) | grep -q .; then
+         \( -name 'libmpv*.dylib' -o -name 'libmpv*.so' -o -name 'libmpv.so.*' \) | grep -q .; then
     log_info "${name}: up to date ($((SECONDS - start))s)"
     return 0
   fi
