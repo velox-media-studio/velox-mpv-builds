@@ -72,7 +72,9 @@ static void pump(mpv_handle *ctx, double seconds)
                 printf("video: %s", text);
                 cjk_font = true;
             }
-            if ((strstr(text, "Glyph") && strstr(text, "not found")) ||
+            /* "selecting one more font" is an ordinary fallback. */
+            if ((strstr(text, "Glyph") && strstr(text, "not found") &&
+                 !strstr(text, "selecting one more font")) ||
                 strstr(text, "failed to find any fallback") ||
                 strstr(text, "fontselect: failed")) {
                 fprintf(stderr, "missing glyph: %s", text);

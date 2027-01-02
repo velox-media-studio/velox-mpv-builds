@@ -110,16 +110,17 @@ jobs:
           out="$PWD/build/linux/${{ matrix.arch }}/tools-${{ hashFiles('sources.lock', '.github/workflows/linux.yml') }}"
           if [ ! -x "$out/ffmpeg" ] || [ ! -x "$out/ffprobe" ]; then
             sudo apt-get install -y libx264-dev libx265-dev libsvtav1enc-dev \
-              libvpx-dev libopus-dev zlib1g-dev
+              libvpx-dev libopus-dev libmp3lame-dev zlib1g-dev
             mkdir -p "$out"
             cd "$out"
             "$src/configure" --disable-autodetect --enable-pthreads --enable-zlib \
               --enable-gpl --enable-libx264 --enable-libx265 --enable-libsvtav1 \
-              --enable-libvpx --enable-libopus --disable-doc --disable-ffplay
+              --enable-libvpx --enable-libopus --enable-libmp3lame \
+              --disable-doc --disable-ffplay
             make -j"$(nproc)" ffmpeg ffprobe
           else
             sudo apt-get install -y libx264-dev libx265-dev libsvtav1enc-dev \
-              libvpx-dev libopus-dev
+              libvpx-dev libopus-dev libmp3lame-dev
           fi
           "$out/ffmpeg" -version | head -n 1
           echo "SAMPLE_TOOLS=$out" >> "$GITHUB_ENV"

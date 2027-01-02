@@ -65,7 +65,10 @@ static void handle_log(const char *text)
         }
     }
 
-    if ((strstr(text, "Glyph") != NULL && strstr(text, "not found") != NULL) ||
+    /* "selecting one more font" is libass going on to a fallback font, which
+     * is not a failure: a glyph no font has is reported separately. */
+    if ((strstr(text, "Glyph") != NULL && strstr(text, "not found") != NULL &&
+         strstr(text, "selecting one more font") == NULL) ||
         strstr(text, "failed to find any fallback") != NULL ||
         strstr(text, "fontselect: failed") != NULL) {
         glyph_failure = true;
