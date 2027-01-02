@@ -50,7 +50,7 @@ new file mode 100644
 index 0000000..76f2077
 --- /dev/null
 +++ b/video/out/hwdec/hwdec_aimagereader_pl.c
-@@ -0,0 +1,1989 @@
+@@ -0,0 +1,1992 @@
 +/*
 + * Android AImageReader / AHardwareBuffer zero-copy Vulkan interop for mpv.
 + *
@@ -747,6 +747,9 @@ index 0000000..76f2077
 +    }
 +    if (p->desc_pool)
 +        o->fn.ResetDescriptorPool(o->vk->device, p->desc_pool, 0);
++    // The reset freed every set, also those of entries whose import failed
++    for (int i = 0; i < AHB_CACHE_SIZE; i++)
++        p->ahb_cache[i].desc_set = VK_NULL_HANDLE;
 +}
 +
 +static void destroy_direct_src(struct priv_owner *o, struct priv *p)

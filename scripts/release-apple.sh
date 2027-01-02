@@ -71,6 +71,7 @@ tests/apple/run-cjk.sh --framework-dir dist/macos-arm64
 tests/apple/run-audio-devices.sh --framework-dir dist/macos-arm64
 tests/formats/run.sh --framework-dir dist/macos-arm64
 tests/apple/run-metal.sh --framework-dir dist/macos-arm64
+tests/apple/run-internals.sh
 
 log_info "testing on the iOS Simulator (waiting for the lock if it is taken)"
 /usr/bin/lockf -k -t 3000 "${VELOX_SIM_LOCK:-/private/tmp/velox-sim.lock}" \

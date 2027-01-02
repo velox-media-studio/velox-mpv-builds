@@ -110,6 +110,7 @@ script applies them:
 | `mpv-vt-metal-device` | 7 | | | | VideoToolbox textures on the Metal device in use |
 | `mpv-no-fstatfs-on-ios` | 8 | | | | No `fstatfs` on iOS (privacy rules) |
 | `mpv-wayland-1.22` | | | 2 | | Builds against Wayland 1.22 |
+| `mpv-hwdec-map-fallback` | 9 | 5 | | | Takes the next `--hwdec` method when frames cannot be mapped |
 
 `mpv-ass-full-picture-when-cropped.patch` changes how ASS/SSA subtitles are laid
 out under `video-crop`: they are placed and scaled against the picture before the
@@ -450,7 +451,9 @@ library, and `tests/frames/fuzz.sh` damages files under the sanitizers.
 
 Run these before opening a pull request. CI runs them too. CI does not build
 the Apple libraries, so after a change that affects them also run
-`scripts/release-apple.sh --build-only` on a Mac.
+`scripts/release-apple.sh --build-only` on a Mac. It also runs
+`tests/apple/run-internals.sh`, which links the static libraries of the macOS
+build to test the asynchronous VideoToolbox decoding and the Metal shader cache.
 
 ```sh
 shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh
