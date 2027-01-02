@@ -55,6 +55,9 @@ trap cleanup EXIT INT TERM
     printf '| %s | %s | %s | %s | %s |\n' \
       "$name" "$version" "$license" "$platform" "$url"
   done < <(lock_entries)
+  printf '\nThe Linux libraries also contain parts of the GCC runtime (libstdc++ and\n'
+  printf 'libgcc) of the Ubuntu toolchain that built them, linked statically, under\n'
+  printf 'GPL-3.0-or-later with the GCC Runtime Library Exception.\n'
 } > "$TMP_FILE"
 
 if [ "$CHECK" -eq 1 ]; then

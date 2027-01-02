@@ -13,6 +13,10 @@ _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${_script_dir}/lib/deps.sh"
 # shellcheck source=scripts/lib/deps-fontconfig.sh
 . "${_script_dir}/lib/deps-fontconfig.sh"
+# shellcheck source=scripts/lib/artifacts.sh
+. "${_script_dir}/lib/artifacts.sh"
+# shellcheck source=scripts/lib/meson-cross.sh
+. "${_script_dir}/lib/meson-cross.sh"
 unset _script_dir
 
 usage() {
@@ -213,16 +217,6 @@ else
   DEP_LIBASS_ASM="enabled"
 fi
 
-_write_meson_arg_list() {
-  local sep=""
-  local arg
-  for arg in "$@"; do
-    printf '%s' "$sep"
-    printf "'%s'" "$(printf '%s' "$arg" | sed "s/'/\\\\'/g")"
-    sep=", "
-  done
-}
-
 _generate_meson_cross_file() {
   local -a args
   args=(-O3 -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -DXML_STATIC "-I${DEP_PREFIX}/include")
@@ -231,35 +225,7 @@ _generate_meson_cross_file() {
     [ -n "$flag" ] || continue
     args+=("$flag")
   done < <(_android_map_flags)
-  local arg_list
-  arg_list="$(_write_meson_arg_list "${args[@]}")"
-  cat > "$DEP_MESON_CROSS" <<EOF
-[binaries]
-c = '${CC}'
-cpp = '${CXX}'
-ar = '${AR}'
-strip = '${STRIP}'
-ranlib = '${RANLIB}'
-nm = '${NM}'
-pkgconfig = 'pkg-config'
-
-[properties]
-needs_exe_wrapper = true
-
-[host_machine]
-system = 'android'
-cpu_family = '${MESON_CPU_FAMILY}'
-cpu = '${MESON_CPU}'
-endian = 'little'
-
-[built-in options]
-prefer_static = true
-c_args = [${arg_list}]
-cpp_args = [${arg_list}]
-c_link_args = ['-flto=thin']
-cpp_link_args = ['-flto=thin']
-EOF
-  log_info "generated meson cross file: ${DEP_MESON_CROSS}"
+  write_meson_cross_file "$DEP_MESON_CROSS" android "$MESON_CPU_FAMILY" "$MESON_CPU" "'-flto=thin'" "${args[@]}"
 }
 
 _ndk_stub_dir() {
@@ -560,29 +526,6 @@ check_textrel() {
   log_info "check TEXTREL: OK (none)"
 }
 
-check_no_build_paths() {
-  local lib="$1"
-  local strings_file="${DEP_BUILD_ROOT}/libmpv.strings"
-  local forbidden failures=0
-  strings -a "$lib" > "$strings_file"
-  for forbidden in \
-    "$REPO_ROOT" "$BUILD_DIR" "$SRC_DIR" "$DEP_BUILD_ROOT" "$DEP_PREFIX" \
-    "$HOME" "$NDK_ROOT" "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" \
-    "/home/runner" "/Users/" "/root/" "/workspace/"; do
-    [ -n "$forbidden" ] || continue
-    if grep -Fq -- "$forbidden" "$strings_file"; then
-      log_error "${lib} contains build-machine path: ${forbidden}"
-      grep -F -- "$forbidden" "$strings_file" | head -n 5 >&2 || true
-      failures=$((failures + 1))
-    fi
-  done
-  rm -f "$strings_file"
-  if [ "$failures" -ne 0 ]; then
-    return 1
-  fi
-  log_info "check build paths: OK (no build-machine absolute paths)"
-}
-
 check_ffmpeg_components() {
   ffmpeg_verify_components "${DEP_BUILD_ROOT}/ffmpeg" android
   log_info "check FFmpeg components: OK"
@@ -594,31 +537,6 @@ check_license() {
     --ffmpeg-build "${DEP_BUILD_ROOT}/ffmpeg" \
     --mpv-build "${DEP_BUILD_ROOT}/mpv" \
     --lib "$lib"
-}
-
-_copy_license_files() {
-  local name="$1"
-  local dest="$2"
-  local path found=0
-  mkdir -p "$dest"
-  for path in \
-    "${SRC_DIR}/${name}"/COPYING* \
-    "${SRC_DIR}/${name}"/LICENSE* \
-    "${SRC_DIR}/${name}"/LICENCE* \
-    "${SRC_DIR}/${name}"/COPYRIGHT* \
-    "${SRC_DIR}/${name}"/Copyright*; do
-    if [ -f "$path" ]; then
-      cp "$path" "$dest/"
-      found=1
-    fi
-  done
-  if [ "$name" = "freetype" ] && [ -f "${SRC_DIR}/freetype/docs/FTL.TXT" ]; then
-    cp "${SRC_DIR}/freetype/docs/FTL.TXT" "$dest/"
-    found=1
-  fi
-  if [ "$found" -eq 0 ]; then
-    die "no license file found for ${name} under ${SRC_DIR}/${name}"
-  fi
 }
 
 _locate_mpv_library() {
@@ -653,7 +571,11 @@ fi
 
 log_info "${ABI}: verifying ${WORK_LIB}"
 failures=0
-for check in check_exports check_soname check_dynamic_dependencies check_page_alignment check_textrel check_no_build_paths check_ffmpeg_components check_license; do
+check_android_build_paths() {
+  check_no_build_paths "$1" "$NDK_ROOT" "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"
+}
+
+for check in check_exports check_soname check_dynamic_dependencies check_page_alignment check_textrel check_android_build_paths check_ffmpeg_components check_license; do
   if ! "$check" "$WORK_LIB"; then
     failures=$((failures + 1))
   fi
@@ -688,7 +610,7 @@ cp "${CONFIG_DIR}/android-fonts.conf" "${ABI_DIST_DIR}/fonts.conf"
 cp "${REPO_ROOT}/LICENSE" "${ABI_DIST_DIR}/licenses/LICENSE"
 cp "${REPO_ROOT}/THIRD_PARTY.md" "${ABI_DIST_DIR}/licenses/THIRD_PARTY.md"
 for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak dav1d xxhash glslang vulkan-headers fontconfig expat; do
-  _copy_license_files "$name" "${ABI_DIST_DIR}/licenses/${name}"
+  copy_license_files "$name" "${ABI_DIST_DIR}/licenses/${name}"
 done
 
 STRIPPED_SIZE="$(wc -c < "${ABI_DIST_DIR}/jniLibs/${ABI}/libmpv.so" | tr -d ' ')"

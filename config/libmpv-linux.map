@@ -1,0 +1,12 @@
+{
+  global:
+    mpv_*;
+    velox_frames_version;
+    velox_frames_open;
+    velox_frames_duration_ms;
+    velox_frames_keyframes;
+    velox_frames_grab;
+    velox_frames_close;
+  local:
+    *;
+};

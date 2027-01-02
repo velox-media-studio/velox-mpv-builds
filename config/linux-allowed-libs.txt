@@ -1,0 +1,27 @@
+# Shared libraries libmpv.so may name in DT_NEEDED on Linux, one per line.
+# build-linux.sh fails on any other.
+# glibc
+libc.so.6
+libm.so.6
+libdl.so.2
+libpthread.so.0
+librt.so.1
+ld-linux-x86-64.so.2
+ld-linux-aarch64.so.1
+# fonts
+libfontconfig.so.1
+# Wayland and keyboard
+libwayland-client.so.0
+libwayland-cursor.so.0
+libxkbcommon.so.0
+# video decoding
+libva.so.2
+libva-wayland.so.2
+libva-drm.so.2
+libdrm.so.2
+# audio
+libpipewire-0.3.so.0
+libpulse.so.0
+libasound.so.2
+# Vulkan loader
+libvulkan.so.1

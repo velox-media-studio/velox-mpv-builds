@@ -95,18 +95,26 @@ load_versions() {
   done < "$file"
 }
 
+# Every platform the repository builds for. To add one, add its name here; the
+# README section "Adding a platform" lists the rest.
+VELOX_PLATFORMS="apple android linux"
+
 validate_platform() {
-  case "${1:-}" in
-    all|apple|android) ;;
-    *) die "invalid platform: ${1:-<empty>} (expected all, apple or android)" ;;
+  case " all ${VELOX_PLATFORMS} " in
+    *" ${1:-<empty>} "*) ;;
+    *) die "invalid platform: ${1:-<empty>} (expected all or one of: ${VELOX_PLATFORMS})" ;;
   esac
 }
 
 validate_sources_lock() {
   local lock="${1:-$SOURCES_LOCK}"
   [ -f "$lock" ] || die "sources lock not found: ${lock}"
-  awk -F '\t' '
-    BEGIN { ok = 1 }
+  awk -F '\t' -v platforms="all ${VELOX_PLATFORMS}" '
+    BEGIN {
+      ok = 1
+      split(platforms, names, " ")
+      for (i in names) known[names[i]] = 1
+    }
     /^[[:space:]]*$/ { next }
     /^[[:space:]]*#/ { next }
     {
@@ -139,9 +147,12 @@ validate_sources_lock() {
           ok = 0
         }
       }
-      if ($7 != "all" && $7 != "apple" && $7 != "android") {
-        printf "sources.lock:%d: platform must be all, apple or android\n", NR > "/dev/stderr"
-        ok = 0
+      n = split($7, listed, ",")
+      for (i = 1; i <= n; i++) {
+        if (!(listed[i] in known)) {
+          printf "sources.lock:%d: unknown platform %s (expected %s)\n", NR, listed[i], platforms > "/dev/stderr"
+          ok = 0
+        }
       }
       if ($1 in seen) {
         printf "sources.lock:%d: duplicate name %s\n", NR, $1 > "/dev/stderr"
@@ -163,15 +174,16 @@ lock_entries() {
   ' "$lock"
 }
 
-# Print lock entries for a platform. "all" prints every entry; apple/android
-# print entries marked "all" plus entries for that platform.
+# Print lock entries for a platform. "all" prints every entry; a platform name
+# prints the entries marked "all" and those whose comma-separated platform list
+# has that name.
 sources_for_platform() {
   local target="${1:-all}"
   local name version type url revision license platform
   validate_platform "$target"
   validate_sources_lock
   while IFS=$'\t' read -r name version type url revision license platform; do
-    if [ "$target" = "all" ] || [ "$platform" = "all" ] || [ "$platform" = "$target" ]; then
+    if [ "$target" = "all" ] || [ "$platform" = "all" ] || [[ ",${platform}," == *",${target},"* ]]; then
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$version" "$type" "$url" "$revision" "$license" "$platform"
     fi

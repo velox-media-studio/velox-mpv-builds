@@ -90,6 +90,8 @@ archives for every locked dependency and our build patches, config and scripts.
 - Android API ${ANDROID_MIN_API}+ (arm64-v8a, armeabi-v7a, x86_64):
   \`libmpv-android.zip\` (stripped libraries), \`libmpv-android-symbols.zip\`
   (unstripped libraries for symbolication)
+- Linux (x86_64, aarch64), glibc ${LINUX_MAX_GLIBC}+ (Ubuntu 24.04 or newer), Wayland:
+  \`libmpv-linux-<arch>.tar.gz\`, \`libmpv-linux-<arch>-symbols.tar.gz\` (debug symbols)
 
 ## Verification
 
@@ -100,7 +102,7 @@ shasum -a 256 -c SHA256SUMS   # macOS
 sha256sum -c SHA256SUMS       # Linux
 \`\`\`
 
-The Android libraries and the source archive are built by GitHub Actions and
+The Android and Linux libraries and the source archive are built by GitHub Actions and
 carry build provenance attestations:
 
 \`\`\`sh
@@ -132,6 +134,8 @@ scripts/build-android.sh --abi arm64-v8a
 scripts/build-android.sh --abi armeabi-v7a
 scripts/build-android.sh --abi x86_64
 scripts/package-android.sh --input dist/android --out dist
+scripts/build-linux.sh x86_64   # or aarch64, on a machine of that architecture
+scripts/package-linux.sh x86_64
 \`\`\`
 
 On Apple platforms, replace the dynamic libraries in the application bundle

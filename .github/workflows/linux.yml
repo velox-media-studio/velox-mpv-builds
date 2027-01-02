@@ -1,0 +1,153 @@
+name: linux
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'config/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'sources.lock'
+      - 'versions.env'
+      - '.github/workflows/linux.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      concurrency-suffix:
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.concurrency-suffix }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Each architecture builds and tests on its own machines. Ubuntu 24.04 is
+    # the oldest supported system, so the libraries are built on it.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compute cache key
+        id: cache-key
+        run: |
+          set -euo pipefail
+          deps_hash="$({
+            sha256sum sources.lock versions.env \
+              scripts/lib/deps.sh scripts/lib/deps-linux.sh scripts/build-linux.sh \
+              config/ffmpeg-components.txt config/ffmpeg-flags.txt
+          } | sha256sum | awk '{ print $1 }')"
+          mpv_hash="$({
+            sha256sum config/patches/* config/mpv-options.txt config/libmpv-linux.map \
+              scripts/lib/frames.sh src/frames/*
+          } | sha256sum | awk '{ print $1 }')"
+          echo "deps_hash=${deps_hash}" >> "$GITHUB_OUTPUT"
+          echo "mpv_hash=${mpv_hash}" >> "$GITHUB_OUTPUT"
+      - name: Cache sources and dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/src
+            build/linux/${{ matrix.arch }}
+          key: linux-deps-${{ matrix.arch }}-${{ steps.cache-key.outputs.deps_hash }}-${{ steps.cache-key.outputs.mpv_hash }}
+          restore-keys: |
+            linux-deps-${{ matrix.arch }}-${{ steps.cache-key.outputs.deps_hash }}-
+            linux-deps-${{ matrix.arch }}-
+      - name: Install build and test tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build nasm pkg-config cmake g++ patch \
+            libwayland-dev libwayland-bin libxkbcommon-dev libva-dev libdrm-dev \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev libfontconfig-dev libvulkan1 \
+            weston mesa-vulkan-drivers fonts-noto-cjk ffmpeg
+          if ! python3 -m pip install --user --upgrade "meson>=1.11.0"; then
+            python3 -m pip install --user --break-system-packages --upgrade "meson>=1.11.0"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/meson" --version
+      - name: Fetch sources
+        run: scripts/fetch-sources.sh --platform linux
+      - name: Build and check libmpv
+        run: scripts/build-linux.sh "${{ matrix.arch }}"
+      - name: Package
+        run: scripts/package-linux.sh "${{ matrix.arch }}" --out dist
+      - name: Unpack the package for the tests
+        id: unpack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/libmpv"
+          tar -xzf "dist/libmpv-linux-${{ matrix.arch }}.tar.gz" -C "$RUNNER_TEMP/libmpv"
+      - name: Decode, subtitle and HTTP tests
+        run: |
+          tests/smoke/run.sh --include "$RUNNER_TEMP/libmpv/include" \
+            --lib-file "$RUNNER_TEMP/libmpv/lib/libmpv.so.2"
+      # The frame tests make their samples with ffmpeg and take the expected times
+      # from ffprobe. Both are built from the locked FFmpeg: the system's is much
+      # older and starts some files one audio priming later. The tools are only
+      # run here, so they may use the GPL encoder libraries.
+      - name: Build the sample tools from the locked FFmpeg
+        run: |
+          set -euo pipefail
+          src="$PWD/build/src/ffmpeg"
+          out="$PWD/build/linux/${{ matrix.arch }}/tools-${{ hashFiles('sources.lock', '.github/workflows/linux.yml') }}"
+          if [ ! -x "$out/ffmpeg" ] || [ ! -x "$out/ffprobe" ]; then
+            sudo apt-get install -y libx264-dev libx265-dev libsvtav1enc-dev \
+              libvpx-dev libopus-dev libmp3lame-dev zlib1g-dev
+            mkdir -p "$out"
+            cd "$out"
+            "$src/configure" --disable-autodetect --enable-pthreads --enable-zlib \
+              --enable-gpl --enable-libx264 --enable-libx265 --enable-libsvtav1 \
+              --enable-libvpx --enable-libopus --enable-libmp3lame \
+              --disable-doc --disable-ffplay
+            make -j"$(nproc)" ffmpeg ffprobe
+          else
+            sudo apt-get install -y libx264-dev libx265-dev libsvtav1enc-dev \
+              libvpx-dev libopus-dev libmp3lame-dev
+          fi
+          "$out/ffmpeg" -version | head -n 1
+          echo "SAMPLE_TOOLS=$out" >> "$GITHUB_ENV"
+      - name: Frame tests
+        run: |
+          PATH="$SAMPLE_TOOLS:$PATH"
+          tests/frames/run.sh --include "$RUNNER_TEMP/libmpv/include" \
+            --lib-file "$RUNNER_TEMP/libmpv/lib/libmpv.so.2"
+      - name: Video output tests
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: tests/linux/run.sh "$RUNNER_TEMP/libmpv" "$RUNNER_TEMP/video"
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-video-${{ matrix.arch }}
+          path: ${{ runner.temp }}/video
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libmpv-linux-${{ matrix.arch }}
+          path: |
+            dist/libmpv-linux-${{ matrix.arch }}.tar.gz
+            dist/libmpv-linux-${{ matrix.arch }}-symbols.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14

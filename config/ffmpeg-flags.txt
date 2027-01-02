@@ -24,3 +24,11 @@
 [android]
 --enable-jni
 --enable-mediacodec
+
+[linux]
+--enable-vaapi
+--enable-libdrm
+--enable-vulkan
+# The NVIDIA headers only declare the interface: the driver is loaded at run time.
+--enable-ffnvcodec
+--enable-nvdec
