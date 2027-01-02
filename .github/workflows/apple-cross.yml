@@ -134,10 +134,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Apple cross tools (skip SDK)
+      - name: Load target versions
+        id: versions
+        run: |
+          set -euo pipefail
+          # shellcheck source=versions.env
+          . ./versions.env
+          echo "macos_min=${MACOS_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ios_min=${IOS_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Apple cross SDK
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.apple-sdk-cache
+          key: apple-cross-sdk-arm64-v3-${{ steps.versions.outputs.macos_min }}-${{ steps.versions.outputs.ios_min }}
+          restore-keys: |
+            apple-cross-sdk-arm64-v3-
+
+      - name: Setup Apple cross tools
         uses: ShintoKosei/apple-cross-action/actions/setup@v3
         with:
-          skip-sdk: 'true'
+          accept-apple-sdk-license: 'true'
+          deployment-target: ${{ steps.versions.outputs.macos_min }}
+          sdk-cache-dir: ${{ github.workspace }}/.apple-sdk-cache
           install-codesign-shim: 'true'
 
       - name: Download all slices
