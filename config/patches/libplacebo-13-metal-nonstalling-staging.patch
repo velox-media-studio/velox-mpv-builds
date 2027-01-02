@@ -1,0 +1,520 @@
+What: Eliminates per-frame CPU-GPU pipeline stalls and per-draw buffer allocations in the Metal backend by adding a reusable write-combined staging ring and coalescing consecutive blit operations into a single MTLBlitCommandEncoder. Busy buffer writes (mtl_buf_write), busy host texture uploads (mtl_tex_upload and mtl_tex_upload_half), and transient vertex/index draws (mtl_pass_run) now stage into the ring without blocking on previous GPU frames or attaching completion handler blocks.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/common.h b/src/metal/common.h
+index 2bb2077..8b884e3 100644
+--- a/src/metal/common.h
++++ b/src/metal/common.h
+@@ -44,6 +44,23 @@ struct mtl_pending {
+     uint64_t value;              // `mtl_ctx.event` value signaled on completion
+ };
+ 
++#define MTL_STAGING_SLOTS 16
++#define MTL_STAGING_CHUNK_SIZE (4 * 1024 * 1024) // 4 MiB per staging chunk
++
++struct mtl_staging_chunk {
++    id<MTLBuffer> buf;          // retained, Shared + WriteCombined
++    size_t size;
++    size_t used;
++    struct mtl_pending pending; // last command buffer referencing this chunk
++};
++
++struct mtl_staging_alloc {
++    id<MTLBuffer> buf;               // unretained for ring chunks; +1 retained if one-shot
++    void *ptr;                       // CPU write pointer (buf.contents + offset)
++    size_t offset;                   // byte offset within buf
++    struct mtl_staging_chunk *chunk; // NULL for one-shot fallback allocation
++};
++
+ struct mtl_ctx {
+     pl_log log;
+     struct pl_mtl_t *mtl;
+@@ -57,7 +74,8 @@ struct mtl_ctx {
+ 
+     // Active batched command buffer, lazily allocated on first encode and
+     // committed on gpu_flush, swapchain submit, CPU wait/poll, or destroy
+-    id<MTLCommandBuffer> cur_cmd; // retained
++    id<MTLCommandBuffer> cur_cmd;       // retained
++    id<MTLBlitCommandEncoder> cur_blit; // retained, active on `cur_cmd`
+     uint64_t cur_event_value;
+ 
+     struct mtl_pending last_committed; // most recent commit on `queue`
+@@ -66,6 +84,12 @@ struct mtl_ctx {
+     // (command buffers that are never waited on would fail silently)
+     id<MTLCommandBuffer> recent[16];
+     int recent_idx;
++
++    // Reusable staging ring for non-stalling host->GPU uploads and transient
++    // vertex/index draws (sub-allocated linearly per chunk, recycled once the
++    // referencing command buffer completes)
++    struct mtl_staging_chunk staging[MTL_STAGING_SLOTS];
++    int staging_cur;
+ };
+ 
+ struct pl_gpu_mtl {
+@@ -171,12 +195,27 @@ void mtl_pending_wait(struct mtl_ctx *ctx, struct mtl_pending *slot);
+ bool mtl_pending_wait_timeout(struct mtl_ctx *ctx, struct mtl_pending *slot,
+                               uint64_t timeout);
+ 
+-// Encodes `block` into the batched command buffer (or a dedicated immediately
+-// committed command buffer when `immediate` is true, e.g. for GPU timers).
+-// Returns the submission, retained (+1)
++// Ends the coalesced blit encoder on `cur_cmd`, if one is currently active
++void mtl_blit_end(struct mtl_ctx *ctx);
++
++// Encodes `block` into the coalesced blit encoder on the batched command buffer
++// (or a dedicated immediately committed command buffer when `immediate` is
++// true, e.g. for GPU timers). Returns the submission, retained (+1)
+ struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx, bool immediate,
+                                    void (^block)(id<MTLBlitCommandEncoder> enc));
+ 
++// Sub-allocates `size` bytes aligned to at least max(align, 256) from the
++// non-stalling staging ring (or a one-shot write-combined shared buffer if
++// oversized or all ring slots are in flight). Caller must pair every
++// successful call with `mtl_staging_commit` after encoding GPU commands.
++bool mtl_staging_alloc(struct mtl_ctx *ctx, size_t size, size_t align,
++                       struct mtl_staging_alloc *out);
++
++// Marks the staging chunk as pending on `use`, or releases the one-shot buffer
++// (which is already retained by the command buffer's encoder)
++void mtl_staging_commit(struct mtl_staging_alloc *alloc,
++                        const struct mtl_pending *use);
++
+ // Logs an error if the completed command buffer failed to execute
+ void mtl_cmdbuf_check(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdbuf);
+ 
+diff --git a/src/metal/gpu.m b/src/metal/gpu.m
+index 1ec682a..3092636 100644
+--- a/src/metal/gpu.m
++++ b/src/metal/gpu.m
+@@ -20,6 +20,7 @@
+ static const struct pl_gpu_fns pl_fns_mtl;
+ static void mtl_gpu_destroy(pl_gpu gpu);
+ static void mtl_recent_sweep(struct mtl_ctx *ctx);
++static void mtl_staging_destroy(struct mtl_ctx *ctx);
+ 
+ pl_gpu mtl_gpu_create(struct mtl_ctx *ctx)
+ {
+@@ -155,6 +156,7 @@ static void mtl_gpu_destroy(pl_gpu gpu)
+         mtl_flush(p->ctx);
+         mtl_pending_wait(p->ctx, &p->ctx->last_committed);
+         mtl_recent_sweep(p->ctx);
++        mtl_staging_destroy(p->ctx);
+     }
+ 
+     for (int s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
+@@ -220,7 +222,7 @@ static void mtl_commit_with_value(struct mtl_ctx *ctx, id<MTLCommandBuffer> cmdb
+     ctx->recent_idx = (ctx->recent_idx + 1) % (int) PL_ARRAY_SIZE(ctx->recent);
+ }
+ 
+-id<MTLCommandBuffer> mtl_cmd_begin(struct mtl_ctx *ctx)
++static id<MTLCommandBuffer> mtl_cmd_ensure(struct mtl_ctx *ctx)
+ {
+     if (!ctx->cur_cmd) {
+         @autoreleasepool {
+@@ -232,6 +234,22 @@ id<MTLCommandBuffer> mtl_cmd_begin(struct mtl_ctx *ctx)
+     return ctx->cur_cmd;
+ }
+ 
++void mtl_blit_end(struct mtl_ctx *ctx)
++{
++    if (!ctx->cur_blit)
++        return;
++
++    [ctx->cur_blit endEncoding];
++    [ctx->cur_blit release];
++    ctx->cur_blit = nil;
++}
++
++id<MTLCommandBuffer> mtl_cmd_begin(struct mtl_ctx *ctx)
++{
++    mtl_blit_end(ctx);
++    return mtl_cmd_ensure(ctx);
++}
++
+ struct mtl_pending mtl_cmd_pending(struct mtl_ctx *ctx)
+ {
+     return (struct mtl_pending) {
+@@ -245,6 +263,8 @@ void mtl_flush(struct mtl_ctx *ctx)
+     if (!ctx->cur_cmd)
+         return;
+ 
++    mtl_blit_end(ctx);
++
+     id<MTLCommandBuffer> cmdbuf = ctx->cur_cmd;
+     const uint64_t value = ctx->cur_event_value;
+     ctx->cur_cmd = nil;
+@@ -348,18 +368,125 @@ struct mtl_pending mtl_blit_submit(struct mtl_ctx *ctx, bool immediate,
+                                    void (^block)(id<MTLBlitCommandEncoder> enc))
+ {
+     @autoreleasepool {
+-        id<MTLCommandBuffer> cmdbuf;
+         if (immediate) {
+             mtl_flush(ctx);
+-            cmdbuf = [ctx->queue commandBuffer];
+-        } else {
+-            cmdbuf = mtl_cmd_begin(ctx);
++            id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
++            id<MTLBlitCommandEncoder> enc = [cmdbuf blitCommandEncoder];
++            block(enc);
++            [enc endEncoding];
++            return mtl_commit(ctx, cmdbuf);
+         }
+-        id<MTLBlitCommandEncoder> enc = [cmdbuf blitCommandEncoder];
+-        block(enc);
+-        [enc endEncoding];
+-        return immediate ? mtl_commit(ctx, cmdbuf) : mtl_cmd_pending(ctx);
++
++        id<MTLCommandBuffer> cmdbuf = mtl_cmd_ensure(ctx);
++        if (!ctx->cur_blit)
++            ctx->cur_blit = [[cmdbuf blitCommandEncoder] retain];
++        block(ctx->cur_blit);
++        return mtl_cmd_pending(ctx);
++    }
++}
++
++bool mtl_staging_alloc(struct mtl_ctx *ctx, size_t size, size_t align,
++                       struct mtl_staging_alloc *out)
++{
++    *out = (struct mtl_staging_alloc) {0};
++    if (!size)
++        return false;
++
++    // 256-byte minimum alignment avoids cache-line sharing (128 B on Apple
++    // Silicon) between consecutive allocations and satisfies Metal's buffer
++    // and texture-copy offset requirements.
++    const size_t a = PL_MAX(align, (size_t) 256);
++
++    if (size <= MTL_STAGING_CHUNK_SIZE) {
++        int empty_slot = -1;
++        for (int n = 0; n < MTL_STAGING_SLOTS; n++) {
++            const int idx = (ctx->staging_cur + n) % MTL_STAGING_SLOTS;
++            struct mtl_staging_chunk *chunk = &ctx->staging[idx];
++
++            if (!chunk->buf) {
++                if (empty_slot < 0)
++                    empty_slot = idx;
++                continue;
++            }
++
++            // Only reset `used` once a previously committed command buffer has
++            // finished; if `pending.cmdbuf == nil`, the chunk is actively being
++            // populated for an upcoming commit (e.g. vertex + index in one draw).
++            if (chunk->pending.cmdbuf && !mtl_pending_busy(ctx, &chunk->pending)) {
++                mtl_cmdbuf_check(ctx, chunk->pending.cmdbuf);
++                mtl_pending_release(&chunk->pending);
++                chunk->used = 0;
++            }
++
++            const size_t off = ((chunk->used + a - 1) / a) * a;
++            if (off + size <= chunk->size) {
++                chunk->used = off + size;
++                ctx->staging_cur = idx;
++                out->buf = chunk->buf;
++                out->ptr = (uint8_t *) chunk->buf.contents + off;
++                out->offset = off;
++                out->chunk = chunk;
++                return true;
++            }
++        }
++
++        if (empty_slot >= 0) {
++            struct mtl_staging_chunk *chunk = &ctx->staging[empty_slot];
++            chunk->buf = [ctx->dev newBufferWithLength:MTL_STAGING_CHUNK_SIZE
++                                               options:MTLResourceStorageModeShared |
++                                                       MTLResourceCPUCacheModeWriteCombined];
++            if (chunk->buf) {
++                chunk->size = MTL_STAGING_CHUNK_SIZE;
++                chunk->used = size;
++                ctx->staging_cur = empty_slot;
++                out->buf = chunk->buf;
++                out->ptr = chunk->buf.contents;
++                out->offset = 0;
++                out->chunk = chunk;
++                return true;
++            }
++        }
++    }
++
++    // Fallback for oversized transfers (> 4 MiB) or when all ring slots are in
++    // flight: allocate a one-shot write-combined shared buffer, released in
++    // mtl_staging_commit once the encoder retains it.
++    id<MTLBuffer> tmp = [ctx->dev newBufferWithLength:size
++                                              options:MTLResourceStorageModeShared |
++                                                      MTLResourceCPUCacheModeWriteCombined];
++    if (!tmp)
++        return false;
++
++    out->buf = tmp;
++    out->ptr = tmp.contents;
++    out->offset = 0;
++    out->chunk = NULL;
++    return true;
++}
++
++void mtl_staging_commit(struct mtl_staging_alloc *alloc,
++                        const struct mtl_pending *use)
++{
++    if (!alloc->buf)
++        return;
++
++    if (alloc->chunk) {
++        mtl_mark_pending(&alloc->chunk->pending, use);
++    } else {
++        // Command buffers retain all bound resources until completion
++        [alloc->buf release];
++    }
++    *alloc = (struct mtl_staging_alloc) {0};
++}
++
++static void mtl_staging_destroy(struct mtl_ctx *ctx)
++{
++    for (int i = 0; i < MTL_STAGING_SLOTS; i++) {
++        mtl_pending_release(&ctx->staging[i].pending);
++        [ctx->staging[i].buf release];
++        ctx->staging[i] = (struct mtl_staging_chunk) {0};
+     }
++    ctx->staging_cur = 0;
+ }
+ 
+ static int mtl_desc_namespace(pl_gpu gpu, enum pl_desc_type type)
+diff --git a/src/metal/gpu_buf.m b/src/metal/gpu_buf.m
+index b8f724b..10f14e1 100644
+--- a/src/metal/gpu_buf.m
++++ b/src/metal/gpu_buf.m
+@@ -71,8 +71,37 @@ void mtl_buf_destroy(pl_gpu gpu, pl_buf buf)
+ void mtl_buf_write(pl_gpu gpu, pl_buf buf, size_t buf_offset,
+                    const void *data, size_t size)
+ {
++    if (!size)
++        return;
++
+     struct mtl_ctx *ctx = mtl_ctx_of(gpu);
+     struct pl_buf_mtl *p = PL_PRIV(buf);
++
++    // If the buffer is private or still referenced by in-flight GPU work,
++    // stage the write through a blit copy to avoid stalling the CPU-GPU
++    // pipeline. Metal's single-queue FIFO ordering serializes the copy after
++    // prior readers and before subsequent passes.
++    if (p->buf.storageMode == MTLStorageModePrivate ||
++        mtl_pending_busy(ctx, &p->pending))
++    {
++        struct mtl_staging_alloc staging;
++        if (mtl_staging_alloc(ctx, size, 256, &staging)) {
++            memcpy(staging.ptr, data, size);
++            struct mtl_pending use = mtl_blit_submit(ctx, false,
++                ^(id<MTLBlitCommandEncoder> enc) {
++                [enc copyFromBuffer:staging.buf
++                       sourceOffset:staging.offset
++                           toBuffer:p->buf
++                  destinationOffset:buf_offset
++                               size:size];
++            });
++            mtl_staging_commit(&staging, &use);
++            mtl_mark_pending(&p->pending, &use);
++            mtl_pending_release(&use);
++            return;
++        }
++    }
++
+     mtl_pending_wait(ctx, &p->pending);
+     memcpy((uint8_t *) p->buf.contents + buf_offset, data, size);
+ }
+diff --git a/src/metal/gpu_pass.m b/src/metal/gpu_pass.m
+index 1e45615..c99ad9b 100644
+--- a/src/metal/gpu_pass.m
++++ b/src/metal/gpu_pass.m
+@@ -507,7 +507,7 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+         } else {
+             cmdbuf = mtl_cmd_begin(ctx);
+         }
+-        id<MTLBuffer> vbuf_tmp = nil, ibuf_tmp = nil;
++        struct mtl_staging_alloc vbuf_staging = {0}, ibuf_staging = {0};
+ 
+         if (pass->params.type == PL_PASS_COMPUTE) {
+             id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
+@@ -578,11 +578,14 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+                     [enc setVertexBytes:params->vertex_data
+                                  length:size
+                                 atIndex:MTL_VBUF_INDEX];
++                } else if (mtl_staging_alloc(ctx, size, 256, &vbuf_staging)) {
++                    memcpy(vbuf_staging.ptr, params->vertex_data, size);
++                    [enc setVertexBuffer:vbuf_staging.buf
++                                  offset:vbuf_staging.offset
++                                 atIndex:MTL_VBUF_INDEX];
+                 } else {
+-                    vbuf_tmp = [ctx->dev newBufferWithBytes:params->vertex_data
+-                                                     length:size
+-                                                    options:MTLResourceStorageModeShared];
+-                    [enc setVertexBuffer:vbuf_tmp offset:0 atIndex:MTL_VBUF_INDEX];
++                    PL_ERR(gpu, "Failed allocating transient vertex buffer of size %zu!",
++                           size);
+                 }
+             } else {
+                 struct pl_buf_mtl *bufp = PL_PRIV(params->vertex_buf);
+@@ -595,14 +598,18 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+                 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+ 
+             if (params->index_data) {
+-                ibuf_tmp = [ctx->dev newBufferWithBytes:params->index_data
+-                                                 length:pl_index_buf_size(params)
+-                                                options:MTLResourceStorageModeShared];
+-                [enc drawIndexedPrimitives:p->prim
+-                                indexCount:params->vertex_count
+-                                 indexType:index_type
+-                               indexBuffer:ibuf_tmp
+-                         indexBufferOffset:0];
++                const size_t isize = pl_index_buf_size(params);
++                if (mtl_staging_alloc(ctx, isize, 256, &ibuf_staging)) {
++                    memcpy(ibuf_staging.ptr, params->index_data, isize);
++                    [enc drawIndexedPrimitives:p->prim
++                                    indexCount:params->vertex_count
++                                     indexType:index_type
++                                   indexBuffer:ibuf_staging.buf
++                             indexBufferOffset:ibuf_staging.offset];
++                } else {
++                    PL_ERR(gpu, "Failed allocating transient index buffer of size %zu!",
++                           isize);
++                }
+             } else if (params->index_buf) {
+                 struct pl_buf_mtl *bufp = PL_PRIV(params->index_buf);
+                 [enc drawIndexedPrimitives:p->prim
+@@ -646,15 +653,9 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+         #undef MTL_SYNC_MANAGED
+ #endif
+ 
+-        // Release the one-shot upload buffers once the GPU is done with them
+-        if (vbuf_tmp || ibuf_tmp) {
+-            [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+-                [vbuf_tmp release];
+-                [ibuf_tmp release];
+-            }];
+-        }
+-
+         struct mtl_pending use = timed ? mtl_commit(ctx, cmdbuf) : mtl_cmd_pending(ctx);
++        mtl_staging_commit(&vbuf_staging, &use);
++        mtl_staging_commit(&ibuf_staging, &use);
+         mtl_timer_record(params->timer, &use);
+ 
+         // Track the last GPU use of everything this pass touches, so CPU
+diff --git a/src/metal/gpu_tex.m b/src/metal/gpu_tex.m
+index 7afac6a..ff37290 100644
+--- a/src/metal/gpu_tex.m
++++ b/src/metal/gpu_tex.m
+@@ -360,7 +360,52 @@ static bool mtl_tex_upload_half(pl_gpu gpu,
+     const size_t width = region.size.width * tex->params.format->num_components;
+     const size_t row_size = width * sizeof(_Float16);
+     const size_t image_size = row_size * region.size.height;
+-    _Float16 *half = pl_alloc(NULL, image_size * region.size.depth);
++    const size_t total = image_size * region.size.depth;
++    if (!total)
++        return true;
++
++    // Convert directly into the staging ring when the texture is busy/private
++    // or timed, avoiding both a heap copy and a CPU-GPU pipeline stall.
++    if (p->tex.storageMode == MTLStorageModePrivate ||
++        mtl_pending_busy(ctx, &p->pending) || params->timer != NULL)
++    {
++        struct mtl_staging_alloc staging;
++        if (mtl_staging_alloc(ctx, total, 256, &staging)) {
++            _Float16 *dst = (_Float16 *) staging.ptr;
++            for (size_t z = 0; z < region.size.depth; z++) {
++                for (size_t y = 0; y < region.size.height; y++) {
++                    const float *line = (const float *) (src + z * params->depth_pitch +
++                                                         y * params->row_pitch);
++                    for (size_t x = 0; x < width; x++)
++                        *dst++ = line[x];
++                }
++            }
++
++            struct mtl_pending use = mtl_blit_submit(ctx, params->timer != NULL,
++                ^(id<MTLBlitCommandEncoder> enc) {
++                [enc copyFromBuffer:staging.buf
++                       sourceOffset:staging.offset
++                  sourceBytesPerRow:tex->params.h ? row_size : 0
++                sourceBytesPerImage:tex->params.d ? image_size : 0
++                         sourceSize:region.size
++                          toTexture:p->tex
++                   destinationSlice:0
++                   destinationLevel:0
++                  destinationOrigin:region.origin];
++#if TARGET_OS_OSX
++                if (p->tex.storageMode == MTLStorageModeManaged)
++                    [enc synchronizeResource:p->tex];
++#endif
++            });
++            mtl_staging_commit(&staging, &use);
++            mtl_mark_pending(&p->pending, &use);
++            mtl_timer_record(params->timer, &use);
++            mtl_pending_release(&use);
++            return true;
++        }
++    }
++
++    _Float16 *half = pl_alloc(NULL, total);
+     _Float16 *dst = half;
+ 
+     for (size_t z = 0; z < region.size.depth; z++) {
+@@ -445,6 +490,60 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
+         return true;
+     }
+ 
++    // Stage direct host uploads when the texture is busy/private or timed so
++    // per-frame subtitle/OSD/software-plane uploads never stall the CPU on the
++    // previous frame's GPU work.
++    if (p->tex.storageMode == MTLStorageModePrivate ||
++        mtl_pending_busy(ctx, &p->pending) || params->timer != NULL)
++    {
++        const size_t tight_row = region.size.width * fmt->texel_size;
++        const size_t tight_img = tight_row * region.size.height;
++        const size_t total = tight_img * region.size.depth;
++        if (!total)
++            return true;
++
++        struct mtl_staging_alloc staging;
++        if (mtl_staging_alloc(ctx, total, PL_MAX(fmt->texel_size, (size_t) 256), &staging)) {
++            const uint8_t *src = params->ptr;
++            if ((!tex->params.h || params->row_pitch == tight_row) &&
++                (!tex->params.d || params->depth_pitch == tight_img))
++            {
++                memcpy(staging.ptr, src, total);
++            } else {
++                uint8_t *dst = (uint8_t *) staging.ptr;
++                for (size_t z = 0; z < region.size.depth; z++) {
++                    for (size_t y = 0; y < region.size.height; y++) {
++                        memcpy(dst, src + z * params->depth_pitch + y * params->row_pitch,
++                               tight_row);
++                        dst += tight_row;
++                    }
++                }
++            }
++
++            struct mtl_pending use = mtl_blit_submit(ctx, params->timer != NULL,
++                ^(id<MTLBlitCommandEncoder> enc) {
++                [enc copyFromBuffer:staging.buf
++                       sourceOffset:staging.offset
++                  sourceBytesPerRow:tex->params.h ? tight_row : 0
++                sourceBytesPerImage:tex->params.d ? tight_img : 0
++                         sourceSize:region.size
++                          toTexture:p->tex
++                   destinationSlice:0
++                   destinationLevel:0
++                  destinationOrigin:region.origin];
++#if TARGET_OS_OSX
++                if (p->tex.storageMode == MTLStorageModeManaged)
++                    [enc synchronizeResource:p->tex];
++#endif
++            });
++            mtl_staging_commit(&staging, &use);
++            mtl_mark_pending(&p->pending, &use);
++            mtl_timer_record(params->timer, &use);
++            mtl_pending_release(&use);
++            return true;
++        }
++    }
++
+     mtl_pending_wait(ctx, &p->pending);
+     [p->tex replaceRegion:region
+               mipmapLevel:0
