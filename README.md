@@ -156,10 +156,16 @@ build only:
   staging ring and coalesced `MTLBlitCommandEncoder`, eliminating per-frame
   CPU-GPU stalls on busy buffer/texture uploads and per-draw transient
   vertex/index buffer allocations.
+- `libplacebo-14-metal-stage-clear-compute-private.patch`: per-stage
+  descriptor/push-constant binding via SPIRV-Cross reflection, deferred clears
+  fused into raster `loadAction`, coalesced `MTLComputeCommandEncoder`,
+  `MTLStorageModePrivate` for non-readable textures (LUTs, dither, subtitle
+  atlases, software planes), and reusable swapchain FBO wrapper.
 
-The patches `ffmpeg-01`, `mpv-vt-metal-device`, `libplacebo-11` and
-`libplacebo-13` are there for throughput on every Apple target. Decoded pixel
-formats, bit depth, color/HDR handling, scalers and mpv defaults are unchanged.
+The patches `ffmpeg-01`, `mpv-vt-metal-device`, `libplacebo-11`,
+`libplacebo-13` and `libplacebo-14` are there for throughput on every Apple
+target. Decoded pixel formats, bit depth, color/HDR handling, scalers and mpv
+defaults are unchanged.
 
 Apple builds have two renderers that draw into a `CAMetalLayer` passed as
 `--wid`:
