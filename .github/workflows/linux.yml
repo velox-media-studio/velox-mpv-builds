@@ -90,6 +90,7 @@ jobs:
       - name: Package
         run: scripts/package-linux.sh "${{ matrix.arch }}" --out dist
       - name: Unpack the package for the tests
+        id: unpack
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/libmpv"
@@ -98,29 +99,37 @@ jobs:
         run: |
           tests/smoke/run.sh --include "$RUNNER_TEMP/libmpv/include" \
             --lib-file "$RUNNER_TEMP/libmpv/lib/libmpv.so.2"
-      # The frame tests take their expected times from ffprobe, which has to read
-      # a file the way the library does: the system's FFmpeg is older and places
-      # the start of some files one audio priming later.
-      - name: Build ffprobe from the locked FFmpeg
+      # The frame tests make their samples with ffmpeg and take the expected times
+      # from ffprobe. Both are built from the locked FFmpeg: the system's is much
+      # older and starts some files one audio priming later. The tools are only
+      # run here, so they may use the GPL encoder libraries.
+      - name: Build the sample tools from the locked FFmpeg
         run: |
           set -euo pipefail
           src="$PWD/build/src/ffmpeg"
-          out="$PWD/build/linux/${{ matrix.arch }}/ffprobe"
-          if [ ! -x "$out/ffprobe" ]; then
+          out="$PWD/build/linux/${{ matrix.arch }}/tools-${{ hashFiles('sources.lock', '.github/workflows/linux.yml') }}"
+          if [ ! -x "$out/ffmpeg" ] || [ ! -x "$out/ffprobe" ]; then
+            sudo apt-get install -y libx264-dev libx265-dev libsvtav1enc-dev \
+              libvpx-dev libopus-dev zlib1g-dev
             mkdir -p "$out"
             cd "$out"
-            "$src/configure" --disable-autodetect --disable-asm --disable-doc \
-              --disable-ffmpeg --disable-ffplay
-            make -j"$(nproc)" ffprobe
+            "$src/configure" --disable-autodetect --enable-pthreads --enable-zlib \
+              --enable-gpl --enable-libx264 --enable-libx265 --enable-libsvtav1 \
+              --enable-libvpx --enable-libopus --disable-doc --disable-ffplay
+            make -j"$(nproc)" ffmpeg ffprobe
+          else
+            sudo apt-get install -y libx264-dev libx265-dev libsvtav1enc-dev \
+              libvpx-dev libopus-dev
           fi
-          "$out/ffprobe" -version | head -n 1
-          echo "FFPROBE_DIR=$out" >> "$GITHUB_ENV"
+          "$out/ffmpeg" -version | head -n 1
+          echo "SAMPLE_TOOLS=$out" >> "$GITHUB_ENV"
       - name: Frame tests
         run: |
-          PATH="$FFPROBE_DIR:$PATH"
+          PATH="$SAMPLE_TOOLS:$PATH"
           tests/frames/run.sh --include "$RUNNER_TEMP/libmpv/include" \
             --lib-file "$RUNNER_TEMP/libmpv/lib/libmpv.so.2"
       - name: Video output tests
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
         run: tests/linux/run.sh "$RUNNER_TEMP/libmpv" "$RUNNER_TEMP/video"
       - name: Upload screenshots
         if: always()
