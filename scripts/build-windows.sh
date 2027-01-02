@@ -226,7 +226,9 @@ check_dynamic_dependencies() {
 }
 
 check_build_paths() {
-  check_no_build_paths "$1" "$LLVM_MINGW_ROOT"
+  # llvm-mingw's libc++abi names its own sources in assertion messages.
+  VELOX_UPSTREAM_PATH_PREFIX="/home/runner/work/llvm-mingw/llvm-mingw/" \
+    check_no_build_paths "$1" "$LLVM_MINGW_ROOT"
 }
 
 check_ffmpeg_components() {
