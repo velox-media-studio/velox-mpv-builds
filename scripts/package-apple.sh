@@ -60,7 +60,18 @@ INPUT_DIR="$(cd "$INPUT_DIR" && pwd)"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-require_cmd awk codesign cp find lipo mkdir mktemp python3 rm shasum unzip xcrun
+HOST_OS="$(uname -s)"
+if [ "$HOST_OS" = "Darwin" ]; then
+  require_cmd awk codesign cp find lipo mkdir mktemp python3 rm shasum unzip xcrun
+  DWARFDUMP_CMD=(xcrun dwarfdump)
+  XCODEBUILD_CMD=(xcrun xcodebuild)
+else
+  require_cmd awk codesign cp find mkdir mktemp python3 rm unzip xcodebuild
+  DWARFDUMP_BIN="$(command -v llvm-dwarfdump || command -v llvm-dwarfdump-21 || command -v llvm-dwarfdump-20 || command -v llvm-dwarfdump-19 || command -v llvm-dwarfdump-18 || command -v dwarfdump || true)"
+  [ -n "$DWARFDUMP_BIN" ] || die "llvm-dwarfdump not found"
+  DWARFDUMP_CMD=("$DWARFDUMP_BIN")
+  XCODEBUILD_CMD=(xcodebuild)
+fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/velox-package-apple.XXXXXX")"
 cleanup() {
@@ -107,14 +118,14 @@ log_info "framework signatures and symlinks OK before packaging"
 log_info "creating Libmpv.xcframework"
 mkdir -p "${WORK_DIR}/Libmpv.xcframework"
 rmdir "${WORK_DIR}/Libmpv.xcframework"
-xcrun xcodebuild -create-xcframework \
+"${XCODEBUILD_CMD[@]}" -create-xcframework \
   -framework "${INPUT_DIR}/macos-arm64/Libmpv.framework" \
   -framework "${INPUT_DIR}/ios-arm64/Libmpv.framework" \
   -framework "${INPUT_DIR}/ios-arm64-simulator/Libmpv.framework" \
   -output "${WORK_DIR}/Libmpv.xcframework" >/dev/null
 
 log_info "creating MoltenVK.xcframework"
-xcrun xcodebuild -create-xcframework \
+"${XCODEBUILD_CMD[@]}" -create-xcframework \
   -framework "${INPUT_DIR}/macos-arm64/MoltenVK.framework" \
   -framework "${INPUT_DIR}/ios-arm64/MoltenVK.framework" \
   -framework "${INPUT_DIR}/ios-arm64-simulator/MoltenVK.framework" \
@@ -208,8 +219,8 @@ for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do
   else
     lib="${INPUT_DIR}/${slice}/Libmpv.framework/Libmpv"
   fi
-  lib_uuid="$(xcrun dwarfdump --uuid "$lib" | awk '{print $2}' | sort -u | tr '\n' ' ')"
-  dsym_uuid="$(xcrun dwarfdump --uuid "${INPUT_DIR}/${slice}/dSYMs/Libmpv.framework.dSYM" | awk '{print $2}' | sort -u | tr '\n' ' ')"
+  lib_uuid="$("${DWARFDUMP_CMD[@]}" --uuid "$lib" | awk '{print $2}' | sort -u | tr '\n' ' ')"
+  dsym_uuid="$("${DWARFDUMP_CMD[@]}" --uuid "${INPUT_DIR}/${slice}/dSYMs/Libmpv.framework.dSYM" | awk '{print $2}' | sort -u | tr '\n' ' ')"
   if [ -z "$lib_uuid" ] || [ "$lib_uuid" != "$dsym_uuid" ]; then
     die "${slice}: dSYM UUID '${dsym_uuid}' does not match binary UUID '${lib_uuid}'"
   fi
@@ -292,7 +303,10 @@ log_info "framework signatures and symlinks OK in the packaged zips"
 
 (
   cd "$OUT_DIR"
-  shasum -a 256 Libmpv.xcframework.zip MoltenVK.xcframework.zip dSYMs.zip > SHA256SUMS
+  : > SHA256SUMS
+  for f in Libmpv.xcframework.zip MoltenVK.xcframework.zip dSYMs.zip; do
+    printf '%s  %s\n' "$(sha256_file "$f")" "$f" >> SHA256SUMS
+  done
 )
 log_info "wrote ${OUT_DIR}/Libmpv.xcframework.zip"
 log_info "wrote ${OUT_DIR}/MoltenVK.xcframework.zip"

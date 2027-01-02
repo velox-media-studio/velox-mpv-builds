@@ -57,6 +57,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+HOST_OS="$(uname -s)"
+
 case "$SLICE" in
   macos-arm64)
     SLICE_OS="macos"
@@ -65,8 +67,14 @@ case "$SLICE" in
     SLICE_TARGET_TRIPLE=""
     SLICE_MOLTENVK_REL="dynamic/MoltenVK.xcframework/macos-arm64_x86_64/MoltenVK.framework"
     SLICE_MPV_SECTIONS=(common apple apple-macos)
-    SLICE_FFMPEG_ARGS=(--target-os=darwin --arch=arm64)
+    if [ "$HOST_OS" = "Darwin" ]; then
+      SLICE_FFMPEG_ARGS=(--target-os=darwin --arch=arm64)
+    else
+      SLICE_TARGET_TRIPLE="arm64-apple-macos${MACOS_MIN_VERSION}"
+      SLICE_FFMPEG_ARGS=(--enable-cross-compile --target-os=darwin --arch=arm64)
+    fi
     SLICE_PLATFORM_ID=1
+    SLICE_PLATFORM_NAME="macos"
     SLICE_PLATFORM_LABEL="macOS"
     SLICE_MOLTENVK_VERSIONED=1
     ;;
@@ -79,6 +87,7 @@ case "$SLICE" in
     SLICE_MPV_SECTIONS=(common apple apple-ios)
     SLICE_FFMPEG_ARGS=(--enable-cross-compile --target-os=darwin --arch=arm64)
     SLICE_PLATFORM_ID=2
+    SLICE_PLATFORM_NAME="ios"
     SLICE_PLATFORM_LABEL="iOS"
     SLICE_MOLTENVK_VERSIONED=0
     ;;
@@ -91,6 +100,7 @@ case "$SLICE" in
     SLICE_MPV_SECTIONS=(common apple apple-ios)
     SLICE_FFMPEG_ARGS=(--enable-cross-compile --target-os=darwin --arch=arm64)
     SLICE_PLATFORM_ID=7
+    SLICE_PLATFORM_NAME="iossimulator"
     SLICE_PLATFORM_LABEL="iOS Simulator"
     SLICE_MOLTENVK_VERSIONED=0
     ;;
@@ -103,14 +113,30 @@ case "$SLICE" in
     ;;
 esac
 
-log_info "building slice ${SLICE} (${SLICE_PLATFORM_LABEL}, minimum ${SLICE_DEPLOYMENT})"
+log_info "building slice ${SLICE} (${SLICE_PLATFORM_LABEL}, minimum ${SLICE_DEPLOYMENT}, host ${HOST_OS}/$(uname -m))"
 
-require_cmd awk cp df find grep head lipo ln mkdir nm otool sed sort strings tail wc xcrun codesign install_name_tool
+_find_tool() {
+  local cand
+  for cand in "$@"; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      command -v "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$HOST_OS" = "Darwin" ]; then
+  require_cmd awk cp df find grep head lipo ln mkdir nm otool sed sort strings tail wc xcrun codesign install_name_tool
+else
+  require_cmd awk cp df find grep head ln mkdir sed sort strings tail wc codesign
+fi
 require_cmd meson cmake make patch pkg-config python3
 
-if [ "$(uname -m)" != "arm64" ]; then
-  die "slice ${SLICE} requires an arm64 build host"
-fi
+case "$(uname -m)" in
+  arm64|aarch64) ;;
+  *) die "slice ${SLICE} requires an arm64/aarch64 build host" ;;
+esac
 
 require_free_space "$BUILD_DIR"
 
@@ -125,13 +151,55 @@ for name in dav1d freetype fribidi harfbuzz libunibreak libass xxhash glslang sp
   [ -d "${SRC_DIR}/${name}" ] || die "source tree missing: ${SRC_DIR}/${name} (run scripts/fetch-sources.sh --platform apple first)"
 done
 
-SDKROOT="$(xcrun --sdk "${SLICE_SDK_NAME}" --show-sdk-path)"
-REAL_CC="$(xcrun --find clang)"
-REAL_CXX="$(xcrun --find clang++)"
-AR="$(xcrun --find ar)"
-RANLIB="$(xcrun --find ranlib)"
-NM="$(xcrun --find nm)"
-STRIP="$(xcrun --find strip)"
+IS_CROSS=0
+if [ "$SLICE_OS" = "ios" ] || [ "$HOST_OS" != "Darwin" ]; then
+  IS_CROSS=1
+fi
+
+if [ "$HOST_OS" = "Darwin" ]; then
+  SDKROOT="$(xcrun --sdk "${SLICE_SDK_NAME}" --show-sdk-path)"
+  REAL_CC="$(xcrun --find clang)"
+  REAL_CXX="$(xcrun --find clang++)"
+  AR="$(xcrun --find ar)"
+  RANLIB="$(xcrun --find ranlib)"
+  NM="$(xcrun --find nm)"
+  STRIP="$(xcrun --find strip)"
+  LIPO="$(command -v lipo)"
+  OTOOL="$(command -v otool)"
+  INSTALL_NAME_TOOL="$(command -v install_name_tool)"
+  DSYMUTIL="$(xcrun --find dsymutil)"
+  DWARFDUMP="$(xcrun --find dwarfdump)"
+  OBJDUMP=""
+else
+  case "$SLICE" in
+    macos-arm64)
+      SDKROOT="${MACOSX_SDKROOT:-${SDKROOT:-}}"
+      REAL_CC="$(_find_tool macos-arm64-clang)" || die "macos-arm64-clang not found in PATH (setup ShintoKosei/apple-cross-action first)"
+      REAL_CXX="$(_find_tool macos-arm64-clang++)" || die "macos-arm64-clang++ not found in PATH"
+      ;;
+    ios-arm64)
+      SDKROOT="${IPHONEOS_SDKROOT:-}"
+      REAL_CC="$(_find_tool ios-arm64-clang)" || die "ios-arm64-clang not found in PATH (enable-ios: true required)"
+      REAL_CXX="$(_find_tool ios-arm64-clang++)" || die "ios-arm64-clang++ not found in PATH"
+      ;;
+    ios-arm64-simulator)
+      SDKROOT="${IPHONESIMULATOR_SDKROOT:-}"
+      REAL_CC="$(_find_tool ios-sim-arm64-clang)" || die "ios-sim-arm64-clang not found in PATH (enable-ios: true required)"
+      REAL_CXX="$(_find_tool ios-sim-arm64-clang++)" || die "ios-sim-arm64-clang++ not found in PATH"
+      ;;
+  esac
+  [ -n "$SDKROOT" ] && [ -d "$SDKROOT" ] || die "SDKROOT not found for ${SLICE}: '${SDKROOT}'"
+  AR="$(_find_tool llvm-ar llvm-ar-21 llvm-ar-20 llvm-ar-19 llvm-ar-18)" || die "llvm-ar not found"
+  RANLIB="$(_find_tool llvm-ranlib llvm-ranlib-21 llvm-ranlib-20 llvm-ranlib-19 llvm-ranlib-18)" || die "llvm-ranlib not found"
+  NM="$(_find_tool llvm-nm llvm-nm-21 llvm-nm-20 llvm-nm-19 llvm-nm-18)" || die "llvm-nm not found"
+  STRIP="$(_find_tool llvm-strip llvm-strip-21 llvm-strip-20 llvm-strip-19 llvm-strip-18)" || die "llvm-strip not found"
+  LIPO="$(_find_tool lipo llvm-lipo llvm-lipo-21 llvm-lipo-20 llvm-lipo-19 llvm-lipo-18)" || die "lipo / llvm-lipo not found"
+  OTOOL="$(_find_tool otool llvm-otool llvm-otool-21 llvm-otool-20 llvm-otool-19 llvm-otool-18)" || die "otool / llvm-otool not found"
+  INSTALL_NAME_TOOL="$(_find_tool install_name_tool llvm-install-name-tool llvm-install-name-tool-21 llvm-install-name-tool-20 llvm-install-name-tool-19 llvm-install-name-tool-18)" || die "install_name_tool / llvm-install-name-tool not found"
+  DSYMUTIL="$(_find_tool dsymutil dsymutil-21 dsymutil-20 dsymutil-19 dsymutil-18)" || die "dsymutil not found"
+  DWARFDUMP="$(_find_tool llvm-dwarfdump llvm-dwarfdump-21 llvm-dwarfdump-20 llvm-dwarfdump-19 llvm-dwarfdump-18 dwarfdump)" || die "llvm-dwarfdump not found"
+  OBJDUMP="$(_find_tool llvm-objdump llvm-objdump-21 llvm-objdump-20 llvm-objdump-19 llvm-objdump-18)" || die "llvm-objdump not found"
+fi
 CC="$REAL_CC"
 CXX="$REAL_CXX"
 
@@ -166,7 +234,7 @@ os.chmod(out, 0o755)
 PY
 }
 
-if [ "$SLICE_OS" = "ios" ]; then
+if [ "$IS_CROSS" -eq 1 ]; then
   TOOLCHAIN_DIR="${SLICE_BUILD_DIR}/toolchain-target"
   CC="${TOOLCHAIN_DIR}/cc"
   CXX="${TOOLCHAIN_DIR}/cxx"
@@ -182,7 +250,7 @@ DEP_PLATFORM="apple"
 DEP_FONT_BACKEND="coretext"
 DEP_MESON_CROSS=""
 DEP_HOST=""
-if [ "$SLICE_OS" = "ios" ]; then
+if [ "$IS_CROSS" -eq 1 ]; then
   DEP_HOST="aarch64-apple-darwin"
 fi
 if [ "$SLICE_OS" = "macos" ]; then
@@ -193,6 +261,16 @@ if [ "$SLICE_OS" = "macos" ]; then
     "-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_MIN_VERSION}"
     "-DCMAKE_OSX_SYSROOT=${SDKROOT}"
   )
+  if [ "$HOST_OS" != "Darwin" ]; then
+    DEP_CMAKE_ARGS+=(
+      "-DCMAKE_SYSTEM_NAME=Darwin"
+      "-DCMAKE_C_COMPILER=${CC}"
+      "-DCMAKE_CXX_COMPILER=${CXX}"
+      "-DCMAKE_AR=${AR}"
+      "-DCMAKE_RANLIB=${RANLIB}"
+      "-DCMAKE_STRIP=${STRIP}"
+    )
+  fi
 else
   # Disable the mpv subprocess backend (fork/exec) on iOS. The macro is only
   # consumed by mpv's cc.has_function('fork') probe and subprocess-posix.c is
@@ -206,10 +284,13 @@ else
     "-DCMAKE_OSX_SYSROOT=${SDKROOT}"
     "-DCMAKE_C_COMPILER=${CC}"
     "-DCMAKE_CXX_COMPILER=${CXX}"
+    "-DCMAKE_AR=${AR}"
+    "-DCMAKE_RANLIB=${RANLIB}"
+    "-DCMAKE_STRIP=${STRIP}"
   )
 fi
 DEP_FFMPEG_ARGS=("${SLICE_FFMPEG_ARGS[@]}")
-if [ "$SLICE_OS" = "ios" ]; then
+if [ "$IS_CROSS" -eq 1 ]; then
   DEP_FFMPEG_ARGS+=(
     "--cc=${CC}"
     "--cxx=${CXX}"
@@ -279,10 +360,14 @@ _write_meson_arg_list() {
   done
 }
 
-_generate_ios_meson_cross_file() {
+_generate_meson_cross_file() {
   local cross="${SLICE_BUILD_DIR}/meson-cross.ini"
   local -a args
-  args=(-mcpu=apple-a11 -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
+  if [ "$SLICE_OS" = "macos" ]; then
+    args=(-arch arm64 -mcpu=apple-m1 "-mmacosx-version-min=${MACOS_MIN_VERSION}" -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
+  else
+    args=(-mcpu=apple-a11 -O3 -g -flto=thin -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include")
+  fi
   local flag
   for flag in $(_dep_prefix_map_flags); do
     [ -n "$flag" ] || continue
@@ -323,10 +408,10 @@ EOF
   log_info "generated Meson cross file: ${DEP_MESON_CROSS}"
 }
 
-if [ "$SLICE_OS" = "ios" ]; then
-  _generate_ios_meson_cross_file
+if [ "$IS_CROSS" -eq 1 ]; then
+  _generate_meson_cross_file
   export MACOS_SDK="$SDKROOT"
-  export MACOS_SDK_VERSION="$IOS_MIN_VERSION"
+  export MACOS_SDK_VERSION="$SLICE_DEPLOYMENT"
 fi
 
 setup_moltenvk() {
@@ -368,9 +453,9 @@ setup_moltenvk() {
   fi
   [ -f "$mvk_bin" ] || die "MoltenVK binary missing in ${mvk_dest}"
   local mvk_archs
-  mvk_archs="$(lipo -archs "$mvk_bin")"
+  mvk_archs="$("$LIPO" -archs "$mvk_bin")"
   if [ "$mvk_archs" != "arm64" ]; then
-    lipo -thin arm64 "$mvk_bin" -output "${mvk_bin}.arm64"
+    "$LIPO" -thin arm64 "$mvk_bin" -output "${mvk_bin}.arm64"
     mv "${mvk_bin}.arm64" "$mvk_bin"
     chmod 755 "$mvk_bin"
   fi
@@ -390,16 +475,37 @@ PC
   pkg-config --modversion vulkan >/dev/null || die "generated vulkan.pc is not usable"
 }
 
+_list_macho_exports_trie() {
+  local lib="$1"
+  if [ "$HOST_OS" = "Darwin" ]; then
+    xcrun dyld_info -arch arm64 -exports "$lib" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print $2 }'
+  else
+    "$OBJDUMP" --macho --arch=arm64 --exports-trie "$lib" | awk '
+      /\[.*0x[0-9a-fA-F]+.*\]/ { print $NF; next }
+      $1 ~ /^0x[0-9a-fA-F]+$/ { print $2; next }
+    '
+  fi
+}
+
+_list_macho_imports() {
+  local lib="$1"
+  if [ "$HOST_OS" = "Darwin" ]; then
+    xcrun dyld_info -imports "$lib" | awk '{ print $NF }'
+  else
+    "$NM" -u "$lib" | awk '{ print $NF }'
+  fi
+}
+
 # List what an arm64 Mach-O exports, from both the symbol table and the dyld
 # export trie, in a stable order.
 list_exports() {
   local lib="$1"
   local table trie
-  table="$(xcrun nm -arch arm64 -gUj "$lib")" || return 1
-  trie="$(xcrun dyld_info -arch arm64 -exports "$lib")" || return 1
+  table="$("$NM" -arch arm64 -gUj "$lib")" || return 1
+  trie="$(_list_macho_exports_trie "$lib")" || return 1
   [ -n "$table" ] || return 1
   printf '%s\n' "$table" | LC_ALL=C sort
-  printf '%s\n' "$trie" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print "trie " $2 }' | LC_ALL=C sort
+  printf '%s\n' "$trie" | awk 'NF { print "trie " $1 }' | LC_ALL=C sort
 }
 
 # Remove debug and local symbols. External symbols stay.
@@ -519,11 +625,11 @@ PLIST
     ln -s Versions/Current/Resources "${fw}/Resources"
   fi
 
-  install_name_tool -id "$install_id" "$fw_bin"
+  "$INSTALL_NAME_TOOL" -id "$install_id" "$fw_bin"
 
   mkdir -p "${DIST_DIR}/dSYMs"
   rm -rf "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM"
-  xcrun dsymutil "$fw_bin" -o "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM"
+  "$DSYMUTIL" "$fw_bin" -o "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM"
   [ -d "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM" ] || die "dsymutil did not produce Libmpv dSYM"
   python3 - "${DIST_DIR}/dSYMs/Libmpv.framework.dSYM" <<'PYDSYM'
 import glob
@@ -573,7 +679,7 @@ check_exports() {
   local bad="" missing=""
   local count=0
   local sym exported name
-  exported="$(xcrun dyld_info -exports "$lib" | awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print $2 }')"
+  exported="$(_list_macho_exports_trie "$lib")"
   while IFS= read -r sym; do
     [ -n "$sym" ] || continue
     count=$((count + 1))
@@ -612,7 +718,7 @@ check_exports() {
 check_undefined_symbols() {
   local lib="$1"
   local symbols flat
-  symbols="$(nm -m "$lib")" || return 1
+  symbols="$("$NM" -m "$lib")" || return 1
   flat="$(awk '/\(dynamically looked up\)/ { print $(NF-3) }' <<< "$symbols")"
   if [ -n "$flat" ]; then
     log_error "symbols in ${lib} that no linked library provides:"
@@ -648,7 +754,7 @@ check_dependencies() {
         ;;
       *) bad="${bad}${dep}"$'\n' ;;
     esac
-  done < <(otool -L "$lib" | awk 'NR > 1 { print $1 }')
+  done < <("$OTOOL" -L "$lib" | awk 'NR > 1 { print $1 }')
   if [ -n "$bad" ]; then
     log_error "unexpected dynamic dependencies in ${lib}:"
     printf '%s' "$bad" >&2
@@ -673,7 +779,7 @@ check_ios_disabled_features() {
         count=$((count + 1))
         ;;
     esac
-  done < <(xcrun dyld_info -imports "$lib" | awk '{ print $NF }')
+  done < <(_list_macho_imports "$lib")
   if [ -n "$bad" ]; then
     log_error "iOS-disabled APIs are referenced by ${lib}:"
     printf '%s' "$bad" >&2
@@ -687,13 +793,13 @@ check_ios_disabled_features() {
 check_weak_hvf() {
   local lib="$1"
   local commands symbols strong
-  commands="$(otool -L "$lib")" || return 1
+  commands="$("$OTOOL" -L "$lib")" || return 1
   # No pipe into grep -q: with pipefail its early exit can fail the writer.
   if ! grep -q '/usr/lib/libhvf\.dylib .*, weak)' <<<"$commands"; then
     log_error "${lib} does not link libhvf weakly"
     return 1
   fi
-  symbols="$(xcrun nm -m -u "$lib")" || return 1
+  symbols="$("$NM" -m -u "$lib")" || return 1
   strong="$(printf '%s\n' "$symbols" | grep 'from libhvf' | grep -cv 'weak external' || true)"
   if [ "$strong" -ne 0 ]; then
     log_error "${lib} has ${strong} strong references to libhvf"
@@ -702,17 +808,23 @@ check_weak_hvf() {
   log_info "check libhvf: OK (weak library and weak symbols)"
 }
 
+_platform_matches() {
+  local got
+  got="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  [ "$got" = "$SLICE_PLATFORM_ID" ] || [ "$got" = "$SLICE_PLATFORM_NAME" ]
+}
+
 check_arch_and_minos() {
   local lib="$1"
   local archs minos platform mvk_lib mvk_archs mvk_minos mvk_platform
-  archs="$(lipo -archs "$lib")"
+  archs="$("$LIPO" -archs "$lib")"
   if [ "$archs" != "arm64" ]; then
     log_error "Libmpv architecture is '${archs}', expected arm64"
     return 1
   fi
-  platform="$(otool -l "$lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*platform /{print $2; exit}')"
-  minos="$(otool -l "$lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*minos /{print $2; exit}')"
-  if [ "$platform" != "$SLICE_PLATFORM_ID" ]; then
+  platform="$("$OTOOL" -l "$lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*platform /{print $2; exit}')"
+  minos="$("$OTOOL" -l "$lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*minos /{print $2; exit}')"
+  if ! _platform_matches "$platform"; then
     log_error "Libmpv platform is '${platform}', expected ${SLICE_PLATFORM_ID} (${SLICE_PLATFORM_LABEL})"
     return 1
   fi
@@ -726,17 +838,17 @@ check_arch_and_minos() {
     mvk_lib="${DIST_DIR}/MoltenVK.framework/MoltenVK"
   fi
   [ -f "$mvk_lib" ] || { log_error "MoltenVK binary missing: ${mvk_lib}"; return 1; }
-  mvk_archs="$(lipo -archs "$mvk_lib")"
+  mvk_archs="$("$LIPO" -archs "$mvk_lib")"
   if [ "$mvk_archs" != "arm64" ]; then
     log_error "MoltenVK architecture '${mvk_archs}' is not arm64"
     return 1
   fi
-  mvk_platform="$(otool -l "$mvk_lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*platform /{print $2; exit}')"
-  if [ "$mvk_platform" != "$SLICE_PLATFORM_ID" ]; then
+  mvk_platform="$("$OTOOL" -l "$mvk_lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*platform /{print $2; exit}')"
+  if ! _platform_matches "$mvk_platform"; then
     log_error "MoltenVK platform is '${mvk_platform}', expected ${SLICE_PLATFORM_ID} (${SLICE_PLATFORM_LABEL})"
     return 1
   fi
-  mvk_minos="$(otool -l "$mvk_lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*minos /{print $2; exit}')"
+  mvk_minos="$("$OTOOL" -l "$mvk_lib" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /^[[:space:]]*minos /{print $2; exit}')"
   if [ -n "$mvk_minos" ] && ! _version_ge "$SLICE_DEPLOYMENT" "$mvk_minos"; then
     log_error "MoltenVK minimum ${SLICE_PLATFORM_LABEL} version ${mvk_minos} is newer than target ${SLICE_DEPLOYMENT}"
     return 1
@@ -773,7 +885,7 @@ check_stripped() {
   local lib="$2"
   local expected="$3"
   local table locals actual
-  table="$(xcrun nm -m "$lib")" || { log_error "cannot read symbols of ${name}"; return 1; }
+  table="$("$NM" -m "$lib")" || { log_error "cannot read symbols of ${name}"; return 1; }
   locals="$(printf '%s\n' "$table" | grep -c 'non-external' || true)"
   if [ "$locals" -ne 0 ]; then
     log_error "${name} still has ${locals} local symbols"
@@ -806,8 +918,8 @@ check_moltenvk_stripped() {
     lib="${DIST_DIR}/MoltenVK.framework/Versions/A/MoltenVK"
   fi
   expected="$(list_exports "$official")" || { log_error "cannot list exports of ${official}"; return 1; }
-  official_uuid="$(xcrun dwarfdump --arch arm64 --uuid "$official" | awk '{ print $2 }')"
-  uuid="$(xcrun dwarfdump --arch arm64 --uuid "$lib" | awk '{ print $2 }')"
+  official_uuid="$("$DWARFDUMP" --arch arm64 --uuid "$official" | awk '{ print $2 }')"
+  uuid="$("$DWARFDUMP" --arch arm64 --uuid "$lib" | awk '{ print $2 }')"
   if [ -z "$uuid" ] || [ "$uuid" != "$official_uuid" ]; then
     log_error "MoltenVK UUID '${uuid}' does not match the official binary '${official_uuid}'"
     return 1
