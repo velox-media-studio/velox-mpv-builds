@@ -37,5 +37,8 @@ hwaccel h264_vulkan hevc_vulkan vp9_vulkan av1_vulkan
 
 [windows]
 # The native av1 decoder carries the hardware paths; libdav1d stays the software one.
+# FFmpeg compiles a codec's Direct3D code only with the d3d11va hwaccel, and the
+# player uses the d3d11va2 one: both are needed.
+hwaccel h264_d3d11va hevc_d3d11va vp9_d3d11va av1_d3d11va mpeg2_d3d11va vc1_d3d11va wmv3_d3d11va
 hwaccel h264_d3d11va2 hevc_d3d11va2 vp9_d3d11va2 av1_d3d11va2 mpeg2_d3d11va2 vc1_d3d11va2 wmv3_d3d11va2
 hwaccel h264_nvdec hevc_nvdec vp8_nvdec vp9_nvdec av1_nvdec mpeg2_nvdec mpeg4_nvdec vc1_nvdec
