@@ -59,3 +59,22 @@ pipewire=enabled
 pulse=enabled
 alsa=enabled
 iconv=enabled
+
+[windows]
+# Direct3D 11 only. mpv's D3D11 output needs shaderc and SPIRV-Cross.
+vulkan=disabled
+gl=disabled
+d3d11=enabled
+direct3d=disabled
+shaderc=enabled
+spirv-cross=enabled
+wasapi=enabled
+d3d-hwaccel=enabled
+d3d9-hwaccel=disabled
+cuda-hwaccel=enabled
+cuda-interop=disabled
+win32-threads=enabled
+iconv=enabled
+# With it on, meson does not find mingw-w64's import libraries. The DLL is still
+# linked with -static.
+prefer_static=false

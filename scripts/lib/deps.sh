@@ -6,7 +6,7 @@
 #   DEP_PREFIX          installation prefix
 #   DEP_BUILD_ROOT      build/log/stamp root
 #   DEP_PLATFORM        one of VELOX_PLATFORMS (selects FFmpeg sections)
-#   DEP_FONT_BACKEND    coretext or fontconfig
+#   DEP_FONT_BACKEND    coretext, fontconfig or directwrite
 #   DEP_MESON_CROSS     meson cross file, empty for native builds
 #   DEP_CMAKE_ARGS      array of extra CMake arguments
 #   DEP_FFMPEG_ARGS     array of extra FFmpeg configure arguments
@@ -21,6 +21,11 @@
 #   DEP_PLACEBO_OPENGL      enabled or disabled (default: disabled)
 #   DEP_PLACEBO_METAL       enabled or disabled (default: disabled); needs the
 #                           libplacebo Metal patch and build_spirv_cross
+#   DEP_PLACEBO_VULKAN      enabled or disabled (default: enabled)
+#   DEP_PLACEBO_D3D11       enabled or disabled (default: disabled); needs
+#                           shaderc and SPIRV-Cross with HLSL
+#   DEP_PLACEBO_SPIRV       glslang (default) or shaderc
+#   DEP_SPIRV_CROSS_HLSL    ON or OFF (default: OFF)
 #   DEP_LIBASS_ASM          enabled or disabled (default: enabled)
 #   DEP_MPV_LINK_ARGS       array of extra link arguments for libmpv
 #   DEP_MPV_EXTRA_KEY       extra string included in the mpv build cache key
@@ -523,8 +528,11 @@ build_libass() {
     fontconfig)
       opts+=(-Dcoretext=disabled -Dfontconfig=enabled)
       ;;
+    directwrite)
+      opts+=(-Dcoretext=disabled -Dfontconfig=disabled -Ddirectwrite=enabled)
+      ;;
     *)
-      die "DEP_FONT_BACKEND must be coretext or fontconfig (got '${DEP_FONT_BACKEND:-}')"
+      die "DEP_FONT_BACKEND must be coretext, fontconfig or directwrite (got '${DEP_FONT_BACKEND:-}')"
       ;;
   esac
   local extra
@@ -618,7 +626,7 @@ build_spirv_cross() {
         -DSPIRV_CROSS_CLI=OFF
         -DSPIRV_CROSS_ENABLE_TESTS=OFF
         -DSPIRV_CROSS_ENABLE_C_API=ON
-        -DSPIRV_CROSS_ENABLE_HLSL=OFF
+        "-DSPIRV_CROSS_ENABLE_HLSL=${DEP_SPIRV_CROSS_HLSL:-OFF}"
         -DSPIRV_CROSS_ENABLE_CPP=OFF
         -DSPIRV_CROSS_ENABLE_REFLECT=OFF
         -DSPIRV_CROSS_ENABLE_UTIL=OFF)
@@ -678,6 +686,14 @@ PC
   log_info "${name}: installed in $((SECONDS - start))s"
 }
 
+# Header-only: FFmpeg and mpv load the NVIDIA driver libraries at run time.
+install_nv_codec_headers() {
+  local log
+  log="$(_dep_log_path nv-codec-headers)"
+  : > "$log"
+  _dep_run "$log" "${SRC_DIR}/nv-codec-headers" make "PREFIX=${DEP_PREFIX}" install || return 1
+}
+
 build_libplacebo() {
   local start=$SECONDS
   local name="libplacebo"
@@ -688,9 +704,15 @@ build_libplacebo() {
   _dep_require_toolchain
   _dep_export_env
   local opengl="${DEP_PLACEBO_OPENGL:-disabled}"
+  local vulkan="${DEP_PLACEBO_VULKAN:-enabled}"
+  local d3d11="${DEP_PLACEBO_D3D11:-disabled}"
+  local glslang="enabled" shaderc="disabled"
+  if [ "${DEP_PLACEBO_SPIRV:-glslang}" = "shaderc" ]; then
+    glslang="disabled" shaderc="enabled"
+  fi
   local -a opts
-  opts=(-Dvulkan=enabled -Dglslang=enabled -Dshaderc=disabled
-        -Dlcms=disabled -Dd3d11=disabled -Ddovi=enabled -Dlibdovi=disabled
+  opts=("-Dvulkan=${vulkan}" "-Dglslang=${glslang}" "-Dshaderc=${shaderc}"
+        -Dlcms=disabled "-Dd3d11=${d3d11}" -Ddovi=enabled -Dlibdovi=disabled
         -Dunwind=disabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
         "-Dopengl=${opengl}" -Dxxhash=enabled
         "-Dvulkan-sdk=${DEP_PREFIX}")

@@ -14,12 +14,16 @@ _meson_arg_list() {
 
 # usage: write_meson_cross_file FILE SYSTEM CPU_FAMILY CPU LINK_ARGS C_ARG...
 # LINK_ARGS is the inside of the meson link argument list, such as "'-flto'".
-# CC, CXX, AR, STRIP, RANLIB and NM name the target tools.
+# CC, CXX, AR, STRIP, RANLIB and NM name the target tools; WINDRES too when set.
 write_meson_cross_file() {
   local file="$1" system="$2" cpu_family="$3" cpu="$4" link_args="$5"
   shift 5
   local arg_list
   arg_list="$(_meson_arg_list "$@")"
+  local windres_line=""
+  if [ -n "${WINDRES:-}" ]; then
+    windres_line=$'\n'"windres = '${WINDRES}'"
+  fi
   cat > "$file" <<INI
 [binaries]
 c = '${CC}'
@@ -28,7 +32,7 @@ ar = '${AR}'
 strip = '${STRIP}'
 ranlib = '${RANLIB}'
 nm = '${NM}'
-pkgconfig = 'pkg-config'
+pkgconfig = 'pkg-config'${windres_line}
 
 [properties]
 needs_exe_wrapper = true

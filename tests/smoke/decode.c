@@ -67,6 +67,17 @@ static const char *map_get_string(mpv_node *map, const char *key)
     return node->u.string;
 }
 
+/* mpv reports Windows paths with backslashes. */
+static const char *base_name(const char *path)
+{
+    const char *base = path;
+    for (; *path; path++) {
+        if (*path == '/' || *path == '\\')
+            base = path + 1;
+    }
+    return base;
+}
+
 static bool has_sub_track(mpv_handle *ctx, const char *filename, int64_t *track_id)
 {
     mpv_node node = {0};
@@ -82,11 +93,7 @@ static bool has_sub_track(mpv_handle *ctx, const char *filename, int64_t *track_
             const char *ext = map_get_string(entry, "external-filename");
             if (!type || strcmp(type, "sub") != 0 || !ext)
                 continue;
-            const char *base = strrchr(ext, '/');
-            base = base ? base + 1 : ext;
-            const char *want = strrchr(filename, '/');
-            want = want ? want + 1 : filename;
-            if (strcmp(base, want) == 0) {
+            if (strcmp(base_name(ext), base_name(filename)) == 0) {
                 mpv_node *id = map_get(entry, "id");
                 if (track_id && id && id->format == MPV_FORMAT_INT64)
                     *track_id = id->u.int64;

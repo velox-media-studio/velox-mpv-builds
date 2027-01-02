@@ -101,6 +101,11 @@ static double footprint_mb(void) {
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
         return -1;
     return (double)info.phys_footprint / 1048576.0;
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        return -1;
+    return (double)counters.WorkingSetSize / 1048576.0;
 #else
     /* Resident pages, the second number of /proc/self/statm. */
     long size = 0, resident = 0;

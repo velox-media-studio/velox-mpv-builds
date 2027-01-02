@@ -4,12 +4,18 @@
 
 # Fail if a library holds a path of the machine that built it. The arguments
 # after the library are further paths to reject, such as a toolchain root.
+# Strings that start with VELOX_UPSTREAM_PATH_PREFIX, when set, are paths
+# compiled into a prebuilt toolchain library and are not looked at.
 check_no_build_paths() {
   local lib="$1"
   shift
   local strings_file="${DEP_BUILD_ROOT}/libmpv.strings"
   local forbidden failures=0
   strings -a "$lib" > "$strings_file"
+  if [ -n "${VELOX_UPSTREAM_PATH_PREFIX:-}" ]; then
+    awk -v prefix="$VELOX_UPSTREAM_PATH_PREFIX" 'index($0, prefix) != 1' "$strings_file" > "${strings_file}.kept"
+    mv "${strings_file}.kept" "$strings_file"
+  fi
   for forbidden in \
     "$REPO_ROOT" "$BUILD_DIR" "$SRC_DIR" "$DEP_BUILD_ROOT" "$DEP_PREFIX" \
     "$HOME" "$@" "/home/runner" "/Users/" "/root/" "/workspace/"; do

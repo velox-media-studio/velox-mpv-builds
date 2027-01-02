@@ -1,0 +1,183 @@
+name: windows
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'config/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'sources.lock'
+      - 'versions.env'
+      - '.github/workflows/windows.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      concurrency-suffix:
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.concurrency-suffix }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Both architectures are cross-compiled on x86_64 Linux with llvm-mingw.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compute cache key
+        id: cache-key
+        run: |
+          set -euo pipefail
+          deps_hash="$({
+            sha256sum sources.lock versions.env \
+              scripts/lib/deps.sh scripts/lib/deps-windows.sh scripts/build-windows.sh \
+              config/ffmpeg-components.txt config/ffmpeg-flags.txt
+          } | sha256sum | awk '{ print $1 }')"
+          mpv_hash="$({
+            sha256sum config/patches/* config/mpv-options.txt scripts/lib/frames.sh src/frames/*
+          } | sha256sum | awk '{ print $1 }')"
+          echo "deps_hash=${deps_hash}" >> "$GITHUB_OUTPUT"
+          echo "mpv_hash=${mpv_hash}" >> "$GITHUB_OUTPUT"
+      - name: Cache sources, toolchain and dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/src
+            build/toolchain
+            build/windows
+          key: windows-deps-${{ matrix.arch }}-${{ steps.cache-key.outputs.deps_hash }}-${{ steps.cache-key.outputs.mpv_hash }}
+          restore-keys: |
+            windows-deps-${{ matrix.arch }}-${{ steps.cache-key.outputs.deps_hash }}-
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build nasm pkg-config cmake patch zip \
+            libx264-dev libx265-dev libsvtav1enc-dev libvpx-dev libopus-dev \
+            libmp3lame-dev zlib1g-dev
+          if ! python3 -m pip install --user --upgrade "meson>=1.11.0"; then
+            python3 -m pip install --user --break-system-packages --upgrade "meson>=1.11.0"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/meson" --version
+      - name: Fetch sources
+        run: scripts/fetch-sources.sh --platform windows
+      - name: Build and check libmpv
+        run: scripts/build-windows.sh "${{ matrix.arch }}"
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-build-logs-${{ matrix.arch }}
+          path: |
+            build/windows/${{ matrix.arch }}/deps/logs
+            build/windows/${{ matrix.arch }}/deps/mpv/meson-logs
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 3
+      - name: Package
+        run: scripts/package-windows.sh "${{ matrix.arch }}" --out dist
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libmpv-windows-${{ matrix.arch }}
+          path: |
+            dist/libmpv-windows-${{ matrix.arch }}.zip
+            dist/libmpv-windows-${{ matrix.arch }}-symbols.zip
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Make the test kit
+        run: |
+          tests/windows/make-kit.sh "${{ matrix.arch }}" kit
+          tar -cf windows-test-kit.tar kit
+      - name: Upload the test kit
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-test-kit-${{ matrix.arch }}
+          path: windows-test-kit.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  test:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-2025
+            vcvars: x64
+          - arch: arm64
+            runner: windows-11-arm
+            vcvars: arm64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Download the package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: libmpv-windows-${{ matrix.arch }}
+          path: dist
+      - name: Download the test kit
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-test-kit-${{ matrix.arch }}
+          path: kit-download
+      - name: Set up MSVC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $after = cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" ${{ matrix.vcvars }} > nul && set"
+          foreach ($line in $after) {
+            $name, $value = $line -split '=', 2
+            if ($name -and $before[$name] -cne $value) {
+              "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+      - name: Unpack
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p libmpv
+          python -m zipfile -e "dist/libmpv-windows-${{ matrix.arch }}.zip" libmpv
+          tar -xf kit-download/windows-test-kit.tar
+      - name: Decode, subtitle, HTTP, video output and frame tests
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+        run: tests/windows/run.sh libmpv kit "$RUNNER_TEMP/out"
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-video-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/*.ppm
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14

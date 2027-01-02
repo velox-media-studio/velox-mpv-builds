@@ -306,7 +306,12 @@ int main(int argc, char **argv)
     set_option_ok(ctx, "config", "no");
     set_option_ok(ctx, "terminal", "no");
     set_option_ok(ctx, "image-display-duration", "inf");
+#ifdef _WIN32
+    /* libass asks DirectWrite; there is no fontconfig. */
+    set_option_ok(ctx, "sub-font-provider", "auto");
+#else
     set_option_ok(ctx, "sub-font-provider", "fontconfig");
+#endif
     if (mpv_initialize(ctx) < 0)
         fail("mpv_initialize failed");
     if (mpv_request_log_messages(ctx, "v") < 0)
