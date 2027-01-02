@@ -80,6 +80,17 @@ jobs:
         run: scripts/fetch-sources.sh --platform windows
       - name: Build and check libmpv
         run: scripts/build-windows.sh "${{ matrix.arch }}"
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-build-logs-${{ matrix.arch }}
+          path: |
+            build/windows/${{ matrix.arch }}/deps/logs
+            build/windows/${{ matrix.arch }}/deps/mpv/meson-logs
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 3
       - name: Package
         run: scripts/package-windows.sh "${{ matrix.arch }}" --out dist
       - name: Upload package

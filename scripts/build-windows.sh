@@ -141,7 +141,16 @@ DEP_MPV_LINK_ARGS=(
   -lz
   -lc++
   "-Wl,--end-group"
+  # meson links its checks with these arguments too, so every system library the
+  # static ones need has to be here. An unused one adds no import.
   -lbcrypt
+  -ladvapi32
+  -lgdi32
+  -luser32
+  -lshell32
+  -lshlwapi
+  -loleaut32
+  -ldxguid
   -lole32
   -luuid
   -lversion
