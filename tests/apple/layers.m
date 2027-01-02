@@ -274,17 +274,20 @@ int main(int argc, char **argv)
             }
         }
 
-        // One instance going HDR -> SDR -> HDR -> SDR, then leaving Metal.
+        // One instance going PQ -> SDR -> HLG -> PQ -> SDR -> PQ, then leaving Metal.
         if (!only) {
             CAMetalLayer *layer = new_layer();
             mpv_handle *ctx = start("metal", "source", layer);
-            static const int sequence[] = {2, 0, 3, 0, 2};
-            for (int i = 0; i < 5; i++) {
+            static const int sequence[] = {2, 0, 3, 2, 0, 2};
+            for (int i = 0; i < 6; i++) {
                 load(ctx, argv[1 + sequence[i]]);
                 struct state s = read_state(ctx, layer);
                 print_state([NSString stringWithFormat:@"switch %d: %s", i, names[sequence[i]]], s);
                 bool hdr = sequence[i] >= 2;
                 check(s.edr == hdr && s.shown_edr == hdr, @"EDR flag did not follow the source");
+                bool pq = [s.space containsString:@"PQ"], hlg = [s.space containsString:@"HLG"];
+                check(pq == (sequence[i] == 2) && hlg == (sequence[i] == 3),
+                      @"colorspace did not follow the source");
                 check(hdr || [s.metadata isEqual:@"nil"], @"EDR metadata left after HDR");
             }
             if (mpv_set_property_string(ctx, "gpu-context", "moltenvk") < 0)

@@ -25,7 +25,7 @@ index 6d1dcb9..7ce3bc4 100644
  
  static SpvExecutionModel stage_to_spv(enum glsl_shader_stage stage)
  {
-@@ -46,6 +57,38 @@ struct mtl_shader {
+@@ -46,6 +57,42 @@ struct mtl_shader {
      MTLSize group_size;
  };
  
@@ -37,6 +37,10 @@ index 6d1dcb9..7ce3bc4 100644
 +    struct pl_gpu_mtl *p = PL_PRIV(gpu);
 +    uint64_t hash = CACHE_KEY_MTL_MSL;
 +
++    // The cached value is MSL source, which Metal compiles anew in every
++    // process, so the OS version does not matter. The inputs of the
++    // translation are hashed below, the translating code itself is not: change
++    // CACHE_KEY_MTL_MSL when a change to it alters the output.
 +    pl_hash_merge(&hash, (uint64_t) stage);
 +    pl_hash_merge(&hash, pl_str0_hash(glsl));
 +    pl_hash_merge(&hash, p->spirv->signature);
@@ -64,7 +68,7 @@ index 6d1dcb9..7ce3bc4 100644
  // GLSL -> SPIR-V -> MSL, with all pass descriptors remapped 1:1 onto the
  // matching Metal argument-table indices
  static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
-@@ -54,6 +97,32 @@ static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
+@@ -54,6 +101,33 @@ static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
                                 struct mtl_shader *out)
  {
      struct pl_gpu_mtl *p = PL_PRIV(gpu);
@@ -86,7 +90,8 @@ index 6d1dcb9..7ce3bc4 100644
 +                    data = pl_str_drop(data, hdr.msl_len);
 +                    out->entrypoint = pl_strdup0(alloc, pl_str_take(data, hdr.entry_len));
 +                    out->group_size = MTLSizeMake(hdr.group_x, hdr.group_y, hdr.group_z);
-+                    pl_cache_obj_free(&obj);
++                    // The lookup took the entry out of the cache
++                    pl_cache_set(cache, &obj);
 +                    return true;
 +                }
 +            }
@@ -97,7 +102,7 @@ index 6d1dcb9..7ce3bc4 100644
      spvc_context sc = NULL;
      void *tmp = pl_tmp(NULL);
  
-@@ -128,6 +197,27 @@ static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
+@@ -128,6 +202,27 @@ static bool mtl_compile_shader(pl_gpu gpu, void *alloc,
                  SpvExecutionModeLocalSize, 2));
      }
  

@@ -392,7 +392,9 @@ library, and `tests/frames/fuzz.sh` damages files under the sanitizers.
 
 Run these before opening a pull request. CI runs them too. CI does not build
 the Apple libraries, so after a change that affects them also run
-`scripts/release-apple.sh --build-only` on a Mac.
+`scripts/release-apple.sh --build-only` on a Mac. It also runs
+`tests/apple/run-internals.sh`, which links the static libraries of the macOS
+build to test the asynchronous VideoToolbox decoding and the Metal shader cache.
 
 ```sh
 shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh

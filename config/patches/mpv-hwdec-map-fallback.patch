@@ -1,0 +1,106 @@
+What: Switch to the next --hwdec method when vo_gpu_next cannot map the frames of the current one three times in a row. The player goes back to the current position, instead of playing sound over a black picture.
+Base: mpv 0.42.0 (b0841e8c4d156b8403dc1876c4cbd9011eb583f3).
+License: LGPL-2.1-or-later (same as mpv)
+Upstream: none, written for this repository
+
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -36,6 +36,7 @@
+ #include "demux/demux.h"
+ #include "demux/packet_pool.h"
+ #include "filters/f_decoder_wrapper.h"
++#include "filters/f_output_chain.h"
+ #include "filters/filter_internal.h"
+ #include "input/input.h"
+ #include "misc/dispatch.h"
+@@ -881,6 +882,20 @@
+     if (mouse_cursor_visible != mpctx->mouse_cursor_visible)
+         vo_control(vo, VOCTRL_SET_CURSOR_VISIBILITY, &mouse_cursor_visible);
+     mpctx->mouse_cursor_visible = mouse_cursor_visible;
++}
++
++// Decode the current position again with the next method of --hwdec.
++static void fall_back_from_hwdec(struct MPContext *mpctx)
++{
++    struct vo_chain *vo_c = mpctx->vo_chain;
++    if (!vo_c || !vo_c->track || !vo_c->track->dec ||
++        mp_decoder_wrapper_control(vo_c->track->dec,
++            VDCTRL_FORCE_HWDEC_FALLBACK, NULL) != CONTROL_OK)
++        return;
++
++    mp_output_chain_reset_harder(vo_c->filter);
++    if (mpctx->video_pts != MP_NOPTS_VALUE)
++        queue_seek(mpctx, MPSEEK_ABSOLUTE, mpctx->video_pts, MPSEEK_EXACT, 0);
+ }
+ 
+ static void handle_vo_events(struct MPContext *mpctx)
+@@ -897,6 +912,8 @@
+         mp_notify(mpctx, MP_EVENT_FOCUS, NULL);
+     if (events & VO_EVENT_AMBIENT_LIGHTING_CHANGED)
+         mp_notify(mpctx, MP_EVENT_AMBIENT_LIGHTING_CHANGED, NULL);
++    if (events & VO_EVENT_HWDEC_MAP_FAILED)
++        fall_back_from_hwdec(mpctx);
+ }
+ 
+ static void handle_sstep(struct MPContext *mpctx)
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -48,10 +48,13 @@
+     // For VOCTRL_GET_HIDPI_SCALE changes.
+     VO_EVENT_DPI                        = 1 << 6,
+     VO_EVENT_FOCUS                      = 1 << 7,
++    // Frames of the hardware decoder cannot be turned into textures.
++    VO_EVENT_HWDEC_MAP_FAILED           = 1 << 8,
+ 
+     // Set of events the player core may be interested in.
+     VO_EVENTS_USER = VO_EVENT_RESIZE | VO_EVENT_WIN_STATE | VO_EVENT_DPI |
+-                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED,
++                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED |
++                     VO_EVENT_HWDEC_MAP_FAILED,
+ };
+ 
+ enum mp_voctrl {
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -114,6 +114,8 @@
+     struct mp_image *owner;   // queue entry image that owns the mapping
+     bool acquired;            // between acquire and release of a render pass
+     pl_tex tex[4];            // plane textures of the current mapping
++    int map_failures;         // in a row
++    bool map_reported;        // VO_EVENT_HWDEC_MAP_FAILED was sent
+ };
+ 
+ struct priv {
+@@ -729,6 +731,8 @@
+         return false;
+     }
+     s->timer = timer_pool_create(p->ra_ctx->ra);
++    s->map_failures = 0;
++    s->map_reported = false;
+ 
+     return true;
+ }
+@@ -834,6 +838,7 @@
+         int ret = ra_hwdec_mapper_map(s->mapper, mpi);
+         timer_pool_stop(s->timer);
+         stats_time_end(p->stats, "hwdec-map");
++        s->map_failures = ret < 0 ? s->map_failures + 1 : 0;
+         if (ret < 0) {
+             MP_ERR(p, "Mapping hardware decoded surface failed.\n");
+             return false;
+@@ -872,8 +877,14 @@
+     struct mp_image *mpi = frame->user_data;
+     struct frame_priv *fp = mpi->priv;
+     struct priv *p = fp->vo->priv;
+-    return slot_reconfig(p, &p->hwdec, fp->hwdec, &mpi->params) &&
++    bool ok = slot_reconfig(p, &p->hwdec, fp->hwdec, &mpi->params) &&
+            slot_acquire(p, &p->hwdec, mpi, mpi, frame);
++    // Only the player can switch to another decoding method.
++    if (p->hwdec.map_failures >= 3 && !p->hwdec.map_reported) {
++        p->hwdec.map_reported = true;
++        vo_event(fp->vo, VO_EVENT_HWDEC_MAP_FAILED);
++    }
++    return ok;
+ }
+ 
+ static void hwdec_release(pl_gpu gpu, struct pl_frame *frame)

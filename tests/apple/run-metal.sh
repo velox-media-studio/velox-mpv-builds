@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of gpu-context=metal next to moltenvk on a macOS framework directory:
 # layer settings, pixel comparison, presentation, leaks, fallback and
-# switching. Needs ffmpeg with libx264, libx265 and hevc_videotoolbox.
+# switching, and the change of --hwdec when frames cannot be mapped. Needs ffmpeg with libx264, libx265 and hevc_videotoolbox.
 # usage: run-metal.sh --framework-dir DIR [--out DIR]
 # Compatible with macOS bash 3.2.
 
@@ -43,9 +43,16 @@ build() {
     -framework IOSurface -framework CoreGraphics -lz \
     -Wl,-rpath,"$FRAMEWORK_DIR" -o "${TMP_ROOT}/${name}"
 }
-for name in layers compare present switch layer_state; do
+for name in layers compare present switch layer_state map_fallback; do
   build "$name"
 done
+
+"$(xcrun --find clang)" -Wall -Wextra -Werror -dynamiclib -DINTERPOSER -isysroot "$SDKROOT" \
+  "${REPO_ROOT}/tests/apple/map_fallback.m" -framework CoreVideo -framework Metal \
+  -o "${TMP_ROOT}/fail_maps.dylib"
+ffmpeg -hide_banner -loglevel error -nostdin -y \
+  -f lavfi -i testsrc2=size=1280x720:rate=30 -t 8 -pix_fmt yuv420p \
+  -c:v libx264 -preset veryfast -g 30 "${TMP_ROOT}/long.mp4"
 
 # MoltenVK prints its whole feature list on every start.
 export MVK_CONFIG_LOG_LEVEL=1
@@ -110,6 +117,11 @@ MTL_DEBUG_LAYER=1 COMPARE_A=metal COMPARE_B=metal "${TMP_ROOT}/compare" subtitle
 
 echo "== fallback and switching"
 "${TMP_ROOT}/switch" "${A}/h264-1080.mp4" || failed="${failed} switch"
+
+echo "== frames that cannot be mapped"
+DYLD_INSERT_LIBRARIES="${TMP_ROOT}/fail_maps.dylib" \
+  "${TMP_ROOT}/map_fallback" "${TMP_ROOT}/long.mp4" 2>"${OUT_DIR}/map-fallback.log" ||
+  failed="${failed} map-fallback"
 
 echo "== hidden layer, resize, display reports (moltenvk)"
 for mode in runloop norunloop; do

@@ -238,7 +238,7 @@ DEP_PLACEBO_METAL="enabled"
 . "${REPO_ROOT}/scripts/lib/frames.sh"
 
 apply_mpv_patches mpv-moltenvk-context.patch mpv-vulkan-dynamic-1.1.patch mpv-ass-full-picture-when-cropped.patch mpv-no-subprocess.patch mpv-utils-mac-without-cocoa.patch \
-  mpv-metal-context.patch mpv-vt-metal-device.patch mpv-no-fstatfs-on-ios.patch
+  mpv-metal-context.patch mpv-vt-metal-device.patch mpv-no-fstatfs-on-ios.patch mpv-hwdec-map-fallback.patch
 DEP_MPV_EXTRA_KEY="${DEP_MPV_EXTRA_KEY} frames: $(frames_sources_key)"
 apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
