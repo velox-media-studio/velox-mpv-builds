@@ -410,6 +410,19 @@
     </nav>
 
     <main>
+      <section id="outcome" style="border:1px solid var(--accent-border);background:var(--accent-soft);border-radius:var(--radius);padding:16px 20px;margin-bottom:24px">
+        <h2 style="margin-top:0">Outcome (2027-01-02)</h2>
+        <p>The text below is the record as written at decision time. This is what happened afterwards.</p>
+        <ul>
+          <li><strong>Shipped:</strong> the Metal backend is in the Apple library as patches in <code>config/patches/</code> (<code>libplacebo-02</code> onwards, <code>mpv-metal-context</code>), from <code>v0.42.0-velox.5</code>.</li>
+          <li><strong>Choosing it:</strong> <code>gpu-context=metal</code> with <code>gpu-api=auto</code> or <code>metal</code>. <code>gpu-context=metal,moltenvk</code> falls back to MoltenVK if Metal cannot start.</li>
+          <li><strong>Since then:</strong> more Metal patches were added (now up to <code>libplacebo-12</code>), so the patch sizes and counts below are out of date. GitHub Actions now also uses x86_64 Linux and Windows runners; it still does not compile Apple code.</li>
+          <li><strong>Library default:</strong> still <code>moltenvk</code>.</li>
+          <li><strong>velox.7:</strong> on GPUs that cannot filter 32-bit float textures, lookup tables are now half floats, which fixes the wrong HDR colours of velox.5 and velox.6.</li>
+          <li><strong>Not verified:</strong> that fix has not run on a real older GPU; it was tested with <code>PL_MTL_BASELINE_GPU=1</code> on a newer one.</li>
+        </ul>
+      </section>
+
       <div class="hero" id="summary">
         <div class="meta-row">
           <span class="badge badge-green">Status: Decided</span>
@@ -439,7 +452,7 @@
           </div>
           <div class="kpi">
             <div class="kpi-label">#20 Patch Footprint <span class="badge badge-green">Measured</span></div>
-            <div class="kpi-value">4,139 lines</div>
+            <div class="kpi-value">4,139 lines</div><div><em>At decision time; see Outcome above.</em></div>
             <div class="kpi-sub">Plain patches in <code>config/patches/</code></div>
           </div>
         </div>
@@ -554,7 +567,7 @@
               <tr>
                 <td><strong><code>libplacebo</code> Metal (<code>#20</code>)</strong></td>
                 <td><span class="badge badge-green">Ship Opt-in</span></td>
-                <td>Already implemented as plain patches in <code>config/patches/</code> (3,314-line backend + 408-line fixes + 417-line mpv context). Keeps full <code>libplacebo</code> parity. Drawbacks: third-party branch (5 bugs already patched), rebase cost on <code>libplacebo</code> bumps, not yet run on a real iPhone.</td>
+                <td>Already implemented as plain patches in <code>config/patches/</code> (3,314-line backend + 408-line fixes + 417-line mpv context). Keeps full <code>libplacebo</code> parity. Drawbacks: third-party branch (5 bugs already patched; the patch set has grown since, see Outcome above), rebase cost on <code>libplacebo</code> bumps, not yet run on a real iPhone.</td>
               </tr>
               <tr>
                 <td><strong>Custom <code>vo_metal</code></strong></td>
@@ -686,7 +699,7 @@
         <h2>7. Apple Code Verification &amp; Merge Gate</h2>
         <div class="callout callout-amber">
           <div class="callout-title">Required Before Merging Any PR Touching Apple Code</div>
-          GitHub Actions runs on Linux ARM and does not compile Apple code. Going forward, any PR that modifies Apple code must be built and verified on a Mac with <code>scripts/release-apple.sh --build-only</code> and the Apple test suite before merging, with the results noted in the PR description.
+          GitHub Actions runs on Linux ARM and does not compile Apple code <em>(runners have changed, see Outcome above)</em>. Going forward, any PR that modifies Apple code must be built and verified on a Mac with <code>scripts/release-apple.sh --build-only</code> and the Apple test suite before merging, with the results noted in the PR description.
         </div>
       </section>
 
