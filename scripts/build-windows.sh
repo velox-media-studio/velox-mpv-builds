@@ -94,22 +94,7 @@ DEP_LIBASS_ASM="enabled"
 
 _dep_require_toolchain
 _dep_export_env
-# Meson looks for a static library only in the directories the compiler prints,
-# and clang leaves out the one with mingw-w64's import libraries.
-MESON_CC="${ARCH_BUILD_DIR}/meson-cc"
-cat > "$MESON_CC" <<WRAPPER
-#!/bin/sh
-for arg in "\$@"; do
-  case "\$arg" in
-    --print-search-dirs|-print-search-dirs)
-      "${CC}" "\$@" | sed "s|^libraries: =.*|&:${LLVM_MINGW_ROOT}/${TRIPLE}/lib|"
-      exit ;;
-  esac
-done
-exec "${CC}" "\$@"
-WRAPPER
-chmod 755 "$MESON_CC"
-CC="$MESON_CC" write_meson_cross_file "$DEP_MESON_CROSS" windows "$CPU_FAMILY" "$TARGET_CPU" \
+write_meson_cross_file "$DEP_MESON_CROSS" windows "$CPU_FAMILY" "$TARGET_CPU" \
   "'-flto=thin', '-static', '-L${DEP_PREFIX}/lib'" \
   -O3 -flto=thin -gcodeview -ffunction-sections -fdata-sections "-I${DEP_PREFIX}/include" \
   "-ffile-prefix-map=${SRC_DIR}=." "-ffile-prefix-map=${DEP_BUILD_ROOT}=." \

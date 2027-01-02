@@ -75,3 +75,6 @@ cuda-hwaccel=enabled
 cuda-interop=disabled
 win32-threads=enabled
 iconv=enabled
+# With it on, meson does not find mingw-w64's import libraries. The DLL is still
+# linked with -static.
+prefer_static=false
