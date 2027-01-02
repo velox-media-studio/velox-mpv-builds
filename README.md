@@ -14,8 +14,8 @@ is in its own repository.
 ```mermaid
 flowchart TD
   src["sources.lock + config/patches"] --> build["scripts/build-*.sh<br/>(apple, android, linux, windows)"]
-  build --> test["build checks and tests"]
-  test --> pack["scripts/package-*.sh"]
+  build --> check["checks on the built library"]
+  check --> pack["scripts/package-*.sh and runtime tests"]
   pack --> rel["GitHub Release"]
   rel --> lock["mpv.lock in the app repository"]
 ```
