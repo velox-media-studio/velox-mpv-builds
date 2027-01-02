@@ -59,6 +59,28 @@ echo "== pixel comparison"
 "${REPO_ROOT}/tests/apple/run_compare.sh" "${TMP_ROOT}/compare" "$A" "${OUT_DIR}/compare" ||
   failed="${failed} compare"
 
+echo "== pixel comparison without 32-bit float filtering"
+# The lookup tables for tone mapping, gamut mapping and scaling then have to be
+# half floats. PL_MTL_BASELINE_GPU forces that on GPUs that can filter floats.
+# HDR to SDR has a limit of its own: MoltenVK filters 32-bit floats here, and
+# half floats leave a few dark channels of saturated pixels up to 5/255 apart.
+baseline() {
+  local name="$1" limit="$2" file="$3"
+  shift 3
+  PL_MTL_BASELINE_GPU=1 COMPARE_MAX="$limit" "${TMP_ROOT}/compare" "baseline-${name}" "${OUT_DIR}" \
+    "${A}/${file}" 1920 1080 start=1 "$@" 2>"${OUT_DIR}/baseline-${name}.log" || {
+    cat "${OUT_DIR}/baseline-${name}.log" >&2
+    failed="${failed} baseline-${name}"
+  }
+}
+baseline hdr10-to-sdr 8 hdr10.mp4 target-colorspace-hint=no
+baseline hlg-to-sdr   8 hlg.mp4   target-colorspace-hint=no
+baseline hdr10-to-pq  1 hdr10.mp4 target-prim=bt.2020 target-trc=pq
+baseline hlg-to-pq    1 hlg.mp4   target-prim=bt.2020 target-trc=pq
+baseline bt2020-bt709 1 sdr2020.mp4 target-prim=bt.709 target-trc=bt.1886
+baseline ewa-scaler   1 h264-1080.mp4 scale=ewa_lanczossharp cscale=ewa_lanczossharp
+baseline gpu-hdr10    8 hdr10.mp4 vo=gpu scale=ewa_lanczossharp target-prim=bt.709 target-trc=bt.1886
+
 echo "== presentation, resize, 40 opens"
 for context in moltenvk metal; do
   "${TMP_ROOT}/present" check "$context" videotoolbox "${A}/h264-1080.mp4" ||
@@ -77,6 +99,9 @@ echo "== Metal API validation"
 MTL_DEBUG_LAYER=1 "${TMP_ROOT}/present" check metal videotoolbox "${A}/hdr10.mp4" \
   > "${OUT_DIR}/validation.txt" 2>&1 || failed="${failed} validation"
 grep -E 'validation|^present:|^FAIL' "${OUT_DIR}/validation.txt" || true
+MTL_DEBUG_LAYER=1 PL_MTL_BASELINE_GPU=1 "${TMP_ROOT}/present" check metal videotoolbox "${A}/hdr10.mp4" \
+  > "${OUT_DIR}/validation-baseline.txt" 2>&1 || failed="${failed} validation-baseline"
+grep -E 'validation|^present:|^FAIL' "${OUT_DIR}/validation-baseline.txt" || true
 # Subtitles drawn into a screenshot reuse the shaders of the window: a pipeline
 # built for the wrong pixel format only shows up here.
 MTL_DEBUG_LAYER=1 COMPARE_A=metal COMPARE_B=metal "${TMP_ROOT}/compare" subtitles \
