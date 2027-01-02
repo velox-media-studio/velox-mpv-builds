@@ -1,0 +1,188 @@
+name: apple-cross
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'config/**'
+      - 'src/**'
+      - 'tests/apple/check-privacy.sh'
+      - 'sources.lock'
+      - 'versions.env'
+      - '.github/workflows/apple-cross.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - 'config/**'
+      - 'src/**'
+      - 'tests/apple/check-privacy.sh'
+      - 'sources.lock'
+      - 'versions.env'
+      - '.github/workflows/apple-cross.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [macos-arm64, ios-arm64, ios-arm64-simulator]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Load target versions
+        id: versions
+        run: |
+          set -euo pipefail
+          # shellcheck source=versions.env
+          . ./versions.env
+          echo "macos_min=${MACOS_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ios_min=${IOS_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Apple cross SDK
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.apple-sdk-cache
+          key: apple-cross-sdk-arm64-v3-${{ steps.versions.outputs.macos_min }}-${{ steps.versions.outputs.ios_min }}
+          restore-keys: |
+            apple-cross-sdk-arm64-v3-
+
+      - name: Setup Apple cross-compilation toolchain
+        uses: ShintoKosei/apple-cross-action/actions/setup@v3
+        with:
+          accept-apple-sdk-license: 'true'
+          enable-ios: 'true'
+          deployment-target: ${{ steps.versions.outputs.macos_min }}
+          ios-deployment-target: ${{ steps.versions.outputs.ios_min }}
+          sdk-cache-dir: ${{ github.workspace }}/.apple-sdk-cache
+          work-dir: ${{ github.workspace }}/.apple-cross-work
+          install-codesign-shim: 'true'
+
+      - name: Compute dependency cache key
+        id: cache-key
+        run: |
+          set -euo pipefail
+          deps_hash="$({
+            sha256sum sources.lock versions.env \
+              scripts/lib/deps.sh scripts/build-apple.sh \
+              config/ffmpeg-components.txt config/ffmpeg-flags.txt
+          } | sha256sum | awk '{ print $1 }')"
+          mpv_hash="$({
+            sha256sum config/patches/* config/mpv-options.txt config/libmpv.exports \
+              scripts/lib/frames.sh src/frames/*
+          } | sha256sum | awk '{ print $1 }')"
+          echo "deps_hash=${deps_hash}" >> "$GITHUB_OUTPUT"
+          echo "mpv_hash=${mpv_hash}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache sources and dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/src
+            build/apple/${{ matrix.slice }}
+          key: apple-cross-deps-${{ matrix.slice }}-${{ steps.cache-key.outputs.deps_hash }}-${{ steps.cache-key.outputs.mpv_hash }}
+          restore-keys: |
+            apple-cross-deps-${{ matrix.slice }}-${{ steps.cache-key.outputs.deps_hash }}-
+            apple-cross-deps-${{ matrix.slice }}-
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config cmake patch make python3-pip
+          if ! python3 -m pip install --user --upgrade "meson>=1.11.0"; then
+            python3 -m pip install --user --break-system-packages --upgrade "meson>=1.11.0"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/meson" --version
+
+      - name: Fetch Apple sources
+        run: scripts/fetch-sources.sh --platform apple
+
+      - name: Build and verify slice (${{ matrix.slice }})
+        run: scripts/build-apple.sh --slice "${{ matrix.slice }}"
+
+      - name: Archive slice (preserving symlinks)
+        run: |
+          set -euo pipefail
+          tar -C dist -cf "dist-${{ matrix.slice }}.tar" "${{ matrix.slice }}"
+
+      - name: Upload slice artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-slice-${{ matrix.slice }}
+          path: dist-${{ matrix.slice }}.tar
+          retention-days: 5
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Load target versions
+        id: versions
+        run: |
+          set -euo pipefail
+          # shellcheck source=versions.env
+          . ./versions.env
+          echo "macos_min=${MACOS_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ios_min=${IOS_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Apple cross SDK
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.apple-sdk-cache
+          key: apple-cross-sdk-arm64-v3-${{ steps.versions.outputs.macos_min }}-${{ steps.versions.outputs.ios_min }}
+          restore-keys: |
+            apple-cross-sdk-arm64-v3-
+
+      - name: Setup Apple cross tools
+        uses: ShintoKosei/apple-cross-action/actions/setup@v3
+        with:
+          accept-apple-sdk-license: 'true'
+          deployment-target: ${{ steps.versions.outputs.macos_min }}
+          sdk-cache-dir: ${{ github.workspace }}/.apple-sdk-cache
+          install-codesign-shim: 'true'
+
+      - name: Download all slices
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apple-slice-*
+          path: dist-tars
+          merge-multiple: true
+
+      - name: Extract slices and package XCFrameworks
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for t in dist-tars/dist-*.tar; do
+            tar -C dist -xf "$t"
+          done
+          scripts/package-apple.sh --input dist --out dist/packaged
+
+      - name: Upload packaged Apple XCFrameworks
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-xcframeworks-cross
+          path: |
+            dist/packaged/Libmpv.xcframework.zip
+            dist/packaged/MoltenVK.xcframework.zip
+            dist/packaged/dSYMs.zip
+            dist/packaged/SHA256SUMS
+          retention-days: 7
