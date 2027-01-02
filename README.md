@@ -116,6 +116,9 @@ build only:
   (`subgroup_size = 32` on Apple7 or newer GPUs; off in the iOS Simulator),
   4-texel `textureGatherOffset`, `max_mapped_vram`, and private device-only
   buffers.
+- `libplacebo-12-metal-half-float-formats.patch`: `r16f`, `rg16f` and
+  `rgba16f` textures that take 32-bit floats from the host, so lookup tables
+  can be built on GPUs without 32-bit float filtering.
 
 The patches `ffmpeg-01`, `mpv-vt-metal-device` and `libplacebo-11` are there for
 throughput on every Apple target. Decoded pixel formats, bit depth, color/HDR
@@ -130,6 +133,15 @@ Apple builds have two renderers that draw into a `CAMetalLayer` passed as
   `gpu-api=vulkan` filters it out. `gpu-context=metal,moltenvk` with
   `gpu-api=auto` falls back to MoltenVK if Metal cannot start, and
   `current-gpu-context` tells which one is in use.
+
+Not every Apple GPU can filter 32-bit float textures
+(`MTLDevice.supports32BitFloatFiltering`; Apple's Metal Feature Set Tables
+list it as optional on some Apple7 and Apple8 GPUs in iPadOS and do not list
+it for older ones; Apple silicon Macs have it). Without it the Metal backend
+keeps lookup tables in half floats, as the Vulkan backend does. SIMD-group
+reductions need Apple7 and are not used below it. Setting the environment
+variable `PL_MTL_BASELINE_GPU=1` makes any GPU take both of these paths, for
+tests.
 
 SPIRV-Cross is offered under Apache-2.0 or MIT (see the SPDX lines in its
 sources and its `LICENSES` directory); this build uses it under MIT.
@@ -200,9 +212,10 @@ their pixels before and after a resize.
 
 `tests/apple/run-metal.sh --framework-dir dist/macos-arm64` tests
 `gpu-context=metal` against `moltenvk`: what each sets on the layer for SDR, PQ
-and HLG, a pixel comparison of the same frames (at most 1 apart), presentation,
-resize and 40 opens, leaks, Metal API validation, the fallback from Metal to
-MoltenVK and changing `gpu-context` on a running player.
+and HLG, a pixel comparison of the same frames (at most 1 apart, and again as a
+GPU without 32-bit float filtering, where HDR to SDR may be 8 apart),
+presentation, resize and 40 opens, leaks, Metal API validation, the fallback
+from Metal to MoltenVK and changing `gpu-context` on a running player.
 
 `tests/apple/run-audio-devices.sh --framework-dir dist/macos-arm64` reads the
 audio device list and opens a device that does not exist, without making sound.

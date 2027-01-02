@@ -9,6 +9,8 @@
  * COMPARE_A and COMPARE_B name the two sides (default moltenvk and metal).
  * "default" sets neither gpu-api nor gpu-context, so it must end up on
  * moltenvk. COMPARE_B_EXTRA=opt=value changes only side B, as a control.
+ * COMPARE_DEPTH=10 takes 16-bit screenshots and counts differences (and
+ * COMPARE_MAX) in 10-bit steps; PNGs are still 8-bit.
  * COMPARE_SAVE saves PNGs; COMPARE_RAW saves side A's RGBA bytes, to compare
  * two builds of the library.
  */
@@ -17,6 +19,7 @@
 
 #include <mpv/client.h>
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +29,7 @@
 struct shot {
     int w, h;
     unsigned char *data; // tightly packed RGBA
+    uint16_t *deep;      // the same at 16 bits, with COMPARE_DEPTH=10
     char hwdec[64];
     double time_pos;
     int errors;
@@ -71,9 +75,15 @@ static mpv_node *map_get(mpv_node *map, const char *key)
     return NULL;
 }
 
+static bool deep(void)
+{
+    const char *depth = getenv("COMPARE_DEPTH");
+    return depth && !strcmp(depth, "10");
+}
+
 static void take_shot(mpv_handle *ctx, struct shot *out)
 {
-    const char *args[] = {"screenshot-raw", "window", "rgba", NULL};
+    const char *args[] = {"screenshot-raw", "window", deep() ? "rgba64" : "rgba", NULL};
     mpv_node reply = {0};
     int err = mpv_command_ret(ctx, args, &reply);
     if (err < 0)
@@ -85,10 +95,18 @@ static void take_shot(mpv_handle *ctx, struct shot *out)
     out->w = (int)w->u.int64;
     out->h = (int)h->u.int64;
     out->data = malloc((size_t)out->w * out->h * 4);
+    out->deep = deep() ? malloc((size_t)out->w * out->h * 8) : NULL;
     for (int y = 0; y < out->h; y++) {
-        memcpy(out->data + (size_t)y * out->w * 4,
-               (char *)data->u.ba->data + (ptrdiff_t)y * stride->u.int64,
-               (size_t)out->w * 4);
+        const char *row = (char *)data->u.ba->data + (ptrdiff_t)y * stride->u.int64;
+        unsigned char *to = out->data + (size_t)y * out->w * 4;
+        if (!out->deep) {
+            memcpy(to, row, (size_t)out->w * 4);
+            continue;
+        }
+        uint16_t *wide = out->deep + (size_t)y * out->w * 4;
+        memcpy(wide, row, (size_t)out->w * 8);
+        for (int x = 0; x < out->w * 4; x++)
+            to[x] = wide[x] >> 8;
     }
     mpv_free_node_contents(&reply);
 }
@@ -104,13 +122,13 @@ static void render(const char *context, const char *file, int width, int height,
         mpv_handle *ctx = mpv_create();
         if (!ctx)
             die("mpv_create", "NULL");
-        static const char *defaults[][2] = {
+        const char *defaults[][2] = {
             {"config", "no"}, {"terminal", "no"}, {"idle", "yes"},
             {"vo", "gpu-next"}, {"ao", "null"}, {"hwdec", "no"},
             {"pause", "yes"}, {"hr-seek", "yes"}, {"keep-open", "yes"},
             {"osd-level", "0"}, {"background-color", "#000000"},
             {"dither-depth", "no"}, {"deband", "no"}, {"interpolation", "no"},
-            {"screenshot-high-bit-depth", "no"},
+            {"screenshot-high-bit-depth", deep() ? "yes" : "no"},
             // The player's setting, so the swapchain's color space matters.
             {"target-colorspace-hint", "yes"},
             {"sub-auto", "no"},
@@ -173,7 +191,12 @@ static void render(const char *context, const char *file, int width, int height,
         mpv_get_property(ctx, "time-pos", MPV_FORMAT_DOUBLE, &out->time_pos);
         char *vo = mpv_get_property_string(ctx, "current-vo");
         char *gpu = mpv_get_property_string(ctx, "current-gpu-context");
-        if (!vo || strcmp(vo, "gpu-next") || !gpu ||
+        const char *want_vo = "gpu-next";
+        for (int i = 0; i < nopts; i++) {
+            if (!strncmp(opts[i], "vo=", 3))
+                want_vo = opts[i] + 3;
+        }
+        if (!vo || strcmp(vo, want_vo) || !gpu ||
             strcmp(gpu, unset ? "moltenvk" : context))
             die(context, "did not end up on the requested vo/context");
         mpv_free(vo);
@@ -260,7 +283,9 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < pixels; i++) {
         int worst = 0;
         for (int c = 0; c < 3; c++) {
-            int d = abs(a.data[i * 4 + c] - b.data[i * 4 + c]);
+            int d = a.deep
+                ? (int)lround(abs(a.deep[i * 4 + c] - b.deep[i * 4 + c]) * (1023.0 / 65535.0))
+                : abs(a.data[i * 4 + c] - b.data[i * 4 + c]);
             sum[c] += d;
             if (d > max[c])
                 max[c] = d;
