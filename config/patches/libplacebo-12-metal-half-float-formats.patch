@@ -1,0 +1,173 @@
+What: Metal had no filterable format with 32-bit float host data on GPUs without 32-bit float filtering (optional on some Apple7 and Apple8 iPads, absent on older GPUs), so LUTs could not be built and HDR colours were wrong. Adds the r16f, rg16f and rgba16f formats of the Vulkan and D3D11 backends, converted to half float on upload, and PL_MTL_BASELINE_GPU=1 to test as such a GPU.
+Base: libplacebo 7.387.0 (275f7dea27924cdd34ab2e6c20e448b6bc4fab65) with the earlier libplacebo patches applied
+License: LGPL-2.1-or-later (same as libplacebo)
+Upstream: none, written for this repository
+
+diff --git a/src/metal/common.h b/src/metal/common.h
+index c44375e..2bb2077 100644
+--- a/src/metal/common.h
++++ b/src/metal/common.h
+@@ -81,6 +81,14 @@ static inline struct mtl_ctx *mtl_ctx_of(pl_gpu gpu)
+     return p->ctx;
+ }
+ 
++// For tests: with PL_MTL_BASELINE_GPU=1 the device is treated as having neither
++// 32-bit float filtering nor SIMD-group reductions, like Apple5 and Apple6.
++static inline bool mtl_baseline_gpu(void)
++{
++    const char *env = getenv("PL_MTL_BASELINE_GPU");
++    return env && !strcmp(env, "1");
++}
++
+ struct pl_fmt_mtl {
+     MTLPixelFormat mtl_fmt;
+     MTLVertexFormat mtl_vfmt; // MTLVertexFormatInvalid if not vertex-capable
+diff --git a/src/metal/formats.m b/src/metal/formats.m
+index 497143a..ac64e5c 100644
+--- a/src/metal/formats.m
++++ b/src/metal/formats.m
+@@ -70,6 +70,16 @@ static const struct mtl_fmt_map mtl_regular_formats[] = {
+     {"rgba32f",  PL_FMT_FLOAT, 4, 32, MTLPixelFormatRGBA32Float,  MTLVertexFormatFloat4},
+ };
+ 
++// Half-float textures that take 32-bit floats from the host, converted while
++// uploading. Same names as in the Vulkan and D3D11 backends. Without 32-bit
++// float filtering these are the only filterable formats with 32-bit float host
++// data, which LUTs need. `pl_gpu` sorts them after all native formats.
++static const struct mtl_fmt_map mtl_emulated_formats[] = {
++    {"r16f",    PL_FMT_FLOAT, 1, 16, MTLPixelFormatR16Float,    MTLVertexFormatInvalid},
++    {"rg16f",   PL_FMT_FLOAT, 2, 16, MTLPixelFormatRG16Float,   MTLVertexFormatInvalid},
++    {"rgba16f", PL_FMT_FLOAT, 4, 16, MTLPixelFormatRGBA16Float, MTLVertexFormatInvalid},
++};
++
+ // Metal has no 3-component pixel formats, but it does have the vertex formats
+ static const struct mtl_fmt_map mtl_vertex_only_formats[] = {
+     {"rgb8",    PL_FMT_UNORM, 3,  8, MTLPixelFormatInvalid, MTLVertexFormatUChar3Normalized},
+@@ -130,6 +140,8 @@ void mtl_setup_formats(struct pl_gpu_t *gpu, id<MTLDevice> dev)
+     bool fl32_filter = false;
+     if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *))
+         fl32_filter = dev.supports32BitFloatFiltering;
++    if (mtl_baseline_gpu())
++        fl32_filter = false;
+ 
+     PL_ARRAY(pl_fmt) formats = {0};
+ 
+@@ -197,6 +209,37 @@ void mtl_setup_formats(struct pl_gpu_t *gpu, id<MTLDevice> dev)
+         PL_ARRAY_APPEND(gpu, formats, fmt);
+     }
+ 
++    for (int n = 0; n < PL_ARRAY_SIZE(mtl_emulated_formats); n++) {
++        const struct mtl_fmt_map *map = &mtl_emulated_formats[n];
++
++        struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct pl_fmt_mtl);
++        struct pl_fmt_mtl *fmtp = PL_PRIV(fmt);
++        fmtp->mtl_fmt = map->mtl_fmt;
++        fmtp->mtl_vfmt = map->mtl_vfmt;
++
++        *fmt = (struct pl_fmt_t) {
++            .name           = map->name,
++            .type           = map->type,
++            .num_components = map->comps,
++            .emulated       = true,
++            .gatherable     = true,
++            .internal_size  = map->comps * map->depth / 8,
++            .texel_size     = map->comps * sizeof(float),
++            .texel_align    = sizeof(float),
++            // Sampling only: no rendering, storage, blits or downloads
++            .caps           = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR,
++        };
++
++        for (int i = 0; i < map->comps; i++) {
++            fmt->component_depth[i] = map->depth;
++            fmt->host_bits[i] = 8 * sizeof(float);
++            fmt->sample_order[i] = i;
++        }
++
++        fmt->glsl_type = pl_var_glsl_type_name(pl_var_from_fmt(fmt, ""));
++        PL_ARRAY_APPEND(gpu, formats, fmt);
++    }
++
+     // bgra8: like rgba8, but with swapped sampling order (no vertex usage)
+     {
+         struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct pl_fmt_mtl);
+diff --git a/src/metal/gpu.m b/src/metal/gpu.m
+index 70f00aa..1ec682a 100644
+--- a/src/metal/gpu.m
++++ b/src/metal/gpu.m
+@@ -42,7 +42,7 @@ pl_gpu mtl_gpu_create(struct mtl_ctx *ctx)
+     uint32_t subgroup_size = 0;
+ #if !TARGET_OS_SIMULATOR
+     // The simulator's Metal device does not reliably expose SIMD-group ops.
+-    if ([dev supportsFamily:MTLGPUFamilyApple7])
++    if ([dev supportsFamily:MTLGPUFamilyApple7] && !mtl_baseline_gpu())
+         subgroup_size = 32;
+ #endif
+ 
+diff --git a/src/metal/gpu_tex.m b/src/metal/gpu_tex.m
+index cc15bac..7afac6a 100644
+--- a/src/metal/gpu_tex.m
++++ b/src/metal/gpu_tex.m
+@@ -336,6 +336,53 @@ void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
+     pl_tex_blit_raster(gpu, params);
+ }
+ 
++// Upload to an emulated format: the host has 32-bit floats, the texture half
++// floats. Converts into a tightly packed copy owned by this call.
++static bool mtl_tex_upload_half(pl_gpu gpu,
++                                const struct pl_tex_transfer_params *params)
++{
++    struct mtl_ctx *ctx = mtl_ctx_of(gpu);
++    pl_tex tex = params->tex;
++    struct pl_tex_mtl *p = PL_PRIV(tex);
++    const uint8_t *src = params->ptr;
++
++    if (params->buf) {
++        struct pl_buf_mtl *bufp = PL_PRIV(params->buf);
++        mtl_pending_wait(ctx, &bufp->pending);
++        if (!bufp->buf.contents) {
++            PL_ERR(gpu, "Cannot convert texture upload from private buffer!");
++            return false;
++        }
++        src = (const uint8_t *) bufp->buf.contents + params->buf_offset;
++    }
++
++    const MTLRegion region = mtl_tex_region(params);
++    const size_t width = region.size.width * tex->params.format->num_components;
++    const size_t row_size = width * sizeof(_Float16);
++    const size_t image_size = row_size * region.size.height;
++    _Float16 *half = pl_alloc(NULL, image_size * region.size.depth);
++    _Float16 *dst = half;
++
++    for (size_t z = 0; z < region.size.depth; z++) {
++        for (size_t y = 0; y < region.size.height; y++) {
++            const float *line = (const float *) (src + z * params->depth_pitch +
++                                                 y * params->row_pitch);
++            for (size_t x = 0; x < width; x++)
++                *dst++ = line[x];
++        }
++    }
++
++    mtl_pending_wait(ctx, &p->pending);
++    [p->tex replaceRegion:region
++              mipmapLevel:0
++                    slice:0
++                withBytes:half
++              bytesPerRow:tex->params.h ? row_size : 0
++            bytesPerImage:tex->params.d ? image_size : 0];
++    pl_free(half);
++    return true;
++}
++
+ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
+ {
+     struct mtl_ctx *ctx = mtl_ctx_of(gpu);
+@@ -347,6 +394,9 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
+     size_t row_pitch, depth_pitch;
+     mtl_tex_pitches(tex, params, &row_pitch, &depth_pitch);
+ 
++    if (fmt->emulated)
++        return mtl_tex_upload_half(gpu, params);
++
+     if (params->buf) {
+         struct pl_buf_mtl *bufp = PL_PRIV(params->buf);
+ 
