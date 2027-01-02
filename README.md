@@ -62,8 +62,8 @@ sha256sum -c SHA256SUMS       # Linux
 ```
 
 The Android, Linux and Windows libraries and the source archive are built by GitHub
-Actions and
-carry build provenance attestations, which you can verify with the GitHub CLI:
+Actions and carry build provenance attestations, which you can verify with the
+GitHub CLI:
 
 ```sh
 gh attestation verify libmpv-android.zip --repo velox-media-studio/velox-mpv-builds
