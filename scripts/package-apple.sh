@@ -64,13 +64,11 @@ HOST_OS="$(uname -s)"
 if [ "$HOST_OS" = "Darwin" ]; then
   require_cmd awk codesign cp find lipo mkdir mktemp python3 rm shasum unzip xcrun
   DWARFDUMP_CMD=(xcrun dwarfdump)
-  XCODEBUILD_CMD=(xcrun xcodebuild)
 else
-  require_cmd awk codesign cp find mkdir mktemp python3 rm unzip xcodebuild
+  require_cmd awk codesign cp find mkdir mktemp python3 rm unzip
   DWARFDUMP_BIN="$(command -v llvm-dwarfdump || command -v llvm-dwarfdump-21 || command -v llvm-dwarfdump-20 || command -v llvm-dwarfdump-19 || command -v llvm-dwarfdump-18 || command -v dwarfdump || true)"
   [ -n "$DWARFDUMP_BIN" ] || die "llvm-dwarfdump not found"
   DWARFDUMP_CMD=("$DWARFDUMP_BIN")
-  XCODEBUILD_CMD=(xcodebuild)
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/velox-package-apple.XXXXXX")"
@@ -105,6 +103,58 @@ check_framework() {
   fi
 }
 
+_create_xcframework() {
+  local name="$1"
+  local out="${WORK_DIR}/${name}.xcframework"
+  if [ "$HOST_OS" = "Darwin" ]; then
+    xcrun xcodebuild -create-xcframework \
+      -framework "${INPUT_DIR}/macos-arm64/${name}.framework" \
+      -framework "${INPUT_DIR}/ios-arm64/${name}.framework" \
+      -framework "${INPUT_DIR}/ios-arm64-simulator/${name}.framework" \
+      -output "$out" >/dev/null
+    return 0
+  fi
+  mkdir -p "${out}/macos-arm64" "${out}/ios-arm64" "${out}/ios-arm64-simulator"
+  cp -RP "${INPUT_DIR}/macos-arm64/${name}.framework" "${out}/macos-arm64/${name}.framework"
+  cp -RP "${INPUT_DIR}/ios-arm64/${name}.framework" "${out}/ios-arm64/${name}.framework"
+  cp -RP "${INPUT_DIR}/ios-arm64-simulator/${name}.framework" "${out}/ios-arm64-simulator/${name}.framework"
+  python3 - "$out" "$name" <<'PY'
+import os, plistlib, sys
+out, name = sys.argv[1:3]
+fw = f"{name}.framework"
+info = {
+    "AvailableLibraries": [
+        {
+            "BinaryPath": f"{fw}/Versions/A/{name}" if os.path.isdir(os.path.join(out, "macos-arm64", fw, "Versions")) else f"{fw}/{name}",
+            "LibraryIdentifier": "macos-arm64",
+            "LibraryPath": fw,
+            "SupportedArchitectures": ["arm64"],
+            "SupportedPlatform": "macos",
+        },
+        {
+            "BinaryPath": f"{fw}/{name}",
+            "LibraryIdentifier": "ios-arm64",
+            "LibraryPath": fw,
+            "SupportedArchitectures": ["arm64"],
+            "SupportedPlatform": "ios",
+        },
+        {
+            "BinaryPath": f"{fw}/{name}",
+            "LibraryIdentifier": "ios-arm64-simulator",
+            "LibraryPath": fw,
+            "SupportedArchitectures": ["arm64"],
+            "SupportedPlatform": "ios",
+            "SupportedPlatformVariant": "simulator",
+        },
+    ],
+    "CFBundlePackageType": "XFWK",
+    "XCFrameworkFormatVersion": "1.0",
+}
+with open(os.path.join(out, "Info.plist"), "wb") as handle:
+    plistlib.dump(info, handle, fmt=plistlib.FMT_XML, sort_keys=True)
+PY
+}
+
 for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do
   [ -d "${INPUT_DIR}/${slice}/Libmpv.framework" ] || die "missing ${INPUT_DIR}/${slice}/Libmpv.framework"
   [ -d "${INPUT_DIR}/${slice}/MoltenVK.framework" ] || die "missing ${INPUT_DIR}/${slice}/MoltenVK.framework"
@@ -116,20 +166,10 @@ done
 log_info "framework signatures and symlinks OK before packaging"
 
 log_info "creating Libmpv.xcframework"
-mkdir -p "${WORK_DIR}/Libmpv.xcframework"
-rmdir "${WORK_DIR}/Libmpv.xcframework"
-"${XCODEBUILD_CMD[@]}" -create-xcframework \
-  -framework "${INPUT_DIR}/macos-arm64/Libmpv.framework" \
-  -framework "${INPUT_DIR}/ios-arm64/Libmpv.framework" \
-  -framework "${INPUT_DIR}/ios-arm64-simulator/Libmpv.framework" \
-  -output "${WORK_DIR}/Libmpv.xcframework" >/dev/null
+_create_xcframework Libmpv
 
 log_info "creating MoltenVK.xcframework"
-"${XCODEBUILD_CMD[@]}" -create-xcframework \
-  -framework "${INPUT_DIR}/macos-arm64/MoltenVK.framework" \
-  -framework "${INPUT_DIR}/ios-arm64/MoltenVK.framework" \
-  -framework "${INPUT_DIR}/ios-arm64-simulator/MoltenVK.framework" \
-  -output "${WORK_DIR}/MoltenVK.xcframework" >/dev/null
+_create_xcframework MoltenVK
 
 mkdir -p "${WORK_DIR}/dSYMs"
 for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do

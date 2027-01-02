@@ -67,6 +67,7 @@ jobs:
           deployment-target: ${{ steps.versions.outputs.macos_min }}
           ios-deployment-target: ${{ steps.versions.outputs.ios_min }}
           sdk-cache-dir: ${{ github.workspace }}/.apple-sdk-cache
+          work-dir: ${{ github.workspace }}/.apple-cross-work
           install-codesign-shim: 'true'
 
       - name: Compute dependency cache key
