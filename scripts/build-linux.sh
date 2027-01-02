@@ -55,6 +55,7 @@ for name in mpv ffmpeg libplacebo libass freetype harfbuzz fribidi libunibreak d
 done
 
 apply_mpv_patches mpv-ass-full-picture-when-cropped.patch mpv-wayland-1.22.patch
+apply_source_patches ffmpeg "${CONFIG_DIR}/patches/linux-ffmpeg-vulkan-headers.patch"
 
 ARCH_BUILD_DIR="${BUILD_DIR}/linux/${ARCH}"
 DEP_PREFIX="${ARCH_BUILD_DIR}/prefix"

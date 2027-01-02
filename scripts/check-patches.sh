@@ -20,6 +20,8 @@ apply_source_patches freetype "${CONFIG_DIR}/patches"/freetype-*.patch
 apply_source_patches libass "${CONFIG_DIR}/patches"/libass-*.patch
 apply_source_patches libplacebo "${CONFIG_DIR}/patches"/libplacebo-*.patch
 apply_source_patches ffmpeg "${CONFIG_DIR}/patches"/ffmpeg-*.patch
+# Named apart from ffmpeg-*, which the Apple build applies as a whole.
+apply_source_patches ffmpeg "${CONFIG_DIR}/patches/linux-ffmpeg-vulkan-headers.patch"
 
 for patch_file in "${CONFIG_DIR}"/patches/*.patch; do
   name="${patch_file##*/}"
