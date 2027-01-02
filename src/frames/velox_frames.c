@@ -9,6 +9,7 @@
 #include <libavcodec/jni.h>
 #endif
 #include <libavformat/avformat.h>
+#include <libavutil/cpu.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
@@ -28,7 +29,8 @@
 #define EXACT_BYTES (256LL << 20) /* one exact grab */
 #define KEY_PACKETS 4000
 #define EXACT_PACKETS 6000
-#define EXACT_SKIP_MARGIN_MS 800   /* skip non-ref B-frames earlier than ms - margin */
+#define EXACT_SKIP_MARGIN_MS 150   /* fallback margin when packet duration is unknown */
+#define VF_DEC_MAX_THREADS 8
 #define EXACT_CONT_MAX_MS 6000     /* max forward delta to continue without re-seeking */
 #define TIMED_SAMPLES 1000000 /* most MP4 samples walked for keyframe times */
 #define SENTINEL (INT64_MAX / 4)
@@ -1169,7 +1171,18 @@ static int decode_exact(velox_frames *f, int64_t ms, int continuing, int keep_li
         if (have_packet) {
             if (!f->avi) {
                 int64_t pts = packet_time(f->packet);
-                int far_before = pts != AV_NOPTS_VALUE && to_ms(f, pts) + EXACT_SKIP_MARGIN_MS < ms;
+                int far_before = 0;
+                if (pts != AV_NOPTS_VALUE) {
+                    if (f->packet->duration > 0) {
+                        /* Packet display interval ends strictly before ms (with 2 ms
+                         * guard for timebase rounding): cannot be the target frame,
+                         * and non-ref B-frames never affect later frames. */
+                        int64_t end_ms = to_ms(f, add(pts, f->packet->duration));
+                        far_before = end_ms >= 0 && end_ms + 2 < ms;
+                    } else {
+                        far_before = to_ms(f, pts) + EXACT_SKIP_MARGIN_MS < ms;
+                    }
+                }
                 d->skip_frame = far_before ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
                 d->skip_loop_filter =
                     (far_before && !f->using_hw) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
