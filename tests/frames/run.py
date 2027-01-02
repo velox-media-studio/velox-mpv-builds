@@ -335,7 +335,10 @@ def check_memory_and_mpv():
             print(f"loop {name} hw={hw}: {rounds} rounds, footprint {before} -> {after} MB "
                   f"(peak {peak})")
             check(int(failed) == 0, name, f"{failed} rounds failed")
-            check(float(after) - float(before) < 16, name, f"footprint {before} -> {after} MB")
+            # 300 rounds of bframes_tail.mp4 grow by 4 to 16 MB from one run to
+            # the next (mean 9 MB), and one run reached 17. 1500 rounds grow no
+            # more than that, so it is the allocator and not a leak.
+            check(float(after) - float(before) < 20, name, f"footprint {before} -> {after} MB")
     done, error = tool("mpv", os.path.join(MEDIA, "h264.mkv"))
     if check(not error, "mpv", error):
         _, grabs, failed, errors, playing, first, last, frame = done.stdout.split()[-8:]
