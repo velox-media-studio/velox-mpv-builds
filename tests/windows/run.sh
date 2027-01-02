@@ -37,6 +37,9 @@ compile subtitles tests/smoke/subtitles.c
 compile video tests/windows/video.c
 compile frames_test tests/frames/frames_test.c
 
+# Every section runs even after one fails, so one run shows every problem.
+failed=""
+
 SERVER_PID=""
 trap '[ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
@@ -51,12 +54,12 @@ done
 [ -s "${WORK}/port" ] || { echo "HTTP server did not start" >&2; exit 1; }
 assets="$(cygpath -m "${WORK}/assets")"
 "${BIN}/decode.exe" "${assets}/tone.wav" "${assets}/test.srt" "${assets}/test.ass" \
-  "http://127.0.0.1:$(tr -d '\r\n' < "${WORK}/port")/tone.wav"
+  "http://127.0.0.1:$(tr -d '\r\n' < "${WORK}/port")/tone.wav" || failed="${failed} decode"
 
 echo "== software subtitles"
 python "${REPO_ROOT}/tests/android/gen_fixtures.py" "${WORK}/fixtures"
 fixtures="$(cygpath -m "${WORK}/fixtures")"
-"${BIN}/subtitles.exe" "${fixtures}/subtitle-bg.png" "${fixtures}/zh.srt"
+"${BIN}/subtitles.exe" "${fixtures}/subtitle-bg.png" "${fixtures}/zh.srt" || failed="${failed} subtitles"
 
 echo "== video output"
 # Eight 75% colour bars, stored without loss in RGB.
@@ -73,8 +76,11 @@ PY
   -i "$(cygpath -m "${WORK}/bars.ppm")" -t 60 -c:v ffv1 -pix_fmt bgr0 "$(cygpath -m "${WORK}/bars.mkv")"
 printf '1\n00:00:00,000 --> 00:01:00,000\n中文字幕测试：汉字显示正常\n' > "${WORK}/chinese.srt"
 timeout 240 "${BIN}/video.exe" "$(cygpath -m "${WORK}/bars.mkv")" \
-  "$(cygpath -m "${WORK}/chinese.srt")" "$(cygpath -m "$OUT")"
+  "$(cygpath -m "${WORK}/chinese.srt")" "$(cygpath -m "$OUT")" || failed="${failed} video"
 
 echo "== frames"
 PATH="${KIT}/bin:${PATH}" SIMULATOR="" python "${REPO_ROOT}/tests/frames/run.py" \
-  "$(cygpath -m "${BIN}/frames_test.exe")" "$(cygpath -m "$KIT")"
+  "$(cygpath -m "${BIN}/frames_test.exe")" "$(cygpath -m "$KIT")" || failed="${failed} frames"
+
+[ -z "$failed" ] || { echo "failed:${failed}" >&2; exit 1; }
+echo "all Windows tests passed"
