@@ -717,7 +717,11 @@ static void time_mov_keys(velox_frames *f) {
     f->format->flags = flags;
 }
 
-/* The player's zero: the earliest first timestamp of picture and sound, as
+/* Times count from the player's zero, which depends on how mpv reads the
+ * container. MP4 is not probed there, so its timestamps are used as they are.
+ * Matroska and AVI are below. Everything else is probed here as in mpv. */
+
+/* AVI: the earliest first timestamp of picture and sound, as
  * avformat_find_stream_info would report it. */
 static void find_start(velox_frames *f) {
     int64_t start = INT64_MAX; /* in AV_TIME_BASE */
@@ -734,11 +738,6 @@ static void find_start(velox_frames *f) {
         else
             seen[i] = 1;
     }
-    int flags = f->format->flags;
-    if (f->mov) { /* MP4 takes its times from the index: no bytes needed */
-        f->format->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
-        f->dry = !f->fragmented;
-    }
     select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_DEFAULT);
     for (int packets = 0; packets < 64 && waiting && !interrupted(f); packets++) {
         if (av_read_frame(f->format, f->packet) < 0)
@@ -750,7 +749,7 @@ static void find_start(velox_frames *f) {
             AVStream *s = f->format->streams[i];
             int64_t us = av_rescale_q(ts, s->time_base, AV_TIME_BASE_Q);
             /* Sound before zero is encoder priming, which is not played. */
-            if (us < 0 && (f->mov || s->codecpar->initial_padding > 0) &&
+            if (us < 0 && s->codecpar->initial_padding > 0 &&
                 s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
                 us = 0;
             if (us < start)
@@ -760,15 +759,33 @@ static void find_start(velox_frames *f) {
         }
         av_packet_unref(f->packet);
     }
-    if (f->dry) {
-        f->dry = 0;
-        io_drop_buffer(f);
-    }
-    f->format->flags = flags;
     select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_ALL);
     av_free(seen);
     if (start != INT64_MAX)
         f->start = av_rescale_q(start, AV_TIME_BASE_Q, f->stream->time_base);
+}
+
+/* Matroska: mpv reads it itself and calls the time of the first block zero,
+ * whichever stream that block is in. FFmpeg takes the encoder delay off sound
+ * timestamps, so it is added back to get the time stored in the file. */
+static void find_first_block(velox_frames *f) {
+    select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_DEFAULT);
+    for (int packets = 0, found = 0; packets < 64 && !found && !interrupted(f); packets++) {
+        if (av_read_frame(f->format, f->packet) < 0)
+            break;
+        const AVStream *s = f->format->streams[f->packet->stream_index];
+        int64_t ts = packet_time(f->packet);
+        if (ts != AV_NOPTS_VALUE && !(s->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+            if (s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && s->codecpar->sample_rate > 0)
+                ts = add(ts, av_rescale_q(s->codecpar->initial_padding,
+                                          (AVRational){1, s->codecpar->sample_rate},
+                                          s->time_base));
+            f->start = av_rescale_q(ts, s->time_base, f->stream->time_base);
+            found = 1;
+        }
+        av_packet_unref(f->packet);
+    }
+    select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_ALL);
 }
 
 static int64_t duration_of(const velox_frames *f) {
@@ -855,7 +872,7 @@ static int index_file(velox_frames *f) {
     }
     if (!f->stream || incomplete_info(f->stream))
         return VELOX_FRAMES_UNSUPPORTED;
-    if (f->format->start_time != AV_NOPTS_VALUE && probed)
+    if (f->format->start_time != AV_NOPTS_VALUE && probed && !f->mov && !f->matroska)
         f->start = av_rescale_q(f->format->start_time, AV_TIME_BASE_Q, f->stream->time_base);
     f->duration_ms = duration_of(f);
     select_streams(f, AVDISCARD_DEFAULT, AVDISCARD_ALL);
@@ -874,7 +891,9 @@ static int index_file(velox_frames *f) {
         f->fragmented = has_fragments(f, &fragment_index);
     if (f->stop)
         return f->stop;
-    if (!probed)
+    if (f->matroska)
+        find_first_block(f);
+    else if (!probed && !f->mov)
         find_start(f);
     if (f->stop)
         return f->stop;

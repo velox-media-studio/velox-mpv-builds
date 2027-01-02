@@ -182,6 +182,13 @@ def main():
         lambda: remux(out, "rotated.mp4", "sd.mp4", before=["-display_rotation", "90"]),
         lambda: remux(out, "offset.ts", "h264.mkv", ["-output_ts_offset", "3600"]),
         lambda: remux(out, "h264.ts", "h264.mkv"),
+        # Files whose first timestamp is not zero (offset.ts is the TS one).
+        lambda: remux(out, "start.mkv", "h264.mkv", ["-output_ts_offset", "5"]),
+        lambda: remux(out, "start.mp4", "h264.mkv", ["-output_ts_offset", "5"]),
+        # Picture starts 21 ms after the sound and comes first in the file.
+        lambda: run(["-i", os.path.join(out, "h264.mkv"), "-itsoffset", "0.021",
+                     "-i", os.path.join(out, "h264.mkv"), "-map", "1:v", "-map", "0:a",
+                     "-c", "copy", os.path.join(out, "late_video.mkv")]),
         lambda: remux(out, "h264.flv", "h264.mkv"),
         lambda: attach(out, "fonts_front.mkv", "h264.mkv", 30 << 20, False),
         lambda: attach(out, "fonts_end.mkv", "h264.mkv", 30 << 20, True),

@@ -317,6 +317,34 @@ static int run_mpv(const char *path) {
     return 0;
 }
 
+/* The time the player gives the first picture of a file, and its duration. */
+static int run_zero(const char *path) {
+    mpv_handle *mpv = mpv_create();
+    if (!mpv)
+        return 2;
+    mpv_set_option_string(mpv, "vo", "null");
+    mpv_set_option_string(mpv, "ao", "null");
+    mpv_set_option_string(mpv, "pause", "yes");
+    const char *load[] = {"loadfile", path, NULL};
+    if (mpv_initialize(mpv) < 0 || mpv_command(mpv, load) < 0)
+        return 2;
+    for (;;) {
+        mpv_event *event = mpv_wait_event(mpv, 30);
+        if (event->event_id == MPV_EVENT_PLAYBACK_RESTART)
+            break;
+        if (event->event_id == MPV_EVENT_NONE || event->event_id == MPV_EVENT_END_FILE)
+            return 1;
+    }
+    double position = 0;
+    if (mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &position) < 0)
+        return 1;
+    double duration = 0;
+    mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &duration);
+    printf("zero %.6f %.6f\n", position, duration);
+    mpv_terminate_destroy(mpv);
+    return 0;
+}
+
 static int run_cpu(const char *path, int count) {
     struct input in;
     velox_frames *frames = NULL;
@@ -372,6 +400,8 @@ int main(int argc, char **argv) {
         return run_grab(path, rest, count);
     if (strcmp(command, "loop") == 0 && count == 1)
         return run_loop(path, atoi(rest[0]));
+    if (strcmp(command, "zero") == 0)
+        return run_zero(path);
     if (strcmp(command, "mpv") == 0)
         return run_mpv(path);
     if (strcmp(command, "cpu") == 0 && count == 1)
