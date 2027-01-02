@@ -4,6 +4,26 @@ Build recipes for the trimmed, LGPL-only `libmpv` used by
 [Velox](https://github.com/velox-media-studio/velox-app). The Velox app itself
 is in its own repository.
 
+| Platform | Video output |
+| --- | --- |
+| Apple (macOS, iOS) | Vulkan on MoltenVK (`gpu-context=moltenvk`, the default) or native Metal (`gpu-context=metal`) |
+| Android | Vulkan (`androidvk`), or OpenGL ES through EGL |
+| Linux | Vulkan on Wayland (`waylandvk`) |
+| Windows | Direct3D 11 |
+
+```mermaid
+flowchart TD
+  src["sources.lock + config/patches"] --> build["scripts/build-*.sh<br/>(apple, android, linux, windows)"]
+  build --> test["build checks and tests"]
+  test --> pack["scripts/package-*.sh"]
+  pack --> rel["GitHub Release"]
+  rel --> lock["mpv.lock in the app repository"]
+```
+
+The app side is described in the
+[architecture page](https://github.com/velox-media-studio/velox-app/blob/main/docs/architecture.html)
+of the app repository.
+
 This repository is licensed under MPL-2.0 (`LICENSE`). The libmpv binaries are
 LGPL-2.1-or-later. The other bundled components have their own licenses; they
 are listed in `THIRD_PARTY.md` and pinned in `sources.lock`.
@@ -23,6 +43,8 @@ for example `v0.42.0-velox.1` (mpv 0.42.0).
 | `libmpv-android-symbols.zip` | Unstripped `libmpv.so` for the same ABIs, with the same GNU build IDs as the stripped ones, for crash symbolication | Android | API 26 |
 | `libmpv-linux-<arch>.tar.gz` for `x86_64` and `aarch64` | `lib/libmpv.so.2`, headers, `lib/pkgconfig/mpv.pc`, `VERSION.txt`, license texts | Linux (Wayland) | Ubuntu 24.04, glibc 2.39 |
 | `libmpv-linux-<arch>-symbols.tar.gz` | Debug symbols, linked to the library by `.gnu_debuglink` | Linux | — |
+| `libmpv-windows-<arch>.zip` for `x86_64` and `arm64` | `bin/libmpv-2.dll`, `lib/mpv.lib` (MSVC), `lib/libmpv.dll.a` (MinGW), `lib/mpv.def`, headers, `lib/pkgconfig/mpv.pc`, `VERSION.txt`, license texts | Windows | Windows 10 |
+| `libmpv-windows-<arch>-symbols.zip` | `libmpv-2.pdb` | Windows | — |
 | `velox-mpv-sources-<version>.tar.zst` | Corresponding source: every locked dependency archive (or git tree), the patches, config, scripts, license and lock files | Any | — |
 | `SHA256SUMS` | SHA-256 checksums of the files above | — | — |
 
@@ -39,7 +61,8 @@ shasum -a 256 -c SHA256SUMS   # macOS
 sha256sum -c SHA256SUMS       # Linux
 ```
 
-The Android and Linux libraries and the source archive are built by GitHub Actions and
+The Android, Linux and Windows libraries and the source archive are built by GitHub
+Actions and
 carry build provenance attestations, which you can verify with the GitHub CLI:
 
 ```sh
@@ -71,14 +94,22 @@ CI does not build the Apple libraries; see [Releasing](#releasing).
 Minimum OS versions come from `versions.env` (`MACOS_MIN_VERSION`,
 `IOS_MIN_VERSION`).
 
-The mpv source is upstream mpv at the commit pinned in `sources.lock`, plus
-patches from `config/patches/`, applied by the build scripts in this order:
-`mpv-moltenvk-context.patch`, `mpv-vulkan-dynamic-1.1.patch` and
-`mpv-ass-full-picture-when-cropped.patch` (Apple and Android), `mpv-android-vulkan-zerocopy.patch` (Android only), and
-`mpv-no-subprocess.patch`, `mpv-utils-mac-without-cocoa.patch`,
-`mpv-metal-context.patch`, `mpv-vt-metal-device.patch` and
-`mpv-no-fstatfs-on-ios.patch` (Apple only). Linux applies
-`mpv-ass-full-picture-when-cropped.patch` and `mpv-wayland-1.22.patch`.
+Sources are the ones pinned in `sources.lock`, plus the patches in
+`config/patches/`, applied by the build scripts. mpv patches, in the order each
+script applies them:
+
+| Patch | Apple | Android | Linux | Windows | What it does |
+| --- | --- | --- | --- | --- | --- |
+| `mpv-moltenvk-context` | 1 | 1 | | | `moltenvk` GPU context |
+| `mpv-vulkan-dynamic-1.1` | 2 | 2 | | | Looks up Vulkan 1.1 and Android surface functions at run time |
+| `mpv-android-vulkan-zerocopy` | | 3 | | | Zero-copy hardware frames in Vulkan, surface resize |
+| `mpv-ass-full-picture-when-cropped` | 3 | 4 | 1 | 1 | ASS/SSA layout under `video-crop` (below) |
+| `mpv-no-subprocess` | 4 | | | | Lets the subprocess code be left out |
+| `mpv-utils-mac-without-cocoa` | 5 | | | | Keeps macOS audio device names working without `cocoa` |
+| `mpv-metal-context` | 6 | | | | `metal` GPU context |
+| `mpv-vt-metal-device` | 7 | | | | VideoToolbox textures on the Metal device in use |
+| `mpv-no-fstatfs-on-ios` | 8 | | | | No `fstatfs` on iOS (privacy rules) |
+| `mpv-wayland-1.22` | | | 2 | | Builds against Wayland 1.22 |
 
 `mpv-ass-full-picture-when-cropped.patch` changes how ASS/SSA subtitles are laid
 out under `video-crop`: they are placed and scaled against the picture before the
@@ -88,14 +119,15 @@ without a position stays inside the window, or goes to its edges when the
 `sub-scale` for ASS/SSA tracks. Converted text subtitles such as SRT, bitmap
 subtitles and uncropped video render as before.
 
-The FFmpeg Apple build also applies:
+Patches to the other libraries:
 
-- `ffmpeg-01-videotoolbox-async-metal.patch`: VideoToolbox frames are decoded
-  asynchronously and waited for when they are output, for at most two seconds
-  (a decoder that has timed out once waits only half a second when it drains
-  the next session);
-  Metal-compatible IOSurfaces; above 4K60, a session that favours speed over
-  power efficiency.
+| Patch | Platforms | What it does |
+| --- | --- | --- |
+| `ffmpeg-01-videotoolbox-async-metal` | Apple | Asynchronous VideoToolbox decoding (waits at most two seconds for a frame, half a second when draining after a time-out), Metal-compatible IOSurfaces, and above 4K60 a session that favours speed over power efficiency |
+| `freetype-01` to `freetype-09` (`-hvf-*`) | Apple | Upstream fixes to FreeType's HVF driver |
+| `freetype-10-avar-duplicate-from-coord` | Apple | Reads duplicate `avar` entries as CoreText does (PingFang Semibold) |
+| `libass-01` to `libass-04` (`-named-instance-*`) | Apple | Picks the right named instance of a variable font |
+| `linux-ffmpeg-vulkan-headers` | Linux | Builds FFmpeg's Vulkan code against the locked headers |
 
 The libplacebo patches are applied in the order of their numbers, to the Apple
 build only:
@@ -342,20 +374,52 @@ CI tests decoding, subtitles, HTTP, preview frames and Wayland output with a
 software Vulkan driver. Its machines have no GPU or sound card, so hardware
 decoding and audio output are only checked to be built in.
 
+### Windows
+
+Cross-compiled on x86_64 Linux with the llvm-mingw release pinned in
+`versions.env`, which the script downloads and checks.
+
+```sh
+scripts/fetch-sources.sh --platform windows
+scripts/build-windows.sh x86_64      # or arm64
+scripts/package-windows.sh x86_64    # dist/libmpv-windows-x86_64{,-symbols}.zip
+```
+
+Tools the scripts check for: `awk cmake curl df find grep head make meson nasm patch pkg-config python3 sed sort strings tar zip`.
+CI on Ubuntu 24.04 also installs `ninja-build` and `meson>=1.11.0`.
+
+The DLL imports only DLLs that are part of Windows
+(`config/windows-allowed-dlls.txt` is the list the build enforces). Video output
+is Direct3D 11 (`gpu-api=d3d11`, also `d3d11-output-mode=composition` with
+`display-swapchain`), hardware decoding `d3d11va` or `nvdec-copy`, audio
+`wasapi`. There is no Vulkan or OpenGL output.
+
+CI runs the tests on Windows (x86_64 and arm64) with the software Direct3D
+driver (WARP); `tests/windows/run.sh` needs MSVC `cl` and Python. Hardware
+decoding and audio output are only checked to be built in.
+
 ### Adding a platform
 
-1. Add its name to `VELOX_PLATFORMS` in `scripts/lib/common.sh`, and to the
-   platform column of the `sources.lock` entries it needs (comma-separated).
+1. Add its name to `VELOX_PLATFORMS` in `scripts/lib/common.sh`, to the
+   platform column of the `sources.lock` entries it needs (comma-separated), and
+   to the usage text of `scripts/fetch-sources.sh`. Then run
+   `scripts/gen-third-party.sh`; runtimes linked from the toolchain are named in
+   notes that script prints.
 2. Add its section to `config/ffmpeg-flags.txt`, `config/ffmpeg-components.txt`
-   and `config/mpv-options.txt`.
-3. Write `scripts/build-<platform>.sh`. It sets the `DEP_*` values described at
+   and `config/mpv-options.txt`, and a list of the system libraries it may
+   import (as `config/linux-allowed-libs.txt` and
+   `config/windows-allowed-dlls.txt` do).
+3. Write `scripts/build-<platform>.sh`, with its own dependency steps in
+   `scripts/lib/deps-<platform>.sh`. It sets the `DEP_*` values described at
    the top of `scripts/lib/deps.sh` (compiler, flags, FFmpeg target arguments,
    mpv sections and link arguments), lists the mpv patches it needs with
    `apply_mpv_patches`, and runs the checks on the result. A cross build writes
    its meson cross file with `scripts/lib/meson-cross.sh`;
    `scripts/lib/artifacts.sh` has the shared checks and license staging.
-4. Add the patches to `scripts/check-patches.sh`, a workflow, and the files to
-   `release.yml`.
+4. Write `scripts/package-<platform>.sh` and the tests (`tests/<platform>/`).
+5. Add new patches to `scripts/check-patches.sh`, add a workflow, and call it
+   from `release.yml` with its files in the release, `SHA256SUMS` and the notes
+   (`scripts/release-notes.sh`).
 
 ### Disk space
 
@@ -368,22 +432,12 @@ size requirement.
 Toolchain and target versions live in `versions.env`. Dependency versions and
 hashes live only in `sources.lock`.
 
-## Windows
-
-`libmpv-windows-<arch>.zip` holds `bin/libmpv-2.dll`, `lib/mpv.lib` (for
-MSVC), `lib/libmpv.dll.a` (for MinGW), `lib/mpv.def`, the headers, a pkg-config
-file and the licenses; the `-symbols` zip holds `libmpv-2.pdb`. The DLL imports
-only DLLs that are part of Windows. Video output is Direct3D 11
-(`gpu-api=d3d11`, also `d3d11-output-mode=composition` with
-`display-swapchain`), hardware decoding `d3d11va` or `nvdec-copy`, audio
-`wasapi`. There is no Vulkan or OpenGL output.
-
 ## Preview frames
 
 The same library also exports six `velox_frames_*` functions that return one
 small picture from a video by time, for scrub previews. The interface is in
-`velox_frames.h`, shipped in `Libmpv.framework/Headers` and in the Android
-`include` directory. `tests/frames/run.sh dist/macos-arm64` tests a built
+`velox_frames.h`, shipped in `Libmpv.framework/Headers` and in the `include`
+directory of the other packages. `tests/frames/run.sh dist/macos-arm64` tests a built
 library, and `tests/frames/fuzz.sh` damages files under the sanitizers.
 
 ## Checks
@@ -463,7 +517,7 @@ release stays a draft.
 ## Supported formats, codecs and protocols
 
 The exact lists are in `config/ffmpeg-components.txt` (the FFmpeg allow-list:
-`[common]`, plus `[apple]` and `[android]` sections) and
+`[common]`, plus `[apple]`, `[android]`, `[linux]` and `[windows]` sections) and
 `config/ffmpeg-flags.txt`. Anything not in those files is not in the build.
 
 - **Protocols:** `file`, `http` and `tcp`. No TLS library is enabled, so
@@ -475,7 +529,8 @@ The exact lists are in `config/ffmpeg-components.txt` (the FFmpeg allow-list:
 - **Video decoders:** H.264, HEVC, VVC, AV1 (dav1d), VP8, VP9, MPEG-1/2/4
   (including the older Microsoft MPEG-4 variants), H.263, VC-1, WMV, RealVideo,
   Theora, MJPEG, PNG, ProRes and FFV1. Hardware decode uses VideoToolbox on
-  Apple and MediaCodec on Android.
+  Apple, MediaCodec on Android, VA-API, NVDEC or Vulkan on Linux, and D3D11VA or
+  NVDEC on Windows.
   - Professional and intermediate: DNxHD/DNxHR, CineForm, DV, Apple
     Intermediate Codec, JPEG 2000, TIFF, MJPEG-B, uncompressed video (including
     v210 and r210).
@@ -524,15 +579,15 @@ the redistributed binaries.
   `require_cmd`, `require_free_space`, `sha256_file`, `load_versions`,
   `validate_sources_lock`, `lock_entries`, `sources_for_platform`,
   `config_section_lines`.
-- `scripts/lib/ffmpeg.sh`: `ffmpeg_component_flags <apple|android|all>`,
-  `ffmpeg_flag_args <apple|android|all>`, `ffmpeg_configure_args <platform>`,
+- `scripts/lib/ffmpeg.sh`: `ffmpeg_component_flags <platform|all>`,
+  `ffmpeg_flag_args <platform|all>`, `ffmpeg_configure_args <platform>`,
   `ffmpeg_check_configure_output <logfile|stdin>` (only catches a whole-list
   `did not match anything`; use `ffmpeg_verify_components` for per-component
-  checks), `ffmpeg_verify_components <build-dir> <apple|android|all>`.
+  checks), `ffmpeg_verify_components <build-dir> <platform|all>`.
 - `config/ffmpeg-components.txt` and `config/ffmpeg-flags.txt`: sections
-  `[common]`, `[apple]`, `[android]`; `config/mpv-options.txt`: `key=value`
+  `[common]`, `[apple]`, `[android]`, `[linux]`, `[windows]`; `config/mpv-options.txt`: `key=value`
   meson options per section (`[common]`, `[apple]`, `[apple-macos]`,
-  `[apple-ios]`, `[android]`).
+  `[apple-ios]`, `[android]`, `[linux]`, `[windows]`).
 - `scripts/check-license.sh`: accepts repeated `--lib`, optional
   `--ffmpeg-build`, `--mpv-build`, `--sources-lock`; omitted inputs are
   reported as skipped, while provided paths that do not exist fail.
