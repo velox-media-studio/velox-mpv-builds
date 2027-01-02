@@ -98,8 +98,26 @@ jobs:
         run: |
           tests/smoke/run.sh --include "$RUNNER_TEMP/libmpv/include" \
             --lib-file "$RUNNER_TEMP/libmpv/lib/libmpv.so.2"
+      # The frame tests take their expected times from ffprobe, which has to read
+      # a file the way the library does: the system's FFmpeg is older and places
+      # the start of some files one audio priming later.
+      - name: Build ffprobe from the locked FFmpeg
+        run: |
+          set -euo pipefail
+          src="$PWD/build/src/ffmpeg"
+          out="$PWD/build/linux/${{ matrix.arch }}/ffprobe"
+          if [ ! -x "$out/ffprobe" ]; then
+            mkdir -p "$out"
+            cd "$out"
+            "$src/configure" --disable-autodetect --disable-asm --disable-doc \
+              --disable-ffmpeg --disable-ffplay
+            make -j"$(nproc)" ffprobe
+          fi
+          "$out/ffprobe" -version | head -n 1
+          echo "FFPROBE_DIR=$out" >> "$GITHUB_ENV"
       - name: Frame tests
         run: |
+          PATH="$FFPROBE_DIR:$PATH"
           tests/frames/run.sh --include "$RUNNER_TEMP/libmpv/include" \
             --lib-file "$RUNNER_TEMP/libmpv/lib/libmpv.so.2"
       - name: Video output tests
