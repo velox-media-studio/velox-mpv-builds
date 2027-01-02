@@ -332,8 +332,8 @@ cp "${SRC_DIR}/nv-codec-headers/include/ffnvcodec/dynlink_loader.h" "${DIST_DIR}
 cp "${SRC_DIR}/win-iconv/win_iconv.c" "${DIST_DIR}/licenses/win-iconv/"
 # The C++ runtime, compiler runtime and mingw-w64 runtime are linked statically.
 mkdir -p "${DIST_DIR}/licenses/llvm-mingw"
-cp "${LLVM_MINGW_ROOT}/LICENSE.txt" "${DIST_DIR}/licenses/llvm-mingw/"
-find "$LLVM_MINGW_ROOT" -type f \( -iname 'COPYING*' -o -iname 'LICENSE*' -o -iname 'DISCLAIMER*' \) >&2
+cp "${LLVM_MINGW_ROOT}/LICENSE.TXT" "${LLVM_MINGW_ROOT}/${TRIPLE}/share/mingw32/"COPYING* \
+  "${DIST_DIR}/licenses/llvm-mingw/"
 
 log_info "${ARCH}: staged in ${DIST_DIR}"
 log_info "${ARCH}: libmpv-2.dll $(wc -c < "$LIB_OUT") bytes, PDB $(wc -c < "${DIST_DIR}/symbols/bin/libmpv-2.pdb") bytes"
