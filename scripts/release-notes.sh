@@ -92,6 +92,8 @@ archives for every locked dependency and our build patches, config and scripts.
   (unstripped libraries for symbolication)
 - Linux (x86_64, aarch64), glibc ${LINUX_MAX_GLIBC}+ (Ubuntu 24.04 or newer), Wayland:
   \`libmpv-linux-<arch>.tar.gz\`, \`libmpv-linux-<arch>-symbols.tar.gz\` (debug symbols)
+- Windows 10 or later (x86_64, arm64), Direct3D 11:
+  \`libmpv-windows-<arch>.zip\`, \`libmpv-windows-<arch>-symbols.zip\` (PDB)
 
 ## Verification
 
@@ -102,7 +104,7 @@ shasum -a 256 -c SHA256SUMS   # macOS
 sha256sum -c SHA256SUMS       # Linux
 \`\`\`
 
-The Android and Linux libraries and the source archive are built by GitHub Actions and
+The Android, Linux and Windows libraries and the source archive are built by GitHub Actions and
 carry build provenance attestations:
 
 \`\`\`sh
@@ -136,6 +138,8 @@ scripts/build-android.sh --abi x86_64
 scripts/package-android.sh --input dist/android --out dist
 scripts/build-linux.sh x86_64   # or aarch64, on a machine of that architecture
 scripts/package-linux.sh x86_64
+scripts/build-windows.sh x86_64   # or arm64, on x86_64 Linux
+scripts/package-windows.sh x86_64
 \`\`\`
 
 On Apple platforms, replace the dynamic libraries in the application bundle

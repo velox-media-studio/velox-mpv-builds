@@ -76,6 +76,14 @@ jobs:
     with:
       concurrency-suffix: linux
 
+  windows:
+    needs: validate
+    uses: ./.github/workflows/windows.yml
+    permissions:
+      contents: read
+    with:
+      concurrency-suffix: windows
+
   lint:
     needs: validate
     uses: ./.github/workflows/lint.yml
@@ -85,7 +93,7 @@ jobs:
       concurrency-suffix: lint
 
   release:
-    needs: [validate, android, linux, lint]
+    needs: [validate, android, linux, windows, lint]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     permissions:
@@ -107,6 +115,12 @@ jobs:
           pattern: libmpv-linux-*
           path: linux-dist
           merge-multiple: true
+      - name: Download Windows distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: libmpv-windows-*
+          path: windows-dist
+          merge-multiple: true
       - name: Install packaging tools
         run: |
           set -euo pipefail
@@ -123,6 +137,8 @@ jobs:
           cp android-dist/libmpv-android.zip android-dist/libmpv-android-symbols.zip release-assets/
           cp linux-dist/libmpv-linux-{x86_64,aarch64}.tar.gz \
             linux-dist/libmpv-linux-{x86_64,aarch64}-symbols.tar.gz release-assets/
+          cp windows-dist/libmpv-windows-{x86_64,arm64}.zip \
+            windows-dist/libmpv-windows-{x86_64,arm64}-symbols.zip release-assets/
           scripts/package-sources.sh --version "$VERSION" --out release-assets
           (
             cd release-assets
@@ -133,6 +149,10 @@ jobs:
               libmpv-linux-x86_64-symbols.tar.gz \
               libmpv-linux-aarch64.tar.gz \
               libmpv-linux-aarch64-symbols.tar.gz \
+              libmpv-windows-x86_64.zip \
+              libmpv-windows-x86_64-symbols.zip \
+              libmpv-windows-arm64.zip \
+              libmpv-windows-arm64-symbols.zip \
               "velox-mpv-sources-${VERSION}.tar.zst" > SHA256SUMS
           )
           cat release-assets/SHA256SUMS
@@ -156,6 +176,10 @@ jobs:
             release-assets/libmpv-linux-x86_64-symbols.tar.gz
             release-assets/libmpv-linux-aarch64.tar.gz
             release-assets/libmpv-linux-aarch64-symbols.tar.gz
+            release-assets/libmpv-windows-x86_64.zip
+            release-assets/libmpv-windows-x86_64-symbols.zip
+            release-assets/libmpv-windows-arm64.zip
+            release-assets/libmpv-windows-arm64-symbols.zip
             "release-assets/velox-mpv-sources-${VERSION}.tar.zst"
             release-assets/SHA256SUMS
           )

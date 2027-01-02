@@ -26,6 +26,7 @@ BSD-3-Clause
 GPL-3.0-or-later WITH Bison-exception-2.2
 AML-glslang
 MIT-Khronos-old
+LicenseRef-public-domain
 "
 
 usage() {

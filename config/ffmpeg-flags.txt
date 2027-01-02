@@ -32,3 +32,11 @@
 # The NVIDIA headers only declare the interface: the driver is loaded at run time.
 --enable-ffnvcodec
 --enable-nvdec
+
+[windows]
+--enable-w32threads
+--disable-pthreads
+--enable-d3d11va
+# The NVIDIA headers only declare the interface: the driver is loaded at run time.
+--enable-ffnvcodec
+--enable-nvdec

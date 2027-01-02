@@ -84,14 +84,6 @@ Libs: ${loader}
 PC
 }
 
-# Header-only: FFmpeg and mpv load the NVIDIA driver libraries at run time.
-install_nv_codec_headers() {
-  local log
-  log="$(_dep_log_path nv-codec-headers)"
-  : > "$log"
-  _dep_run "$log" "${SRC_DIR}/nv-codec-headers" make "PREFIX=${DEP_PREFIX}" install || return 1
-}
-
 # Protocol XML files, read when mpv is built. Nothing of them is linked.
 install_wayland_protocols() {
   local build="${DEP_BUILD_ROOT}/wayland-protocols"

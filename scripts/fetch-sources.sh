@@ -11,9 +11,9 @@ unset _script_dir
 
 usage() {
   cat <<'EOF'
-Usage: scripts/fetch-sources.sh [--platform all|apple|android] [--verify-only]
+Usage: scripts/fetch-sources.sh [--platform all|apple|android|linux|windows] [--verify-only]
 
-  --platform PLATFORM  all (default), apple or android
+  --platform PLATFORM  all (default) or one platform
   --verify-only        download/verify one entry at a time, then delete it
   -h, --help           show this help
 

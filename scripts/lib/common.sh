@@ -97,7 +97,7 @@ load_versions() {
 
 # Every platform the repository builds for. To add one, add its name here; the
 # README section "Adding a platform" lists the rest.
-VELOX_PLATFORMS="apple android linux"
+VELOX_PLATFORMS="apple android linux windows"
 
 validate_platform() {
   case " all ${VELOX_PLATFORMS} " in

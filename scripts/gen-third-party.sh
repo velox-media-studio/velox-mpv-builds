@@ -58,6 +58,9 @@ trap cleanup EXIT INT TERM
   printf '\nThe Linux libraries also contain parts of the GCC runtime (libstdc++ and\n'
   printf 'libgcc) of the Ubuntu toolchain that built them, linked statically, under\n'
   printf 'GPL-3.0-or-later with the GCC Runtime Library Exception.\n'
+  printf '\nThe Windows libraries also contain the C++, compiler and mingw-w64\n'
+  printf 'runtimes of the llvm-mingw release named in \x60versions.env\x60, linked\n'
+  printf 'statically, under their permissive licenses.\n'
 } > "$TMP_FILE"
 
 if [ "$CHECK" -eq 1 ]; then

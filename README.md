@@ -355,6 +355,16 @@ size requirement.
 Toolchain and target versions live in `versions.env`. Dependency versions and
 hashes live only in `sources.lock`.
 
+## Windows
+
+`libmpv-windows-<arch>.zip` holds `bin/libmpv-2.dll`, `lib/mpv.lib` (for
+MSVC), `lib/libmpv.dll.a` (for MinGW), `lib/mpv.def`, the headers, a pkg-config
+file and the licenses; the `-symbols` zip holds `libmpv-2.pdb`. The DLL imports
+only DLLs that are part of Windows. Video output is Direct3D 11
+(`gpu-api=d3d11`, also `d3d11-output-mode=composition` with
+`display-swapchain`), hardware decoding `d3d11va` or `nvdec-copy`, audio
+`wasapi`. There is no Vulkan or OpenGL output.
+
 ## Preview frames
 
 The same library also exports six `velox_frames_*` functions that return one
@@ -406,11 +416,17 @@ The workflows are in `.github/workflows/`:
   each on a machine of that architecture, checks exports, dependencies, GLIBC
   version and license, and runs the tests in `tests/smoke`, `tests/frames` and
   `tests/linux` against the packaged library.
+- `windows.yml`: runs when `android.yml` does. It cross-compiles `x86_64` and
+  `arm64` on x86_64 Ubuntu with the llvm-mingw release pinned in
+  `versions.env`, checks exports, imported DLLs, build paths, assembly and
+  license, then on Windows runners of each architecture builds the test programs
+  with MSVC against the packaged `mpv.lib` and runs the decode, subtitle, HTTP,
+  video output (WARP, composition mode) and frame tests.
 - `release.yml`: runs on `v*` tags and on manual dispatch. It checks that the
   tag equals `v<MPV_VERSION>-velox.<BUILD_REVISION>` from `versions.env` and that
   `MPV_VERSION` matches the mpv entry in `sources.lock`. It then runs the android,
-  linux and lint workflows and creates a draft release with the Android zips, the
-  Linux archives, the source archive and `SHA256SUMS`.
+  linux, windows and lint workflows and creates a draft release with the Android zips, the
+  Linux archives, the Windows zips, the source archive and `SHA256SUMS`.
 
 No workflow uses a macOS runner.
 
