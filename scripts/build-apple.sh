@@ -414,6 +414,10 @@ if [ "$IS_CROSS" -eq 1 ]; then
   export MACOS_SDK_VERSION="$SLICE_DEPLOYMENT"
 fi
 
+_lipo_archs() {
+  "$LIPO" -archs "$1" | awk '{$1=$1; print}'
+}
+
 setup_moltenvk() {
   local mvk_root="${SRC_DIR}/moltenvk-all/MoltenVK"
   local fw_src="${mvk_root}/${SLICE_MOLTENVK_REL}"
@@ -453,7 +457,7 @@ setup_moltenvk() {
   fi
   [ -f "$mvk_bin" ] || die "MoltenVK binary missing in ${mvk_dest}"
   local mvk_archs
-  mvk_archs="$("$LIPO" -archs "$mvk_bin")"
+  mvk_archs="$(_lipo_archs "$mvk_bin")"
   if [ "$mvk_archs" != "arm64" ]; then
     "$LIPO" -thin arm64 "$mvk_bin" -output "${mvk_bin}.arm64"
     mv "${mvk_bin}.arm64" "$mvk_bin"
@@ -470,6 +474,15 @@ Version: ${vk_version}
 Cflags: -I\${includedir}
 Libs: -F\${prefix}/frameworks -framework MoltenVK
 PC
+  if [ "$HOST_OS" != "Darwin" ]; then
+    cat > "${DEP_PREFIX}/lib/pkgconfig/zlib.pc" <<'PC'
+prefix=/usr
+Name: zlib
+Description: Apple SDK zlib
+Version: 1.2.12
+Libs: -lz
+PC
+  fi
   log_info "MoltenVK: Vulkan headers ${vk_version}, slice ${SLICE_MOLTENVK_REL}"
   _dep_export_env
   pkg-config --modversion vulkan >/dev/null || die "generated vulkan.pc is not usable"
@@ -817,7 +830,7 @@ _platform_matches() {
 check_arch_and_minos() {
   local lib="$1"
   local archs minos platform mvk_lib mvk_archs mvk_minos mvk_platform
-  archs="$("$LIPO" -archs "$lib")"
+  archs="$(_lipo_archs "$lib")"
   if [ "$archs" != "arm64" ]; then
     log_error "Libmpv architecture is '${archs}', expected arm64"
     return 1
@@ -838,7 +851,7 @@ check_arch_and_minos() {
     mvk_lib="${DIST_DIR}/MoltenVK.framework/MoltenVK"
   fi
   [ -f "$mvk_lib" ] || { log_error "MoltenVK binary missing: ${mvk_lib}"; return 1; }
-  mvk_archs="$("$LIPO" -archs "$mvk_lib")"
+  mvk_archs="$(_lipo_archs "$mvk_lib")"
   if [ "$mvk_archs" != "arm64" ]; then
     log_error "MoltenVK architecture '${mvk_archs}' is not arm64"
     return 1
